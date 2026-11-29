@@ -28,6 +28,12 @@ on:
       run_tests:
         required: true
         type: boolean
+      publish:
+        type: boolean
+        default: false
+    secrets:
+      PYPI_PASSWORD:
+        required: false
 permissions:
   contents: read
 jobs:
@@ -205,3 +211,18 @@ jobs:
         path: output/**/*.xml
         if-no-files-found: warn
         retention-days: 7
+  publish:
+    if: ${{ inputs.publish && inputs.run_tests && needs.test.result == 'success' }}
+    needs: [build, test]
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    uses: ./.github/workflows/_publish.yml
+    with:
+      dtk_ver: ${{ inputs.dtk_ver }}
+      dtk_version: ${{ inputs.dtk_version }}
+      artifact_pattern: wheel-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
+      artifact_suffix: -py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
+    secrets:
+      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}

@@ -80,6 +80,10 @@ jobs:
     if: ${{ needs.authorize-ci.outputs.decision == 'approved' && github.event.pull_request.base.ref != 'zhipu' && github.ref != 'refs/heads/zhipu' }}
     needs: authorize-ci
     name: DTK2610 (torch${{ matrix.torch_version }})
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
     strategy:
       fail-fast: false
       matrix:
@@ -98,6 +102,9 @@ jobs:
       torch_version: ${{ matrix.torch_version }}
       cpp_tests: ${{ matrix.cpp_tests }}
       run_tests: true
+      publish: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && github.repository == 'HYGON-AI/flash-train' }}
+    secrets:
+      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
   build2704:
     if: >-
       ${{ needs.authorize-ci.outputs.decision == 'approved' &&
@@ -114,19 +121,6 @@ jobs:
       torch_version: '2.13.0'
       cpp_tests: false
       run_tests: false
-  publish-2610:
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && github.repository == 'HYGON-AI/flash-train' }}
-    needs: [build2610]
-    permissions:
-      contents: read
-      pull-requests: read
-      checks: read
-    uses: ./.github/workflows/_publish.yml
-    with:
-      dtk_ver: '2610'
-      dtk_version: '26.10'
-    secrets:
-      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
   publish-2704:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/zhipu' && github.repository == 'HYGON-AI/flash-train' }}
     needs: [build2704]

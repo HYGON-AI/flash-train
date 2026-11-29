@@ -1,18 +1,18 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-name: flash-train zhipu CI
+name: flash-train CI
 on:
   pull_request_target:
-    branches: [zhipu]
+    branches: [develop, zhipu]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   push:
-    branches: [zhipu]
+    branches: [develop, zhipu]
   workflow_dispatch: {}
 permissions:
   contents: read
 concurrency:
   group: >-
-    flash-train-zhipu-ci-${{ (github.event_name == 'workflow_dispatch' ||
+    flash-train-ci-${{ (github.event_name == 'workflow_dispatch' ||
       (github.event.label && (github.event.label.name != 'ok-to-test' ||
         github.event.pull_request.head.repo.full_name == github.repository))) &&
       github.run_id || github.event.pull_request.number || github.ref }}
@@ -24,18 +24,28 @@ jobs:
         (github.event.action == 'labeled' && github.event.label.name == 'ok-to-test' &&
           github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: ubuntu-latest
+    outputs:
+      decision: ${{ steps.approval.outputs.decision }}
     permissions:
       pull-requests: read
       issues: read
     steps:
-    - name: Verify approval for this fork PR
-      if: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
+    - name: Determine whether internal CI can run
+      id: approval
       env:
+        REQUIRES_APPROVAL: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
+        IS_APPROVAL_EVENT: ${{ github.event.action == 'labeled' && github.event.label.name == 'ok-to-test' }}
+        EVENT_APPROVER: ${{ github.event.sender.login }}
         GH_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
         set -euo pipefail
+        if [[ "$REQUIRES_APPROVAL" == false ]]; then
+          echo "decision=approved" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
         repo="repos/$GITHUB_REPOSITORY"
         pr=$(gh api "$repo/pulls/$PR_NUMBER" --jq '[.state, .head.sha, any(.labels[]; .name == "ok-to-test")] | @tsv')
         IFS=$'\t' read -r state head_sha has_approval <<< "$pr"
@@ -43,18 +53,20 @@ jobs:
           echo "::error::The fork PR is closed or its head changed since this event."
           exit 1
         fi
-        if [[ "$has_approval" != true ]]; then
-          echo "::notice::Internal CI is waiting for a repository collaborator to add ok-to-test."
-          exit 1
+        if [[ "$IS_APPROVAL_EVENT" != true || "$has_approval" != true ]]; then
+          echo "::notice::Internal CI is waiting for a repository collaborator to apply ok-to-test to this commit."
+          echo 'A repository collaborator must apply `ok-to-test` to this commit. If the label is already present, remove it and add it again.' >> "$GITHUB_STEP_SUMMARY"
+          echo "decision=pending" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
 
-        # The push actor can differ from the collaborator who applied the active label.
+        # Match this event to the active label before checking the approver's access.
         last_event=$(gh api --paginate "$repo/issues/$PR_NUMBER/events?per_page=100" --jq '
           .[] | select((.event == "labeled" or .event == "unlabeled") and .label.name == "ok-to-test")
           | [.event, .actor.login] | @tsv' | tail -n 1)
         IFS=$'\t' read -r action approver <<< "$last_event"
-        if [[ "$action" != labeled || -z "$approver" ]]; then
-          echo "::error::Could not verify who applied the active ok-to-test label."
+        if [[ "$action" != labeled || -z "$approver" || "$approver" != "$EVENT_APPROVER" ]]; then
+          echo "::error::The active ok-to-test label does not match this approval event."
           exit 1
         fi
         can_triage=$(gh api "$repo/collaborators/$approver/permission" --jq '.user.permissions.triage == true')
@@ -63,11 +75,40 @@ jobs:
           exit 1
         fi
         echo "Fork PR #$PR_NUMBER approved by repository collaborator $approver."
-    - name: Confirm authorization
-      run: echo "CI may proceed."
-  build2704:
+        echo "decision=approved" >> "$GITHUB_OUTPUT"
+  build2610-torch211:
+    if: ${{ needs.authorize-ci.outputs.decision == 'approved' && github.event.pull_request.base.ref != 'zhipu' && github.ref != 'refs/heads/zhipu' }}
     needs: authorize-ci
-    if: ${{ github.repository == 'HYGON-AI/flash-train' && github.ref == 'refs/heads/zhipu' }}
+    name: DTK2610 (torch2.11.0)
+    uses: ./.github/workflows/_build-test-wheel.yml
+    with:
+      dtk_version: '26.10'
+      dtk_ver: '2610'
+      source_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      py_version: '3.12'
+      numpy_version: '1.26.4'
+      torch_version: '2.11.0'
+      cpp_tests: true
+      run_tests: true
+  build2610-torch213:
+    if: ${{ needs.authorize-ci.outputs.decision == 'approved' && github.event.pull_request.base.ref != 'zhipu' && github.ref != 'refs/heads/zhipu' }}
+    needs: authorize-ci
+    name: DTK2610 (torch2.13.0)
+    uses: ./.github/workflows/_build-test-wheel.yml
+    with:
+      dtk_version: '26.10'
+      dtk_ver: '2610'
+      source_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      py_version: '3.12'
+      numpy_version: '1.26.4'
+      torch_version: '2.13.0'
+      cpp_tests: false
+      run_tests: true
+  build2704:
+    if: >-
+      ${{ needs.authorize-ci.outputs.decision == 'approved' &&
+        (github.event.pull_request.base.ref == 'zhipu' || github.ref == 'refs/heads/zhipu') }}
+    needs: authorize-ci
     name: DTK2704 (py3.12, torch2.13.0)
     uses: ./.github/workflows/_build-test-wheel.yml
     with:
@@ -79,8 +120,40 @@ jobs:
       torch_version: '2.13.0'
       cpp_tests: false
       run_tests: false
+  publish-2610-torch211:
+    name: Publish DTK2610 (torch2.11.0)
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && github.repository == 'HYGON-AI/flash-train' }}
+    needs: [build2610-torch211]
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    uses: ./.github/workflows/_publish.yml
+    with:
+      dtk_version: '26.10'
+      dtk_ver: '2610'
+      artifact_pattern: wheel-dtk2610-py3.12-torch2.11.0
+      artifact_suffix: -py3.12-torch2.11.0
+    secrets:
+      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+  publish-2610-torch213:
+    name: Publish DTK2610 (torch2.13.0)
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && github.repository == 'HYGON-AI/flash-train' }}
+    needs: [build2610-torch213]
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    uses: ./.github/workflows/_publish.yml
+    with:
+      dtk_version: '26.10'
+      dtk_ver: '2610'
+      artifact_pattern: wheel-dtk2610-py3.12-torch2.13.0
+      artifact_suffix: -py3.12-torch2.13.0
+    secrets:
+      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
   publish-2704:
-    if: ${{ github.event_name == 'push' }}
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/zhipu' && github.repository == 'HYGON-AI/flash-train' }}
     needs: [build2704]
     permissions:
       contents: read
@@ -92,3 +165,18 @@ jobs:
       dtk_ver: '2704'
     secrets:
       PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+  ci-result:
+    name: >-
+      ${{ needs.authorize-ci.outputs.decision == 'pending' && 'Waiting for ok-to-test' ||
+        needs.authorize-ci.result == 'skipped' && 'Ignored label change' || 'ci-result' }}
+    if: ${{ !cancelled() && needs.authorize-ci.result != 'skipped' && needs.authorize-ci.outputs.decision != 'pending' }}
+    needs: [authorize-ci, build2610-torch211, build2610-torch213, build2704]
+    runs-on: hygon-cpu
+    env:
+      BUILD_RESULT: ${{ (github.event.pull_request.base.ref == 'zhipu' || github.ref == 'refs/heads/zhipu') && needs.build2704.result || (needs.build2610-torch211.result == 'success' && needs.build2610-torch213.result == 'success' && 'success' || 'failure') }}
+    steps:
+      - name: Require completed CI jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$BUILD_RESULT" = success

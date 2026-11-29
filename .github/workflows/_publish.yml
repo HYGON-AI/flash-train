@@ -10,6 +10,12 @@ on:
       dtk_version:
         required: true
         type: string
+      artifact_pattern:
+        type: string
+        default: ''
+      artifact_suffix:
+        type: string
+        default: ''
     secrets:
       PYPI_PASSWORD:
         required: true
@@ -40,7 +46,7 @@ jobs:
     - name: Download repaired wheels
       uses: actions/download-artifact@v4
       with:
-        pattern: wheel-dtk${{ inputs.dtk_ver }}-*
+        pattern: ${{ inputs.artifact_pattern || format('wheel-dtk{0}-*', inputs.dtk_ver) }}
         path: output
         merge-multiple: true
     - name: Verify and publish nightly wheels
@@ -50,7 +56,7 @@ jobs:
     - name: Upload published wheels
       uses: actions/upload-artifact@v4
       with:
-        name: published-dtk${{ inputs.dtk_ver }}
+        name: published-dtk${{ inputs.dtk_ver }}${{ inputs.artifact_suffix }}
         path: publish_wheels/dtk${{ inputs.dtk_ver }}/*.whl
         if-no-files-found: error
         retention-days: 30

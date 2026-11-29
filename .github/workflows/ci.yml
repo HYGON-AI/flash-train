@@ -97,7 +97,7 @@ jobs:
       numpy_version: '1.26.4'
       torch_version: ${{ matrix.torch_version }}
       cpp_tests: ${{ matrix.cpp_tests }}
-      run_tests: ${{ github.event_name != 'push' }}
+      run_tests: true
   build2704:
     if: >-
       ${{ needs.authorize-ci.outputs.decision == 'approved' &&

@@ -17,6 +17,15 @@ export PIP_TRUSTED_HOST
 PIP_TRUSTED_HOST=$("$PYTHON" -c 'import os,urllib.parse; print(urllib.parse.urlparse(os.environ["PYPI_URL"]).hostname)')
 case "$DTK_VER" in
   2610) export AICC_MAJOR_VERSION=2.0.0 ;;
+  2704)
+    # The installer selects the AICC version for DTK 27.04.
+    export AICC_MAJOR_VERSION=''
+    # Match the compiler selected by the DTK 27.04 Torch CMake package.
+    export FTRAIN_HIP_COMPILER="${FTRAIN_HIP_COMPILER:-$DTK_ROOT/llvm/bin/dcc}"
+    # Include gfx946 alongside the existing targets for Torch and flash-train.
+    export FTRAIN_HYGON_HIP_ARCHS="${FTRAIN_HYGON_HIP_ARCHS:-${PYTORCH_ROCM_ARCH:-gfx936;gfx938;gfx946}}"
+    export PYTORCH_ROCM_ARCH="$FTRAIN_HYGON_HIP_ARCHS"
+    ;;
   *) echo "Unsupported DTK: $DTK_VER" >&2; exit 1 ;;
 esac
 mkdir -p "$CI_WORK_DIR" "$WHEEL_OUTPUT"

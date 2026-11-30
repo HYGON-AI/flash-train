@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -199,5 +200,62 @@ extern "C" FTrainStatus ftrainArgsSetGroupedABGemm(FTrainArgs args, FTrainGroupe
         }
         args->args.setOperation<ftrain::OperationKind::kGroupedABGemm>(ftrain::PatternOperationId{op.opaque},
                                                                        ftrain::GroupedABGemmAttributes(compute_type));
+    });
+}
+
+#define FTRAIN_SET_GDN(NAME, KIND, ID)                                                                    \
+    extern "C" FTrainStatus ftrainArgsSet##NAME(FTrainArgs args, ID op, float scale) {                     \
+        return ftrain::invokeApi([&] {                                                                    \
+            if (args == nullptr || !std::isfinite(scale) || scale <= 0) {                                  \
+                throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT, "ftrainArgsSet" #NAME ": invalid args or scale"); \
+            }                                                                                             \
+            args->args.setOperation<ftrain::OperationKind::KIND>(                                          \
+                ftrain::PatternOperationId{op.opaque}, ftrain::GdnAttributes<ftrain::OperationKind::KIND>(scale)); \
+        });                                                                                               \
+    }
+
+FTRAIN_SET_GDN(GdnForward, kGdnForward, FTrainGdnForwardOpId)
+FTRAIN_SET_GDN(GdnBackward, kGdnBackward, FTrainGdnBackwardOpId)
+FTRAIN_SET_GDN(Gdn2Forward, kGdn2Forward, FTrainGdn2ForwardOpId)
+FTRAIN_SET_GDN(Gdn2Backward, kGdn2Backward, FTrainGdn2BackwardOpId)
+
+#undef FTRAIN_SET_GDN
+namespace {
+
+void checkKdaAttributes(const char* api, const FTrainKdaAttributes& attributes) {
+    if (!(attributes.scale > 0.0F) || attributes.scale != attributes.scale || attributes.scale > 3.0e38F) {
+        throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT, "%s: scale must be finite and positive", api);
+    }
+    if (attributes.gate_in_kernel != 0 && !(attributes.lower_bound < 0.0F)) {
+        throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT, "%s: lower_bound must be negative with gate_in_kernel",
+                                api);
+    }
+}
+
+}  // namespace
+
+extern "C" FTrainStatus ftrainArgsSetKdaForward(FTrainArgs args, FTrainKdaForwardOpId op,
+                                                FTrainKdaAttributes attributes) {
+    return ftrain::invokeApi([&] {
+        if (args == nullptr) {
+            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
+                                    "ftrainArgsSetKdaForward: args handle must not be null");
+        }
+        checkKdaAttributes("ftrainArgsSetKdaForward", attributes);
+        args->args.setOperation<ftrain::OperationKind::kKdaForward>(ftrain::PatternOperationId{op.opaque},
+                                                                    ftrain::KdaAttributes(attributes));
+    });
+}
+
+extern "C" FTrainStatus ftrainArgsSetKdaBackward(FTrainArgs args, FTrainKdaBackwardOpId op,
+                                                 FTrainKdaAttributes attributes) {
+    return ftrain::invokeApi([&] {
+        if (args == nullptr) {
+            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
+                                    "ftrainArgsSetKdaBackward: args handle must not be null");
+        }
+        checkKdaAttributes("ftrainArgsSetKdaBackward", attributes);
+        args->args.setOperation<ftrain::OperationKind::kKdaBackward>(ftrain::PatternOperationId{op.opaque},
+                                                                     ftrain::KdaAttributes(attributes));
     });
 }

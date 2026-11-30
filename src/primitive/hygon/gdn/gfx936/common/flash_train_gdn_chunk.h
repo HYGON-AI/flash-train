@@ -21,15 +21,15 @@ typedef struct FlashTrainGDNChunkShape {
 } FlashTrainGDNChunkShape;
 
 enum FlashTrainGDNChunkStatus {
-    FLASH_TRAIN_GDN_CHUNK_SUCCESS = 0,
-    FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER = 1,
-    FLASH_TRAIN_GDN_CHUNK_UNSUPPORTED_CONTRACT = 2,
+    FLASH_TRAIN_GDN_CHUNK_SUCCESS                = 0,
+    FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER        = 1,
+    FLASH_TRAIN_GDN_CHUNK_UNSUPPORTED_CONTRACT   = 2,
     FLASH_TRAIN_GDN_CHUNK_INSUFFICIENT_WORKSPACE = 4,
-    FLASH_TRAIN_GDN_CHUNK_HIP_ERROR = 5,
+    FLASH_TRAIN_GDN_CHUNK_HIP_ERROR              = 5,
 };
 
 enum FlashTrainGDNChunkForwardRoute {
-    FLASH_TRAIN_GDN_CHUNK_ROUTE_NONE = 0,
+    FLASH_TRAIN_GDN_CHUNK_ROUTE_NONE  = 0,
     FLASH_TRAIN_GDN_CHUNK_ROUTE_FUSED = 1,
 };
 
@@ -48,8 +48,7 @@ int flash_train_gdn_chunk_supported(FlashTrainGDNChunkShape shape);
 // Returns the exact launch configuration used by the forward dispatcher.
 // The query and the launcher share one implementation, so diagnostics cannot
 // report a different VT/KT/thread route from the kernel that actually runs.
-int flash_train_gdn_chunk_forward_config(
-    FlashTrainGDNChunkShape shape, FlashTrainGDNChunkForwardConfig* config);
+int flash_train_gdn_chunk_forward_config(FlashTrainGDNChunkShape shape, FlashTrainGDNChunkForwardConfig* config);
 const char* flash_train_gdn_chunk_forward_route_string(int route);
 
 // Compatibility helper for callers that only need the V tile.
@@ -64,17 +63,15 @@ size_t flash_train_gdn_chunk_states_bytes(FlashTrainGDNChunkShape shape);
 // Results are meaningless for any mask other than -1.
 void flash_train_gdn_chunk_set_phase_mask(int mask);
 
-int flash_train_gdn_chunk_fp32_forward_launch(
-    const float* q, const float* k, const float* v, const float* g,
-    const float* beta, const float* initial_state, float* output,
-    float* final_state, float* chunk_states, FlashTrainGDNChunkShape shape,
-    float scale, void* stream);
+int flash_train_gdn_chunk_fp32_forward_launch(const float* q, const float* k, const float* v, const float* g,
+                                              const float* beta, const float* initial_state, float* output,
+                                              float* final_state, float* chunk_states, FlashTrainGDNChunkShape shape,
+                                              float scale, void* stream);
 
-int flash_train_gdn_chunk_bf16_forward_launch(
-    const uint16_t* q, const uint16_t* k, const uint16_t* v, const float* g,
-    const float* beta, const float* initial_state, uint16_t* output,
-    float* final_state, float* chunk_states, FlashTrainGDNChunkShape shape,
-    float scale, void* stream);
+int flash_train_gdn_chunk_bf16_forward_launch(const uint16_t* q, const uint16_t* k, const uint16_t* v, const float* g,
+                                              const float* beta, const float* initial_state, uint16_t* output,
+                                              float* final_state, float* chunk_states, FlashTrainGDNChunkShape shape,
+                                              float scale, void* stream);
 
 #ifdef __cplusplus
 }

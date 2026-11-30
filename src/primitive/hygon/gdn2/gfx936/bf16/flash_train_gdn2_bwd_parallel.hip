@@ -26,66 +26,69 @@ using gdn2_mmac::v4f;
 using gdn2_mmac::v4s;
 typedef unsigned short u16x8 __attribute__((ext_vector_type(8)));
 
-constexpr int kC = 64;
+constexpr int kC       = 64;
 constexpr int kThreads = 256;
 
-__device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) {
-    return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);
-}
+__device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 
 __device__ __forceinline__ v4s frag4(const u16x8& x, int h) {
-    return v4s{static_cast<short>(x[4 * h]), static_cast<short>(x[4 * h + 1]),
-               static_cast<short>(x[4 * h + 2]), static_cast<short>(x[4 * h + 3])};
+    return v4s{static_cast<short>(x[4 * h]), static_cast<short>(x[4 * h + 1]), static_cast<short>(x[4 * h + 2]),
+               static_cast<short>(x[4 * h + 3])};
 }
 
-template <int V>
-__global__ __launch_bounds__(kThreads) void gdn2_bwd_dav_kernel(
-    const uint16_t* __restrict__ vn, const uint16_t* __restrict__ dout, const uint16_t* __restrict__ aqk,
-    float* __restrict__ dA, uint16_t* __restrict__ dv, int S, int HV, float scale) {
-    constexpr int DS = kC + 4;   // sDT row stride (bf16), [v][t]
-    constexpr int AT = kC + 4;   // sAT row stride (bf16), [s][t]
-    constexpr int OS = V + 8;    // output staging stride (16B rows)
+template<int V>
+__global__ __launch_bounds__(kThreads) void gdn2_bwd_dav_kernel(const uint16_t* __restrict__ vn,
+                                                                const uint16_t* __restrict__ dout,
+                                                                const uint16_t* __restrict__ aqk,
+                                                                float* __restrict__ dA, uint16_t* __restrict__ dv,
+                                                                int S, int HV, float scale) {
+    constexpr int DS  = kC + 4;  // sDT row stride (bf16), [v][t]
+    constexpr int AT  = kC + 4;  // sAT row stride (bf16), [s][t]
+    constexpr int OS  = V + 8;   // output staging stride (16B rows)
     constexpr int DSZ = V * DS, OSZ = kC * OS;
-    constexpr int BUF = DSZ > OSZ ? DSZ : OSZ;
-    constexpr int NKC = V / 32;  // 16B do / v loads per lane and tile
+    constexpr int BUF  = DSZ > OSZ ? DSZ : OSZ;
+    constexpr int NKC  = V / 32;  // 16B do / v loads per lane and tile
     constexpr int VT16 = V / 16;
     constexpr int DPER = V / 8;
-    constexpr int NA = kC * 8 / kThreads;  // 16B Aqk items per thread
+    constexpr int NA   = kC * 8 / kThreads;  // 16B Aqk items per thread
     // do^T, later the output staging rows
     __shared__ __align__(16) unsigned short sBuf[BUF];
     __shared__ __align__(16) unsigned short sAT[kC * AT];
     unsigned short* const sDT = sBuf;
-    unsigned short* const sO = sBuf;
+    unsigned short* const sO  = sBuf;
 
     const int tid = threadIdx.x, lane = tid & 63, tm = tid >> 6;
     const int lo = lane & 15, hq = lane >> 4;
-    const int NT = S / kC;
-    int id = blockIdx.x;
-    const int hv = id % HV;
-    id /= HV;
+    const int NT  = S / kC;
+    int id        = blockIdx.x;
+    const int hv  = id % HV;
+    id           /= HV;
     const int n = id % NT, b = id / NT;
     const std::size_t row0 = static_cast<std::size_t>(b) * S + n * kC;
     const std::size_t dRow = static_cast<std::size_t>(HV) * V;
     const std::size_t aRow = static_cast<std::size_t>(HV) * kC;
-    const int tr = tm * 16 + lo;                  // this lane's token row (A operand row, output row)
-    const int pl = 4 * (lo & 3) + (lo >> 2);      // permuted column of the B operand
+    const int tr           = tm * 16 + lo;              // this lane's token row (A operand row, output row)
+    const int pl           = 4 * (lo & 3) + (lo >> 2);  // permuted column of the B operand
 
     // ---- every global load is issued before the first wait ----
     u16x8 xd[NKC], xa[NA], xv[4][NKC];
 #pragma unroll
     for (int c = 0; c < NKC; ++c)
-        xd[c] = *reinterpret_cast<const u16x8*>(dout + (row0 + tr) * dRow + static_cast<std::size_t>(hv) * V + (hq + 4 * c) * 8);
+        xd[c] = *reinterpret_cast<const u16x8*>(dout + (row0 + tr) * dRow + static_cast<std::size_t>(hv) * V +
+                                                (hq + 4 * c) * 8);
 #pragma unroll
     for (int i = 0; i < NA; ++i) {
         const int e = tid + i * kThreads;
-        xa[i] = *reinterpret_cast<const u16x8*>(aqk + (row0 + (e >> 3)) * aRow + static_cast<std::size_t>(hv) * kC + (e & 7) * 8);
+        xa[i] = *reinterpret_cast<const u16x8*>(aqk + (row0 + (e >> 3)) * aRow + static_cast<std::size_t>(hv) * kC +
+                                                (e & 7) * 8);
     }
 #pragma unroll
     for (int tn = 0; tn < 4; ++tn)
         if (tn <= tm)
 #pragma unroll
             for (int c = 0; c < NKC; ++c)
-                xv[tn][c] = *reinterpret_cast<const u16x8*>(vn + (row0 + tn * 16 + pl) * dRow + static_cast<std::size_t>(hv) * V + (hq + 4 * c) * 8);
+                xv[tn][c] = *reinterpret_cast<const u16x8*>(vn + (row0 + tn * 16 + pl) * dRow +
+                                                            static_cast<std::size_t>(hv) * V + (hq + 4 * c) * 8);
 
     // ---- stage do^T[v][t] and the masked Aqk^T[s][t] (2 B scatter) ----
 #pragma unroll
@@ -130,7 +133,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dav_kernel(
     v4f acc[VT16];
 #pragma unroll
     for (int tv = 0; tv < VT16; ++tv) {
-        acc[tv] = v4f{0.f, 0.f, 0.f, 0.f};
+        acc[tv]                  = v4f{0.f, 0.f, 0.f, 0.f};
         const unsigned short* bp = sDT + (tv * 16 + pl) * DS + hq * 4;
 #pragma unroll
         for (int ts = 0; ts < 4; ++ts)
@@ -162,13 +165,14 @@ extern "C" int flash_train_gdn2_bwd_dav_bf16(const FlashTrainGDN2BwdDAvArgs* a, 
     if (a->S % kC || a->B <= 0 || a->S <= 0 || a->HV <= 0 || (a->V != 64 && a->V != 128)) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((a->S / kC) * a->B * a->HV));
-#define L(VV)                                                                                         \
-    if (a->V == VV) {                                                                                 \
-        hipLaunchKernelGGL((gdn2_bwd_dav_kernel<VV>), grid, dim3(kThreads), 0, st, a->v_new, a->do_, \
-                           a->aqk, a->dAqk, a->dv_local, a->S, a->HV, a->scale);                      \
-        return hipGetLastError() == hipSuccess ? 0 : 5;                                               \
+#define L(VV)                                                                                                         \
+    if (a->V == VV) {                                                                                                 \
+        hipLaunchKernelGGL((gdn2_bwd_dav_kernel<VV>), grid, dim3(kThreads), 0, st, a->v_new, a->do_, a->aqk, a->dAqk, \
+                           a->dv_local, a->S, a->HV, a->scale);                                                       \
+        return hipGetLastError() == hipSuccess ? 0 : 5;                                                               \
     }
-    L(128) L(64)
+    L(128)
+    L(64)
 #undef L
     return 2;
 }

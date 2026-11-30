@@ -20,11 +20,11 @@ extern "C" {
 //   dv_local[s] = sum_{t >= s, same chunk} Aqk[t][s] do_t                                       (bf16)
 // aqk is the forward Aqk (scale already applied); only its s <= t part is read (the rest may be undefined).
 typedef struct FlashTrainGDN2BwdDAvArgs {
-    const uint16_t* v_new;   // [B,S,HV,V]  bf16
-    const uint16_t* do_;     // [B,S,HV,V]  bf16
-    const uint16_t* aqk;     // [B,S,HV,64] bf16
-    float* dAqk;             // [B,S,HV,64] fp32 (output)
-    uint16_t* dv_local;      // [B,S,HV,V]  bf16 (output)
+    const uint16_t* v_new;  // [B,S,HV,V]  bf16
+    const uint16_t* do_;    // [B,S,HV,V]  bf16
+    const uint16_t* aqk;    // [B,S,HV,64] bf16
+    float* dAqk;            // [B,S,HV,64] fp32 (output)
+    uint16_t* dv_local;     // [B,S,HV,V]  bf16 (output)
     int B, S, HV, V;
     float scale;
 } FlashTrainGDN2BwdDAvArgs;
@@ -52,7 +52,7 @@ typedef struct FlashTrainGDN2BwdDhuArgs {
     float* dh0;                // optional fp32 output
     int B, S, H, HV, K, V;
     float scale;
-    int dh_vk;                 // 1: V-first dh/dht/dh0 (production), 0: K-first (FLA state_v_first=False)
+    int dh_vk;  // 1: V-first dh/dht/dh0 (production), 0: K-first (FLA state_v_first=False)
 } FlashTrainGDN2BwdDhuArgs;
 
 int flash_train_gdn2_bwd_dhu_bf16(const FlashTrainGDN2BwdDhuArgs* args, void* stream);
@@ -119,20 +119,20 @@ int flash_train_gdn2_bwd_wy_dqkg_bf16(const FlashTrainGDN2BwdWyDqkgArgs* args, v
 // GQA (HV != H): one kernel writes the per-v-head fp32 dq,dk over dq_in/dk_in, a second sums the HV/H heads of each
 // key head in a fixed order into the bf16 dq,dk (deterministic).
 typedef struct FlashTrainGDN2BwdIntraArgs {
-    const uint16_t* q;       // [B,S,H,K]  bf16
-    const uint16_t* k;       // [B,S,H,K]  bf16
-    const float* g;          // [B,S,HV,K] fp32 natural-log gate
-    const float* b;          // [B,S,HV,K] fp32 (bf16 values)
-    const float* dAqk;       // [B,S,HV,64] fp32 (B1; lower triangle incl. diagonal read)
-    const float* dAkk;       // [B,S,HV,64] fp32 (B3; strictly lower triangle read)
-    float* dq_in;            // [B,S,HV,K] fp32 partials (B3).  NOTE: when HV != H they are overwritten with the fp32
-    float* dk_in;            //   per-v-head dq,dk (input of the group-sum kernel); untouched when HV == H
+    const uint16_t* q;  // [B,S,H,K]  bf16
+    const uint16_t* k;  // [B,S,H,K]  bf16
+    const float* g;     // [B,S,HV,K] fp32 natural-log gate
+    const float* b;     // [B,S,HV,K] fp32 (bf16 values)
+    const float* dAqk;  // [B,S,HV,64] fp32 (B1; lower triangle incl. diagonal read)
+    const float* dAkk;  // [B,S,HV,64] fp32 (B3; strictly lower triangle read)
+    float* dq_in;       // [B,S,HV,K] fp32 partials (B3).  NOTE: when HV != H they are overwritten with the fp32
+    float* dk_in;       //   per-v-head dq,dk (input of the group-sum kernel); untouched when HV == H
     const float* db_in;
     const float* dg_in;
-    uint16_t* dq;            // [B,S,H,K]  bf16 final (group-summed)
-    uint16_t* dk;            // [B,S,H,K]  bf16 final (group-summed)
-    uint16_t* db;            // [B,S,HV,K] bf16 final
-    float* dg;               // [B,S,HV,K] fp32 final (w.r.t. natural-log g)
+    uint16_t* dq;  // [B,S,H,K]  bf16 final (group-summed)
+    uint16_t* dk;  // [B,S,H,K]  bf16 final (group-summed)
+    uint16_t* db;  // [B,S,HV,K] bf16 final
+    float* dg;     // [B,S,HV,K] fp32 final (w.r.t. natural-log g)
     int B, S, H, HV, K;
     // Appended at the END.  partials_lane_order = 1: dq_in,dk_in,db_in,dg_in are in B3's lane-order layout (see
     // FlashTrainGDN2BwdWyDqkgArgs.partial_lane_order); dg then must NOT alias dg_in.  When HV != H the fp32 per-v-head
@@ -158,11 +158,11 @@ size_t flash_train_gdn2_chunk_backward_workspace_bytes(int B, int S, int H, int 
 // fp32 (bf16 values).  dht: optional final-state gradient fp32 [B,HV,V,K]; dh0: optional output fp32 [B,HV,V,K]
 // (gradient w.r.t. a zero initial state).  Outputs with FLA's dtypes: dq,dk [B,S,H,K] bf16 (group-summed),
 // dv [B,S,HV,V] bf16, dg [B,S,HV,K] fp32, db [B,S,HV,K] bf16, dw [B,S,HV,V] bf16.
-int flash_train_gdn2_chunk_backward_bf16(
-    const uint16_t* q, const uint16_t* k, const uint16_t* v, const float* g, const float* b, const float* wg,
-    const uint16_t* do_, const float* dht, uint16_t* dq, uint16_t* dk, uint16_t* dv, float* dg, uint16_t* db,
-    uint16_t* dw, float* dh0, int B, int S, int H, int HV, int K, int V, float scale, void* workspace,
-    size_t workspace_bytes, void* stream);
+int flash_train_gdn2_chunk_backward_bf16(const uint16_t* q, const uint16_t* k, const uint16_t* v, const float* g,
+                                         const float* b, const float* wg, const uint16_t* do_, const float* dht,
+                                         uint16_t* dq, uint16_t* dk, uint16_t* dv, float* dg, uint16_t* db,
+                                         uint16_t* dw, float* dh0, int B, int S, int H, int HV, int K, int V,
+                                         float scale, void* workspace, size_t workspace_bytes, void* stream);
 
 #ifdef __cplusplus
 }

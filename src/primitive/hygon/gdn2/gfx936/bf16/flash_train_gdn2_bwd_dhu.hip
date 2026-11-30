@@ -39,37 +39,38 @@ using gdn2_mmac::v4f;
 using gdn2_mmac::v4s;
 typedef unsigned short u16x8 __attribute__((ext_vector_type(8)));
 
-constexpr int kC = 64;   // chunk length (FLA BT)
-constexpr int kBV = 64;  // value columns per block
-constexpr int kNW = 4;   // waves per block
+constexpr int kC       = 64;  // chunk length (FLA BT)
+constexpr int kBV      = 64;  // value columns per block
+constexpr int kNW      = 4;   // waves per block
 constexpr int kThreads = 64 * kNW;
 
 // Block barrier waiting for LDS only (global memory is never read back in the loop).
 __device__ __forceinline__ void lds_barrier() {
     asm volatile("" ::: "memory");
     __builtin_amdgcn_s_waitcnt(0xC07F);
-    asm volatile("s_barrier" ::: "memory");  // not the builtin: it makes LLVM drain vmcnt(0) before every barrier on gfx936
+    asm volatile("s_barrier" ::
+                     : "memory");  // not the builtin: it makes LLVM drain vmcnt(0) before every barrier on gfx936
     asm volatile("" ::: "memory");
 }
 
-template <int K, bool DH_VK>
+template<int K, bool DH_VK>
 __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
     const uint16_t* __restrict__ qg, const uint16_t* __restrict__ kg, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ dout, const uint16_t* __restrict__ dv, const float* __restrict__ gl,
-    const float* __restrict__ dht, uint16_t* __restrict__ dh, uint16_t* __restrict__ dv2,
-    float* __restrict__ dh0, int S, int HV, int V, float scale) {
-    constexpr int KT16 = K / 16;
-    constexpr int KW = K / kNW;   // state columns (kk) owned by a wave
-    constexpr int TKW = KW / 16;  // 16-column tiles per wave
-    constexpr int TPW = 4 * TKW;  // dh^T tiles per wave: 4 v-tiles x TKW
-    constexpr int NK8 = KW / 8;   // consecutive t rows per lane of the qg / w load (= lanes per row)
-    constexpr int XSTR = kC + 4;  // X[kk][t]
-    constexpr int HSTR = K + 8;   // sDh[v][kk]  (rows stay 16B aligned)
-    constexpr int DSTR = kC + 4;  // sDT[v][t]
-    constexpr int VTSTR = kC + 4; // sVT[v][t]
-    constexpr int NH8 = K * kBV / 8 / kThreads;  // u16x8 of dh per thread
-    constexpr int KSTR = K + 8;   // kg tile row stride (16 rows per wave, shares the wave's X region)
-    constexpr int XREG = (KW * XSTR > 16 * KSTR) ? KW * XSTR : 16 * KSTR;  // X region per wave (elements)
+    const float* __restrict__ dht, uint16_t* __restrict__ dh, uint16_t* __restrict__ dv2, float* __restrict__ dh0,
+    int S, int HV, int V, float scale) {
+    constexpr int KT16  = K / 16;
+    constexpr int KW    = K / kNW;                 // state columns (kk) owned by a wave
+    constexpr int TKW   = KW / 16;                 // 16-column tiles per wave
+    constexpr int TPW   = 4 * TKW;                 // dh^T tiles per wave: 4 v-tiles x TKW
+    constexpr int NK8   = KW / 8;                  // consecutive t rows per lane of the qg / w load (= lanes per row)
+    constexpr int XSTR  = kC + 4;                  // X[kk][t]
+    constexpr int HSTR  = K + 8;                   // sDh[v][kk]  (rows stay 16B aligned)
+    constexpr int DSTR  = kC + 4;                  // sDT[v][t]
+    constexpr int VTSTR = kC + 4;                  // sVT[v][t]
+    constexpr int NH8   = K * kBV / 8 / kThreads;  // u16x8 of dh per thread
+    constexpr int KSTR  = K + 8;                   // kg tile row stride (16 rows per wave, shares the wave's X region)
+    constexpr int XREG  = (KW * XSTR > 16 * KSTR) ? KW * XSTR : 16 * KSTR;  // X region per wave (elements)
     static_assert(KW % 16 == 0 && NK8 * 8 == KW && NH8 >= 1, "wave split");
 
     __shared__ __align__(16) unsigned short sDh[kBV * HSTR];
@@ -79,7 +80,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
 
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
     const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
-    const int v0 = blockIdx.x * kBV;
+    const int v0  = blockIdx.x * kBV;
     const int bhv = blockIdx.y;
     const int b = bhv / HV, hv = bhv % HV;
     const int NT = S / kC;
@@ -95,9 +96,9 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
         if (dht == nullptr) {
             hreg[i] = v4f{0.f, 0.f, 0.f, 0.f};
         } else if (DH_VK) {  // dht[bhv][v][kk]
-            hreg[i] = *reinterpret_cast<const v4f*>(
-                dht + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K + tk * 16 + 4 * hq);
-        } else {             // dht[bhv][kk][v]
+            hreg[i] = *reinterpret_cast<const v4f*>(dht + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K +
+                                                    tk * 16 + 4 * hq);
+        } else {  // dht[bhv][kk][v]
 #pragma unroll
             for (int r = 0; r < 4; ++r)
                 hreg[i][r] = dht[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo];
@@ -107,12 +108,12 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
     // ---- addressing: wave-uniform bases + per-lane 32-bit offsets ----
     const std::size_t rowHVK = static_cast<std::size_t>(HV) * K;
     const std::size_t rowHVV = static_cast<std::size_t>(HV) * V;
-    const uint16_t* kB = kg + static_cast<std::size_t>(b) * S * rowHVK + static_cast<std::size_t>(hv) * K;
-    const uint16_t* qB = qg + static_cast<std::size_t>(b) * S * rowHVK + static_cast<std::size_t>(hv) * K;
-    const uint16_t* wB = w + static_cast<std::size_t>(b) * S * rowHVK + static_cast<std::size_t>(hv) * K;
-    const uint16_t* doB = dout + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
-    const uint16_t* dvB = dv + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
-    uint16_t* dv2B = dv2 + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
+    const uint16_t* kB       = kg + static_cast<std::size_t>(b) * S * rowHVK + static_cast<std::size_t>(hv) * K;
+    const uint16_t* qB       = qg + static_cast<std::size_t>(b) * S * rowHVK + static_cast<std::size_t>(hv) * K;
+    const uint16_t* wB       = w + static_cast<std::size_t>(b) * S * rowHVK + static_cast<std::size_t>(hv) * K;
+    const uint16_t* doB      = dout + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
+    const uint16_t* dvB      = dv + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
+    uint16_t* dv2B           = dv2 + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
     // gclast[b][n][hv][kk]: this lane's 4 consecutive kk of each of the wave's TKW tiles
     const float* glB = gl + (static_cast<std::size_t>(b) * NT * HV + hv) * K + wave * KW + 4 * hq;
 
@@ -121,8 +122,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
     const unsigned offK = static_cast<unsigned>((wave * 16 + (lane >> 3)) * rowHVK + 8 * (lane & 7));
     // qg / w: NK8 consecutive lanes take consecutive 16 B of one row (the wave's KW columns); a lane
     // owns NK8 consecutive t rows, so the transposed LDS write packs NK8 t per access.
-    const int rt0 = (lane / NK8) * NK8;
-    const int xc = (lane % NK8) * 8;  // column of the piece inside the wave's KW columns
+    const int rt0       = (lane / NK8) * NK8;
+    const int xc        = (lane % NK8) * 8;  // column of the piece inside the wave's KW columns
     const unsigned offQ = static_cast<unsigned>(rt0 * rowHVK + wave * KW + xc);
     // do: 8 lanes per row (128 B), a lane owns 2 consecutive t rows.
     const int dt0 = 2 * (tid / 8), dv8 = (tid % 8) * 8;
@@ -134,17 +135,20 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
     u16x8 pq[NK8], pw[NK8], pd[2], pv[2];
     v4f pgl[TKW];
     auto prefetch_a = [&](int n) {  // consumed before the first barrier or right after it
-        const int t0 = n * kC;
+        const int t0       = n * kC;
         const uint16_t* kc = kB + static_cast<std::size_t>(t0) * rowHVK;
 #pragma unroll
         for (int j = 0; j < KT16 / 2; ++j)
-            pa[j] = *reinterpret_cast<const u16x8*>(kc + offK + static_cast<std::size_t>(j / (K / 64)) * 8 * rowHVK + (j % (K / 64)) * 64);
+            pa[j] = *reinterpret_cast<const u16x8*>(kc + offK + static_cast<std::size_t>(j / (K / 64)) * 8 * rowHVK +
+                                                    (j % (K / 64)) * 64);
         const uint16_t* qc = qB + static_cast<std::size_t>(t0) * rowHVK;
 #pragma unroll
-        for (int r = 0; r < NK8; ++r) pq[r] = *reinterpret_cast<const u16x8*>(qc + offQ + static_cast<unsigned>(r * rowHVK));
+        for (int r = 0; r < NK8; ++r)
+            pq[r] = *reinterpret_cast<const u16x8*>(qc + offQ + static_cast<unsigned>(r * rowHVK));
         const uint16_t* dc = doB + static_cast<std::size_t>(t0) * rowHVV;
 #pragma unroll
-        for (int r = 0; r < 2; ++r) pd[r] = *reinterpret_cast<const u16x8*>(dc + offD + static_cast<unsigned>(r * rowHVV));
+        for (int r = 0; r < 2; ++r)
+            pd[r] = *reinterpret_cast<const u16x8*>(dc + offD + static_cast<unsigned>(r * rowHVV));
         const float* gc = glB + static_cast<std::size_t>(n) * rowHVK;
 #pragma unroll
         for (int j = 0; j < TKW; ++j) pgl[j] = *reinterpret_cast<const v4f*>(gc + 16 * j);
@@ -152,7 +156,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
     auto prefetch_w = [&](int n) {
         const uint16_t* wc = wB + static_cast<std::size_t>(n * kC) * rowHVK;
 #pragma unroll
-        for (int r = 0; r < NK8; ++r) pw[r] = *reinterpret_cast<const u16x8*>(wc + offQ + static_cast<unsigned>(r * rowHVK));
+        for (int r = 0; r < NK8; ++r)
+            pw[r] = *reinterpret_cast<const u16x8*>(wc + offQ + static_cast<unsigned>(r * rowHVK));
     };
     auto prefetch_v = [&](int n) {
         const uint16_t* vc = dvB + static_cast<std::size_t>(n * kC) * rowHVV;
@@ -172,7 +177,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
             if constexpr (NK8 == 4)
                 *reinterpret_cast<u16x4*>(xp) = u16x4{p[0][qq], p[1][qq], p[2][qq], p[3][qq]};
             else
-                *reinterpret_cast<unsigned*>(xp) = static_cast<unsigned>(p[0][qq]) | (static_cast<unsigned>(p[1][qq]) << 16);
+                *reinterpret_cast<unsigned*>(xp) =
+                    static_cast<unsigned>(p[0][qq]) | (static_cast<unsigned>(p[1][qq]) << 16);
         }
     };
 
@@ -182,7 +188,8 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
         // ---- kg tile -> wave-private X (free here: the previous chunk's last GEMM has read w^T, qg^T is written after barrier 1) ----
 #pragma unroll
         for (int j = 0; j < KT16 / 2; ++j)
-            *reinterpret_cast<u16x8*>(xw + (8 * (j / (K / 64)) + (lane >> 3)) * KSTR + 64 * (j % (K / 64)) + 8 * (lane & 7)) = pa[j];
+            *reinterpret_cast<u16x8*>(xw + (8 * (j / (K / 64)) + (lane >> 3)) * KSTR + 64 * (j % (K / 64)) +
+                                      8 * (lane & 7)) = pa[j];
 
         // ---- stage this chunk: dh bf16, do^T -> LDS ----
 #pragma unroll
@@ -215,14 +222,15 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
         // ---- dh rows out of sDh: ready since the barrier ----
         {
             if constexpr (DH_VK) {
-                uint16_t* hc = dh + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * V * K + static_cast<std::size_t>(v0) * K;
+                uint16_t* hc =
+                    dh + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * V * K + static_cast<std::size_t>(v0) * K;
 #pragma unroll
                 for (int r = 0; r < NH8; ++r) {
                     const int e = tid + r * kThreads, vr = e / (K / 8), c = (e % (K / 8)) * 8;
                     *reinterpret_cast<u16x8*>(hc + vr * K + c) = *reinterpret_cast<const u16x8*>(sDh + vr * HSTR + c);
                 }
             } else {
-                uint16_t* hc = dh + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * K * V + v0;
+                uint16_t* hc      = dh + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * K * V + v0;
                 constexpr int UPR = kBV / 8, HKSTEP = kThreads / UPR;
                 const int hkk = tid / UPR, uv8 = (tid % UPR) * 8;
 #pragma unroll
@@ -242,7 +250,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
             const int tv = i / TKW, tkl = i % TKW;
             const unsigned short* ap = sDT + (tv * 16 + lo) * DSTR + hi4;
             const unsigned short* bp = xw + (tkl * 16 + pl) * XSTR + hi4;
-            v4f acc = {0.f, 0.f, 0.f, 0.f};
+            v4f acc                  = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int k0 = 0; k0 < kC; k0 += 16)
                 acc = __builtin_amdgcn_mmac_f32_16x16x16bf16(*reinterpret_cast<const v4s*>(ap + k0),
@@ -269,19 +277,23 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
                 for (int jj = 0; jj < KT16 / 2; ++jj) {
                     const u16x8 bb0 = *reinterpret_cast<const u16x8*>(b0 + 32 * jj);
                     const u16x8 bb1 = *reinterpret_cast<const u16x8*>(b1 + 32 * jj);
-                    const v4s alo = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 0, 1, 2, 3));
-                    const v4s ahi = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 4, 5, 6, 7));
-                    acc0 = __builtin_amdgcn_mmac_f32_16x16x16bf16(alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 0, 1, 2, 3)), acc0);
-                    acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 0, 1, 2, 3)), acc1);
-                    acc0 = __builtin_amdgcn_mmac_f32_16x16x16bf16(ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 4, 5, 6, 7)), acc0);
-                    acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 4, 5, 6, 7)), acc1);
+                    const v4s alo   = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 0, 1, 2, 3));
+                    const v4s ahi   = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 4, 5, 6, 7));
+                    acc0            = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 0, 1, 2, 3)), acc0);
+                    acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 0, 1, 2, 3)), acc1);
+                    acc0 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 4, 5, 6, 7)), acc0);
+                    acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 4, 5, 6, 7)), acc1);
                 }
                 u16x8 o;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const float x = bf2f(pv[P][e]) + (e < 4 ? acc0[e] : acc1[e - 4]);
-                    const unsigned short ob = f2bf(x);
-                    o[e] = ob;
+                    const float x                           = bf2f(pv[P][e]) + (e < 4 ? acc0[e] : acc1[e - 4]);
+                    const unsigned short ob                 = f2bf(x);
+                    o[e]                                    = ob;
                     sVT[(32 * P + 8 * hq + e) * VTSTR + tw] = static_cast<unsigned short>(ob ^ 0x8000u);  // -dv2
                 }
                 *reinterpret_cast<u16x8*>(oc + 32 * P) = o;
@@ -297,7 +309,7 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
             const int tv = i / TKW, tkl = i % TKW;
             const unsigned short* ap = sVT + (tv * 16 + lo) * VTSTR + hi4;
             const unsigned short* bp = xw + (tkl * 16 + pl) * XSTR + hi4;
-            v4f acc = hreg[i];
+            v4f acc                  = hreg[i];
 #pragma unroll
             for (int k0 = 0; k0 < kC; k0 += 16)
                 acc = __builtin_amdgcn_mmac_f32_16x16x16bf16(*reinterpret_cast<const v4s*>(ap + k0),
@@ -311,17 +323,19 @@ __global__ __launch_bounds__(kThreads) void gdn2_bwd_dhu_kernel(
         for (int i = 0; i < TPW; ++i) {
             const int tv = i / TKW, tk = wave * TKW + i % TKW;
             if constexpr (DH_VK) {  // dh0[bhv][v][kk]
-                *reinterpret_cast<v4f*>(dh0 + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K + tk * 16 + 4 * hq) = hreg[i];
-            } else {      // dh0[bhv][kk][v]
+                *reinterpret_cast<v4f*>(dh0 + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K + tk * 16 +
+                                        4 * hq) = hreg[i];
+            } else {  // dh0[bhv][kk][v]
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
-                    dh0[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo] = hreg[i][r];
+                    dh0[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo] =
+                        hreg[i][r];
             }
         }
     }
 }
 
-template <int K, bool DH_VK>
+template<int K, bool DH_VK>
 int launch(const FlashTrainGDN2BwdDhuArgs& a, hipStream_t st) {
     dim3 grid(a.V / kBV, a.B * a.HV);
     hipLaunchKernelGGL((gdn2_bwd_dhu_kernel<K, DH_VK>), grid, dim3(kThreads), 0, st, a.qg, a.kg, a.w, a.do_, a.dv_local,

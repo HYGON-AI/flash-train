@@ -15,11 +15,11 @@ extern "C" {
 // ---- B1 dv_local (implemented) ----
 //   dv_local[s] = sum_{t >= s, same chunk} scale * 2^(gc_t - gc_s) * (q_t . k_s) * do_t
 typedef struct FlashTrainGDNBwdDvLocalArgs {
-    const uint16_t* q;     // [B,S,H,K]  bf16
-    const uint16_t* k;     // [B,S,H,K]  bf16
-    const uint16_t* do_;   // [B,S,HV,V] bf16
-    const float* gc;       // [B,S,HV]   fp32, log2 units
-    uint16_t* dv_local;    // [B,S,HV,V] bf16 (output)
+    const uint16_t* q;    // [B,S,H,K]  bf16
+    const uint16_t* k;    // [B,S,H,K]  bf16
+    const uint16_t* do_;  // [B,S,HV,V] bf16
+    const float* gc;      // [B,S,HV]   fp32, log2 units
+    uint16_t* dv_local;   // [B,S,HV,V] bf16 (output)
     int B, S, H, HV, K, V;
     float scale;
 } FlashTrainGDNBwdDvLocalArgs;
@@ -47,8 +47,8 @@ typedef struct FlashTrainGDNBwdDhuArgs {
                                //   [B,HV,V,K] if dh_vk else [B,HV,K,V]
     int B, S, H, HV, K, V;
     float scale;
-    int dh_vk;                 // 1: dh [B,S/64,HV,V,K] (V-first, what B3 reads, as state_h h_vk=1)
-                               // 0: dh [B,S/64,HV,K,V] (FLA default layout)
+    int dh_vk;  // 1: dh [B,S/64,HV,V,K] (V-first, what B3 reads, as state_h h_vk=1)
+                // 0: dh [B,S/64,HV,K,V] (FLA default layout)
 } FlashTrainGDNBwdDhuArgs;
 
 int flash_train_gdn_bwd_dhu_bf16(const FlashTrainGDNBwdDhuArgs* args, void* stream);
@@ -98,19 +98,19 @@ int flash_train_gdn_bwd_dqkwg_dg_planes(int K);
 // No ln2 factors (FLA convention: dg is w.r.t. the natural-log g).  dk_out is per v-head [B,S,HV,K]; dk_in may
 // alias dk_out.  Group sum to the H key heads is flash_train_gdn_bwd_groupsum_bf16.
 typedef struct FlashTrainGDNBwdWyArgs {
-    const uint16_t* k;          // [B,S,H,K]  bf16
-    const uint16_t* v;          // [B,S,HV,V] bf16
-    const uint16_t* A;          // [B,S,HV,64] bf16 (intra kernel, FLA layout)
-    const uint16_t* dw;         // [B,S,HV,K] bf16 (B3 output)
-    const uint16_t* dv2;        // [B,S,HV,V] bf16 (B2 output)
-    const uint16_t* dk_in;      // [B,S,HV,K] bf16 (B3 output)
-    const float* beta;          // [B,S,HV] fp32
-    const float* gc;            // [B,S,HV] fp32, chunk-local cumsum, log2 units
-    const float* dg_planes;     // [P][B,S,HV] fp32 (B3 output), P = flash_train_gdn_bwd_dqkwg_dg_planes(K)
-    uint16_t* dk;               // [B,S,HV,K] bf16 (output, per v-head)
-    uint16_t* dv;               // [B,S,HV,V] bf16 (output)
-    float* dg;                  // [B,S,HV] fp32 (output, final)
-    float* dbeta;               // [B,S,HV] fp32 (output)
+    const uint16_t* k;       // [B,S,H,K]  bf16
+    const uint16_t* v;       // [B,S,HV,V] bf16
+    const uint16_t* A;       // [B,S,HV,64] bf16 (intra kernel, FLA layout)
+    const uint16_t* dw;      // [B,S,HV,K] bf16 (B3 output)
+    const uint16_t* dv2;     // [B,S,HV,V] bf16 (B2 output)
+    const uint16_t* dk_in;   // [B,S,HV,K] bf16 (B3 output)
+    const float* beta;       // [B,S,HV] fp32
+    const float* gc;         // [B,S,HV] fp32, chunk-local cumsum, log2 units
+    const float* dg_planes;  // [P][B,S,HV] fp32 (B3 output), P = flash_train_gdn_bwd_dqkwg_dg_planes(K)
+    uint16_t* dk;            // [B,S,HV,K] bf16 (output, per v-head)
+    uint16_t* dv;            // [B,S,HV,V] bf16 (output)
+    float* dg;               // [B,S,HV] fp32 (output, final)
+    float* dbeta;            // [B,S,HV] fp32 (output)
     int B, S, H, HV, K, V;
 } FlashTrainGDNBwdWyArgs;
 
@@ -118,10 +118,10 @@ int flash_train_gdn_bwd_wy_bf16(const FlashTrainGDNBwdWyArgs* args, void* stream
 
 // out[b,s,hk,:] = sum_{g<HV/H} in[b,s,hk*(HV/H)+g,:] for dq and dk in one launch (fp32 sum, bf16 out).
 typedef struct FlashTrainGDNBwdGroupSumArgs {
-    const uint16_t* dq_in;      // [B,S,HV,K]
-    const uint16_t* dk_in;      // [B,S,HV,K]
-    uint16_t* dq;               // [B,S,H,K]
-    uint16_t* dk;               // [B,S,H,K]
+    const uint16_t* dq_in;  // [B,S,HV,K]
+    const uint16_t* dk_in;  // [B,S,HV,K]
+    uint16_t* dq;           // [B,S,H,K]
+    uint16_t* dk;           // [B,S,H,K]
     int B, S, H, HV, K;
 } FlashTrainGDNBwdGroupSumArgs;
 

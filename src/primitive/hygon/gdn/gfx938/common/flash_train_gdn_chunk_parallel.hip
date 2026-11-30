@@ -25,13 +25,11 @@ using gdn_mmac::v4f;
 using gdn_mmac::v4s;
 typedef unsigned short u16x8 __attribute__((ext_vector_type(8)));
 
-constexpr int kC = 64;
+constexpr int kC       = 64;
 constexpr int kThreads = 256;
 constexpr float kLog2e = 1.4426950408889634f;
 
-__device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) {
-    return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);
-}
+__device__ __forceinline__ v4f mmac(v4s a, v4s b, v4f c) { return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c); }
 
 // ============================================================================ intra
 constexpr int kIT = 1024;  // 16 waves; LDS is ~25 KB so two blocks share a CU
@@ -46,7 +44,7 @@ struct TileRegs {
     u16x4 x[4];
 };
 
-template <int N>
+template<int N>
 __device__ __forceinline__ void load_tile(TileRegs& t, const uint16_t* src, std::size_t rstride, int u) {
     if (u < 16 * (N / 4)) {
         const int sq = (u & 3) | (((u >> 5) & 3) << 2);
@@ -57,9 +55,9 @@ __device__ __forceinline__ void load_tile(TileRegs& t, const uint16_t* src, std:
     }
 }
 
-template <int N, int BS, bool TWO_SCALES>
-__device__ __forceinline__ void store_tile(unsigned short* dst, const TileRegs& t, const float* sc0,
-                                           const float* sc1, int u) {
+template<int N, int BS, bool TWO_SCALES>
+__device__ __forceinline__ void store_tile(unsigned short* dst, const TileRegs& t, const float* sc0, const float* sc1,
+                                           int u) {
     if (u < 16 * (N / 4)) {
         const int sq = (u & 3) | (((u >> 5) & 3) << 2);
         const int nq = ((u >> 2) & 7) | ((u >> 7) << 3);
@@ -81,34 +79,34 @@ __device__ __forceinline__ void store_tile(unsigned short* dst, const TileRegs& 
     }
 }
 
-template <int K, int V, bool WRITE_A>
-__global__ __launch_bounds__(kIT) void gdn_intra_kernel(
-    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
-    const float* __restrict__ g, const float* __restrict__ beta,
-    uint16_t* __restrict__ w, uint16_t* __restrict__ u, float* __restrict__ gc_out,
-    uint16_t* __restrict__ A_out, int S, int H, int HV) {
+template<int K, int V, bool WRITE_A>
+__global__ __launch_bounds__(kIT) void gdn_intra_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+                                                        const float* __restrict__ g, const float* __restrict__ beta,
+                                                        uint16_t* __restrict__ w, uint16_t* __restrict__ u,
+                                                        float* __restrict__ gc_out, uint16_t* __restrict__ A_out, int S,
+                                                        int H, int HV) {
     constexpr int KMAX = K > V ? K : V;
-    constexpr int KS = K + 4;        // sK row stride (bf16)
-    constexpr int OS = KMAX + 8;     // output staging stride (bf16, 16B rows)
-    constexpr int XS = kC + 4;       // fp32 64x64 stride
-    constexpr int BS = kC + 4;       // bf16 [n][s] operand stride
+    constexpr int KS   = K + 4;     // sK row stride (bf16)
+    constexpr int OS   = KMAX + 8;  // output staging stride (bf16, 16B rows)
+    constexpr int XS   = kC + 4;    // fp32 64x64 stride
+    constexpr int BS   = kC + 4;    // bf16 [n][s] operand stride
     // One scratch region, reused by every phase: 17408 B for V,K <= 128 (the fp32 64x64 X tile sets
     // it), grown to 34816 B only when KMAX = 256 (kb^T / vb^T [KMAX][BS] bf16 and the w/u staging
     // [64][OS] bf16 no longer fit), so every V <= 128 instance keeps its LDS size.
     constexpr int RA0 = kC * XS * 4 > KMAX * BS * 2 ? kC * XS * 4 : KMAX * BS * 2;
-    constexpr int RA = RA0 > kC * OS * 2 ? RA0 : kC * OS * 2;
+    constexpr int RA  = RA0 > kC * OS * 2 ? RA0 : kC * OS * 2;
     static_assert(kC * KS * 2 <= RA && KMAX * BS * 2 <= RA && kC * OS * 2 <= RA, "region RA too small");
     // RA holds, in turn: k tile -> X (M strictly-lower tiles + Inv^T upper tiles, one
     // fp32 64x64) -> kb^T / vb^T (bf16 [n][s]) -> w/u output staging.
     __shared__ __align__(16) unsigned char sRA[RA];
     __shared__ __align__(16) float sRB[7 * 256];  // sX (3 x 16x16) + sD (4 x 16x16) solver scratch
     __shared__ float sGc[kC], sB[kC], sE[kC];
-    unsigned short* sK = reinterpret_cast<unsigned short*>(sRA);
-    float* sXm = reinterpret_cast<float*>(sRA);
-    unsigned short* sT = reinterpret_cast<unsigned short*>(sRA);
+    unsigned short* sK  = reinterpret_cast<unsigned short*>(sRA);
+    float* sXm          = reinterpret_cast<float*>(sRA);
+    unsigned short* sT  = reinterpret_cast<unsigned short*>(sRA);
     unsigned short* sKO = reinterpret_cast<unsigned short*>(sRA);
-    float* sX = sRB;
-    float* sD = sRB + 3 * 256;
+    float* sX           = sRB;
+    float* sD           = sRB + 3 * 256;
 
     const int tid = threadIdx.x, lane = tid & 63;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
@@ -118,8 +116,8 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(
     // and every global stream of the kernel ran ~2.5% (A off) / ~12% (A on) slower.
     const int lin = blockIdx.y * gridDim.x + blockIdx.x;
     const int hv = lin % HV, n = (lin / HV) % gridDim.x, b = lin / HV / gridDim.x;
-    const int hk = hv / (HV / H);
-    const int t0 = n * kC;
+    const int hk           = hv / (HV / H);
+    const int t0           = n * kC;
     const std::size_t row0 = static_cast<std::size_t>(b) * S + t0;
 
     // kb^T / vb^T source tiles: issue the global loads now, consume them after the solve.
@@ -130,11 +128,11 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(
     // ---- stage k, gates ----
     {
         const uint16_t* kp = k + (row0 * H + hk) * K;
-        constexpr int PER = K / 8;
+        constexpr int PER  = K / 8;
         for (int e = tid; e < kC * PER; e += kIT) {
             const int t = e / PER, c = (e % PER) * 8;
             const u16x8 x = *reinterpret_cast<const u16x8*>(kp + static_cast<std::size_t>(t) * H * K + c);
-            *reinterpret_cast<u16x4*>(sK + t * KS + c) = u16x4{x[0], x[1], x[2], x[3]};
+            *reinterpret_cast<u16x4*>(sK + t * KS + c)     = u16x4{x[0], x[1], x[2], x[3]};
             *reinterpret_cast<u16x4*>(sK + t * KS + c + 4) = u16x4{x[4], x[5], x[6], x[7]};
         }
         if (wave == 0) {
@@ -144,10 +142,10 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(
                 const float y = __shfl_up(x, o, 64);
                 if (lane >= o) x += y;
             }
-            const float bt = beta[(row0 + lane) * HV + hv];
-            sGc[lane] = x;
-            sB[lane] = bt;
-            sE[lane] = exp2f(x);
+            const float bt                  = beta[(row0 + lane) * HV + hv];
+            sGc[lane]                       = x;
+            sB[lane]                        = bt;
+            sE[lane]                        = exp2f(x);
             gc_out[(row0 + lane) * HV + hv] = x;
         }
     }
@@ -166,7 +164,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(
         }
         __syncthreads();  // sK is overwritten by X below
         if (tn <= tm) {
-            const int r = tm * 16 + lo;
+            const int r    = tm * 16 + lo;
             const float br = sB[r], gr = sGc[r];
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
@@ -193,7 +191,7 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
             sXm[(base + j) * XS + base + i] = col[i];
-            sD[blk * 256 + i * 16 + j] = col[i];
+            sD[blk * 256 + i * 16 + j]      = col[i];
         }
     }
     __syncthreads();
@@ -209,22 +207,20 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(
                 const float* bp = sXm + (bj * 16 + lo) * XS + bm * 16 + hq * 2;
 #pragma unroll
                 for (int k0 = 0; k0 < 16; k0 += 8)
-                    acc = __builtin_amdgcn_mmac_f32_16x16x8tf32(
-                        *reinterpret_cast<const gdn_mmac::v2f*>(ap + k0),
-                        *reinterpret_cast<const gdn_mmac::v2f*>(bp + k0), acc);
+                    acc = __builtin_amdgcn_mmac_f32_16x16x8tf32(*reinterpret_cast<const gdn_mmac::v2f*>(ap + k0),
+                                                                *reinterpret_cast<const gdn_mmac::v2f*>(bp + k0), acc);
             }
 #pragma unroll
             for (int q = 0; q < 4; ++q) sX[bj * 256 + (hq + 4 * q) * 16 + lo] = acc[q];
             asm volatile("" ::: "memory");
             __builtin_amdgcn_wave_barrier();
-            v4f acc2 = {0.f, 0.f, 0.f, 0.f};
+            v4f acc2        = {0.f, 0.f, 0.f, 0.f};
             const float* ap = sX + bj * 256 + lo * 16 + hq * 2;
             const float* bp = sD + bi * 256 + lo * 16 + hq * 2;
 #pragma unroll
             for (int k0 = 0; k0 < 16; k0 += 8)
-                acc2 = __builtin_amdgcn_mmac_f32_16x16x8tf32(
-                    *reinterpret_cast<const gdn_mmac::v2f*>(ap + k0),
-                    *reinterpret_cast<const gdn_mmac::v2f*>(bp + k0), acc2);
+                acc2 = __builtin_amdgcn_mmac_f32_16x16x8tf32(*reinterpret_cast<const gdn_mmac::v2f*>(ap + k0),
+                                                             *reinterpret_cast<const gdn_mmac::v2f*>(bp + k0), acc2);
 #pragma unroll
             for (int q = 0; q < 4; ++q) sXm[(bj * 16 + lo) * XS + bi * 16 + hq + 4 * q] = -acc2[q];
             asm volatile("" ::: "memory");
@@ -275,11 +271,11 @@ __global__ __launch_bounds__(kIT) void gdn_intra_kernel(
     // ---- out[t][n] = sum_s Inv[t][s] T[n][s]; acc held in registers, then staged into sKO ----
     auto gemm_out = [&](auto nn) {
         constexpr int NN = decltype(nn)::value;
-        constexpr int R = NN / 64;
+        constexpr int R  = NN / 64;
         v4f acc[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            acc[r] = v4f{0.f, 0.f, 0.f, 0.f};
+            acc[r]                   = v4f{0.f, 0.f, 0.f, 0.f};
             const unsigned short* bp = sT + (((wave >> 2) + 4 * r) * 16 + lo) * BS + hi4;
 #pragma unroll
             for (int bs = 0; bs < 4; ++bs)
@@ -342,45 +338,46 @@ constexpr int kCoVB = 32;  // columns of V per pass
 constexpr int kCoNP = 4;   // passes per block (BV = kCoVB * kCoNP = 128)
 constexpr int kCoOG = 2;   // passes whose output is staged together
 
-template <int K, int VB, int NP, int OG>
-__global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(
-    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
-    const uint16_t* __restrict__ vn, const uint16_t* __restrict__ h,
-    const float* __restrict__ gc, uint16_t* __restrict__ o,
-    int S, int H, int HV, int V, float scale) {
+template<int K, int VB, int NP, int OG>
+__global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* __restrict__ q,
+                                                               const uint16_t* __restrict__ k,
+                                                               const uint16_t* __restrict__ vn,
+                                                               const uint16_t* __restrict__ h,
+                                                               const float* __restrict__ gc, uint16_t* __restrict__ o,
+                                                               int S, int H, int HV, int V, float scale) {
     constexpr int KT16 = K / 16, VT16 = VB / 16, BV = VB * NP;
     constexpr int VS = kC + 4, HS = K + 4, OS = OG * VB + 4;
     constexpr int HPER = K / 8, NH = (VB * HPER + kThreads - 1) / kThreads;
     constexpr int VPER = VB / 8, NV = (kC * VPER + kThreads - 1) / kThreads;
     constexpr int OPER = OG * VB / 8;
-    constexpr int HSZ = (VB * HS > kC * OS) ? VB * HS : kC * OS;
+    constexpr int HSZ  = (VB * HS > kC * OS) ? VB * HS : kC * OS;
     static_assert(NP % OG == 0, "output groups tile the passes");
-    constexpr int KS = K + 4;  // sK[s][kk]
+    constexpr int KS  = K + 4;  // sK[s][kk]
     constexpr int BUF = (HSZ + VB * VS > kC * KS) ? HSZ + VB * VS : kC * KS;
     __shared__ __align__(16) unsigned short sBuf[BUF];
     __shared__ float sGc[kC];
-    unsigned short* const sH = sBuf;  // h pass, later the output staging
+    unsigned short* const sH  = sBuf;  // h pass, later the output staging
     unsigned short* const sVT = sBuf + HSZ;
-    unsigned short* const sO = sH;
-    unsigned short* const sK = sBuf;  // k tile, only alive during P = q k^T
+    unsigned short* const sO  = sH;
+    unsigned short* const sK  = sBuf;  // k tile, only alive during P = q k^T
 
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
     const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
     const int NT = S / kC, nvb = V / BV;
-    int id = blockIdx.x;
-    const int hv = id % HV;
-    id /= HV;
-    const int v0 = (id % nvb) * BV;
-    id /= nvb;
+    int id        = blockIdx.x;
+    const int hv  = id % HV;
+    id           /= HV;
+    const int v0  = (id % nvb) * BV;
+    id           /= nvb;
     const int n = id % NT, b = id / NT;
-    const int hk = hv / (HV / H);
-    const std::size_t row0 = static_cast<std::size_t>(b) * S + n * kC;
+    const int hk            = hv / (HV / H);
+    const std::size_t row0  = static_cast<std::size_t>(b) * S + n * kC;
     const std::size_t qkRow = static_cast<std::size_t>(H) * K;
     const int tm = wave, tr = tm * 16 + lo;
-    const int fl = 4 * (lo & 3) + (lo >> 2);
+    const int fl       = 4 * (lo & 3) + (lo >> 2);
     const uint16_t* qB = q + row0 * qkRow + static_cast<std::size_t>(hk) * K + hi4;
-    const uint16_t* hB = h + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * V * K +
-                         static_cast<std::size_t>(v0) * K;
+    const uint16_t* hB =
+        h + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * V * K + static_cast<std::size_t>(v0) * K;
     const uint16_t* vB = vn + (row0 * HV + hv) * V + v0;
 
     // ---- every global load of the prologue is issued before the first wait ----
@@ -391,15 +388,15 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(
         for (int i = 0; i < NH; ++i) {
             const int e = tid + i * kThreads;
             if (NH * kThreads == VB * HPER || e < VB * HPER)
-                xh[j][i] = *reinterpret_cast<const u16x8*>(
-                    hB + static_cast<std::size_t>(j * VB + e / HPER) * K + (e % HPER) * 8);
+                xh[j][i] = *reinterpret_cast<const u16x8*>(hB + static_cast<std::size_t>(j * VB + e / HPER) * K +
+                                                           (e % HPER) * 8);
         }
 #pragma unroll
         for (int i = 0; i < NV; ++i) {
             const int e = tid + i * kThreads;
             if (NV * kThreads == kC * VPER || e < kC * VPER)
-                xv[j][i] = *reinterpret_cast<const u16x8*>(
-                    vB + static_cast<std::size_t>(e / VPER) * HV * V + j * VB + (e % VPER) * 8);
+                xv[j][i] = *reinterpret_cast<const u16x8*>(vB + static_cast<std::size_t>(e / VPER) * HV * V + j * VB +
+                                                           (e % VPER) * 8);
         }
     }
     constexpr int KPER = K / 8, NK = kC * KPER / kThreads;
@@ -408,7 +405,8 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(
 #pragma unroll
     for (int i = 0; i < NK; ++i) {
         const int e = tid + i * kThreads;
-        xk[i] = *reinterpret_cast<const u16x8*>(k + (row0 + e / KPER) * qkRow + static_cast<std::size_t>(hk) * K + (e % KPER) * 8);
+        xk[i]       = *reinterpret_cast<const u16x8*>(k + (row0 + e / KPER) * qkRow + static_cast<std::size_t>(hk) * K +
+                                                      (e % KPER) * 8);
     }
     v4s qa[KT16];
 #pragma unroll
@@ -420,7 +418,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(
 #pragma unroll
     for (int i = 0; i < NK; ++i) {
         const int e = tid + i * kThreads, s = e / KPER, c = (e % KPER) * 8;
-        *reinterpret_cast<u16x4*>(sK + s * KS + c) = u16x4{xk[i][0], xk[i][1], xk[i][2], xk[i][3]};
+        *reinterpret_cast<u16x4*>(sK + s * KS + c)     = u16x4{xk[i][0], xk[i][1], xk[i][2], xk[i][3]};
         *reinterpret_cast<u16x4*>(sK + s * KS + c + 4) = u16x4{xk[i][4], xk[i][5], xk[i][6], xk[i][7]};
     }
     __syncthreads();
@@ -444,7 +442,8 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(
             if (NH * kThreads == VB * HPER || e < VB * HPER) {
                 const int vr = e / HPER, c = (e % HPER) * 8;
                 *reinterpret_cast<u16x4*>(sH + vr * HS + c) = u16x4{xh[j][i][0], xh[j][i][1], xh[j][i][2], xh[j][i][3]};
-                *reinterpret_cast<u16x4*>(sH + vr * HS + c + 4) = u16x4{xh[j][i][4], xh[j][i][5], xh[j][i][6], xh[j][i][7]};
+                *reinterpret_cast<u16x4*>(sH + vr * HS + c + 4) =
+                    u16x4{xh[j][i][4], xh[j][i][5], xh[j][i][6], xh[j][i][7]};
             }
         }
 #pragma unroll
@@ -472,9 +471,9 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(
         if (ts <= tm) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const int c = ts * 16 + hq + 4 * i;
+                const int c   = ts * 16 + hq + 4 * i;
                 const float x = (c <= tr) ? pacc[ts][i] * exp2f(gt - sGc[c]) * scale : 0.0f;
-                af[ts][i] = static_cast<short>(f2bf(x));
+                af[ts][i]     = static_cast<short>(f2bf(x));
             }
         }
     }
@@ -490,10 +489,9 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(
 #pragma unroll
         for (int tv = 0; tv < VT16; ++tv) {
             const unsigned short* hp = sH + (tv * 16 + fl) * HS + hi4;
-            v4f acc = {0.f, 0.f, 0.f, 0.f};
+            v4f acc                  = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-            for (int tk = 0; tk < KT16; ++tk)
-                acc = mmac(qa[tk], *reinterpret_cast<const v4s*>(hp + 16 * tk), acc);
+            for (int tk = 0; tk < KT16; ++tk) acc = mmac(qa[tk], *reinterpret_cast<const v4s*>(hp + 16 * tk), acc);
             og[j % OG][tv] = acc * et;
         }
 #pragma unroll
@@ -534,18 +532,23 @@ extern "C" int flash_train_gdn_intra_bf16(const FlashTrainGDNIntraArgs* a, void*
     if (a->S % kC || a->HV % a->H) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     dim3 grid(a->S / kC, a->B * a->HV);
-#define L(KK, VV)                                                                                     \
-    if (a->K == KK && a->V == VV) {                                                                   \
-        if (a->A) {                                                                                   \
-            hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, true>), grid, dim3(kIT), 0, st, a->k, a->v,  \
-                               a->g, a->beta, a->w, a->u, a->gc, a->A, a->S, a->H, a->HV);            \
-        } else {                                                                                      \
-            hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, false>), grid, dim3(kIT), 0, st, a->k, a->v, \
-                               a->g, a->beta, a->w, a->u, a->gc, nullptr, a->S, a->H, a->HV);         \
-        }                                                                                             \
-        return hipGetLastError() == hipSuccess ? 0 : 5;                                               \
+#define L(KK, VV)                                                                                                    \
+    if (a->K == KK && a->V == VV) {                                                                                  \
+        if (a->A) {                                                                                                  \
+            hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, true>), grid, dim3(kIT), 0, st, a->k, a->v, a->g, a->beta,  \
+                               a->w, a->u, a->gc, a->A, a->S, a->H, a->HV);                                          \
+        } else {                                                                                                     \
+            hipLaunchKernelGGL((gdn_intra_kernel<KK, VV, false>), grid, dim3(kIT), 0, st, a->k, a->v, a->g, a->beta, \
+                               a->w, a->u, a->gc, nullptr, a->S, a->H, a->HV);                                       \
+        }                                                                                                            \
+        return hipGetLastError() == hipSuccess ? 0 : 5;                                                              \
     }
-    L(128, 256) L(64, 256) L(128, 128) L(64, 128) L(128, 64) L(64, 64)
+    L(128, 256)
+    L(64, 256)
+    L(128, 128)
+    L(64, 128)
+    L(128, 64)
+    L(64, 64)
 #undef L
     return 2;
 }
@@ -556,15 +559,21 @@ extern "C" int flash_train_gdn_chunk_o_bf16(const FlashTrainGDNChunkOArgs* a, vo
     hipStream_t st = static_cast<hipStream_t>(stream);
     // Whole-V blocks when V allows it (q / k / P done once per chunk-head), else half-V.
     const bool wide = a->V % (kCoVB * kCoNP) == 0;
-    const int bv = wide ? kCoVB * kCoNP : kCoVB * 2;
+    const int bv    = wide ? kCoVB * kCoNP : kCoVB * 2;
     const dim3 grid(static_cast<unsigned>((a->V / bv) * (a->S / kC) * a->B * a->HV));
-#define CO_LAUNCH(KK, NPP)                                                                         \
-    hipLaunchKernelGGL((gdn_chunk_o_kernel<KK, kCoVB, NPP, kCoOG>), grid, dim3(kThreads), 0, st, \
-                       a->q, a->k, a->v_new, a->h, a->gc, a->o, a->S, a->H, a->HV, a->V, a->scale)
+#define CO_LAUNCH(KK, NPP)                                                                                             \
+    hipLaunchKernelGGL((gdn_chunk_o_kernel<KK, kCoVB, NPP, kCoOG>), grid, dim3(kThreads), 0, st, a->q, a->k, a->v_new, \
+                       a->h, a->gc, a->o, a->S, a->H, a->HV, a->V, a->scale)
     if (a->K == 128) {
-        if (wide) CO_LAUNCH(128, kCoNP); else CO_LAUNCH(128, 2);
+        if (wide)
+            CO_LAUNCH(128, kCoNP);
+        else
+            CO_LAUNCH(128, 2);
     } else if (a->K == 64) {
-        if (wide) CO_LAUNCH(64, kCoNP); else CO_LAUNCH(64, 2);
+        if (wide)
+            CO_LAUNCH(64, kCoNP);
+        else
+            CO_LAUNCH(64, 2);
     } else {
         return 2;
     }

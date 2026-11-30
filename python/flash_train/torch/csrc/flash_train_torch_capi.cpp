@@ -105,6 +105,7 @@ unsigned char executeGdnPlan(void* plan, void* workspace, std::uint64_t workspac
 
 void destroyGdnPlan(void* plan) {
     if (plan) ftrainPlanDestroy(static_cast<FTrainPlan>(plan));
+}
 
 FTrainStorageView makeKdaView(const KdaBridgeView& v) {
     static const std::int64_t kEmpty[1] = {0};

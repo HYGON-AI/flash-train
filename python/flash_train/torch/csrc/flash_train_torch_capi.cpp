@@ -107,6 +107,8 @@ void destroyGdnPlan(void* plan) {
     if (plan) ftrainPlanDestroy(static_cast<FTrainPlan>(plan));
 }
 
+namespace {
+
 FTrainStorageView makeKdaView(const KdaBridgeView& v) {
     static const std::int64_t kEmpty[1] = {0};
     const FTrainNumericType type        = v.type == kKdaBf16   ? FTRAIN_NUMERIC_TYPE_BF16

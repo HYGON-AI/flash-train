@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // B2 dhu: serial reverse recursion of the state gradient for the GDN backward
 // (FLA: chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64).
 //
@@ -43,9 +46,9 @@ using gdn_mmac::v4f;
 using gdn_mmac::v4s;
 typedef unsigned short u16x8 __attribute__((ext_vector_type(8)));
 
-constexpr int kC = 64;   // chunk length (FLA BT)
-constexpr int kBV = 64;  // value columns per block
-constexpr int kNW = 4;   // waves per block
+constexpr int kC       = 64;  // chunk length (FLA BT)
+constexpr int kBV      = 64;  // value columns per block
+constexpr int kNW      = 4;   // waves per block
 constexpr int kThreads = 64 * kNW;
 
 // Block barrier waiting for LDS only (global memory is never read back in the loop).
@@ -56,22 +59,22 @@ __device__ __forceinline__ void lds_barrier() {
     asm volatile("" ::: "memory");
 }
 
-template <int K, bool DH_VK>
+template<int K, bool DH_VK>
 __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ dout, const uint16_t* __restrict__ dv, const float* __restrict__ g,
-    const float* __restrict__ dht, uint16_t* __restrict__ dh, uint16_t* __restrict__ dv2,
-    float* __restrict__ dh0, int S, int H, int HV, int V, float scale) {
-    constexpr int KT16 = K / 16;
-    constexpr int KW = K / kNW;   // state columns (kk) owned by a wave
-    constexpr int TKW = KW / 16;  // 16-column tiles per wave
-    constexpr int TPW = 4 * TKW;  // dh^T tiles per wave: 4 v-tiles x TKW
-    constexpr int NK8 = KW / 8;   // consecutive t rows per lane of the q / w load (= lanes per row)
-    constexpr int XSTR = kC + 4;  // X[kk][t]
-    constexpr int HSTR = K + 8;   // sDh[v][kk]  (rows stay 16B aligned)
-    constexpr int DSTR = kC + 4;  // sDT[v][t]
-    constexpr int VTSTR = kC + 4; // sVT[v][t]
-    constexpr int NH8 = K * kBV / 8 / kThreads;  // u16x8 of dh per thread
+    const float* __restrict__ dht, uint16_t* __restrict__ dh, uint16_t* __restrict__ dv2, float* __restrict__ dh0,
+    int S, int H, int HV, int V, float scale) {
+    constexpr int KT16  = K / 16;
+    constexpr int KW    = K / kNW;                 // state columns (kk) owned by a wave
+    constexpr int TKW   = KW / 16;                 // 16-column tiles per wave
+    constexpr int TPW   = 4 * TKW;                 // dh^T tiles per wave: 4 v-tiles x TKW
+    constexpr int NK8   = KW / 8;                  // consecutive t rows per lane of the q / w load (= lanes per row)
+    constexpr int XSTR  = kC + 4;                  // X[kk][t]
+    constexpr int HSTR  = K + 8;                   // sDh[v][kk]  (rows stay 16B aligned)
+    constexpr int DSTR  = kC + 4;                  // sDT[v][t]
+    constexpr int VTSTR = kC + 4;                  // sVT[v][t]
+    constexpr int NH8   = K * kBV / 8 / kThreads;  // u16x8 of dh per thread
     static_assert(KW % 16 == 0 && NK8 * 8 == KW && NH8 >= 1, "wave split");
 
     __shared__ __align__(16) unsigned short sDh[kBV * HSTR];
@@ -82,7 +85,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
 
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
     const int lo = lane & 15, hq = lane >> 4, hi4 = hq * 4;
-    const int v0 = blockIdx.x * kBV;
+    const int v0  = blockIdx.x * kBV;
     const int bhv = blockIdx.y;
     const int b = bhv / HV, hv = bhv % HV, hk = hv / (HV / H);
     const int NT = S / kC;
@@ -98,9 +101,9 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
         if (dht == nullptr) {
             hreg[i] = v4f{0.f, 0.f, 0.f, 0.f};
         } else if (DH_VK) {  // dht[bhv][v][kk]
-            hreg[i] = *reinterpret_cast<const v4f*>(
-                dht + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K + tk * 16 + 4 * hq);
-        } else {             // dht[bhv][kk][v]
+            hreg[i] = *reinterpret_cast<const v4f*>(dht + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K +
+                                                    tk * 16 + 4 * hq);
+        } else {  // dht[bhv][kk][v]
 #pragma unroll
             for (int r = 0; r < 4; ++r)
                 hreg[i][r] = dht[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo];
@@ -108,22 +111,22 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     }
 
     // ---- addressing: wave-uniform bases + per-lane 32-bit offsets ----
-    const std::size_t rowHK = static_cast<std::size_t>(H) * K;
+    const std::size_t rowHK  = static_cast<std::size_t>(H) * K;
     const std::size_t rowHVK = static_cast<std::size_t>(HV) * K;
     const std::size_t rowHVV = static_cast<std::size_t>(HV) * V;
-    const uint16_t* kB = k + static_cast<std::size_t>(b) * S * rowHK + static_cast<std::size_t>(hk) * K;
-    const uint16_t* qB = q + static_cast<std::size_t>(b) * S * rowHK + static_cast<std::size_t>(hk) * K;
-    const uint16_t* wB = w + static_cast<std::size_t>(b) * S * rowHVK + static_cast<std::size_t>(hv) * K;
-    const uint16_t* doB = dout + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
-    const uint16_t* dvB = dv + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
-    uint16_t* dv2B = dv2 + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
-    const float* gB = g + static_cast<std::size_t>(b) * S * HV + hv;
+    const uint16_t* kB       = k + static_cast<std::size_t>(b) * S * rowHK + static_cast<std::size_t>(hk) * K;
+    const uint16_t* qB       = q + static_cast<std::size_t>(b) * S * rowHK + static_cast<std::size_t>(hk) * K;
+    const uint16_t* wB       = w + static_cast<std::size_t>(b) * S * rowHVK + static_cast<std::size_t>(hv) * K;
+    const uint16_t* doB      = dout + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
+    const uint16_t* dvB      = dv + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
+    uint16_t* dv2B           = dv2 + static_cast<std::size_t>(b) * S * rowHVV + static_cast<std::size_t>(hv) * V + v0;
+    const float* gB          = g + static_cast<std::size_t>(b) * S * HV + hv;
 
     const unsigned offK = static_cast<unsigned>(tw * rowHK + 8 * hq);  // k: GEMM1 A fragments (like w in state_h)
     // q / w: NK8 consecutive lanes take consecutive 16 B of one row (the wave's KW columns); a lane
     // owns NK8 consecutive t rows, so the transposed LDS write packs NK8 t per access.
-    const int rt0 = (lane / NK8) * NK8;
-    const int xc = (lane % NK8) * 8;  // column of the piece inside the wave's KW columns
+    const int rt0       = (lane / NK8) * NK8;
+    const int xc        = (lane % NK8) * 8;  // column of the piece inside the wave's KW columns
     const unsigned offQ = static_cast<unsigned>(rt0 * rowHK + wave * KW + xc);
     const unsigned offW = static_cast<unsigned>(rt0 * rowHVK + wave * KW + xc);
     // do: 8 lanes per row (128 B), a lane owns 2 consecutive t rows.
@@ -132,20 +135,23 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     // dv / dv2: a lane owns row tw, 8 consecutive v at 32P + 8hq (P = 0, 1).
     const unsigned offV = static_cast<unsigned>(tw * rowHVV + 8 * hq);
 
-    u16x8 pa[KT16 / 2];  // k fragments k[tw][32j + 8hq .. +7] (reduction order permuted consistently with the sDh reads)
+    u16x8
+        pa[KT16 / 2];  // k fragments k[tw][32j + 8hq .. +7] (reduction order permuted consistently with the sDh reads)
     u16x8 pq[NK8], pw[NK8], pd[2], pv[2];
-    float pg = 0.0f, pg2[2];
+    float pg        = 0.0f, pg2[2];
     auto prefetch_a = [&](int n) {  // consumed before the first barrier or right after it
-        const int t0 = n * kC;
+        const int t0       = n * kC;
         const uint16_t* kc = kB + static_cast<std::size_t>(t0) * rowHK;
 #pragma unroll
         for (int j = 0; j < KT16 / 2; ++j) pa[j] = *reinterpret_cast<const u16x8*>(kc + offK + 32 * j);
         const uint16_t* qc = qB + static_cast<std::size_t>(t0) * rowHK;
 #pragma unroll
-        for (int r = 0; r < NK8; ++r) pq[r] = *reinterpret_cast<const u16x8*>(qc + offQ + static_cast<unsigned>(r * rowHK));
+        for (int r = 0; r < NK8; ++r)
+            pq[r] = *reinterpret_cast<const u16x8*>(qc + offQ + static_cast<unsigned>(r * rowHK));
         const uint16_t* dc = doB + static_cast<std::size_t>(t0) * rowHVV;
 #pragma unroll
-        for (int r = 0; r < 2; ++r) pd[r] = *reinterpret_cast<const u16x8*>(dc + offD + static_cast<unsigned>(r * rowHVV));
+        for (int r = 0; r < 2; ++r)
+            pd[r] = *reinterpret_cast<const u16x8*>(dc + offD + static_cast<unsigned>(r * rowHVV));
         if (tid < kC) pg = gB[static_cast<std::size_t>(t0 + tid) * HV];
         pg2[0] = gB[static_cast<std::size_t>(t0 + dt0) * HV];  // gate of this lane's two do rows
         pg2[1] = gB[static_cast<std::size_t>(t0 + dt0 + 1) * HV];
@@ -153,7 +159,8 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
     auto prefetch_w = [&](int n) {
         const uint16_t* wc = wB + static_cast<std::size_t>(n * kC) * rowHVK;
 #pragma unroll
-        for (int r = 0; r < NK8; ++r) pw[r] = *reinterpret_cast<const u16x8*>(wc + offW + static_cast<unsigned>(r * rowHVK));
+        for (int r = 0; r < NK8; ++r)
+            pw[r] = *reinterpret_cast<const u16x8*>(wc + offW + static_cast<unsigned>(r * rowHVK));
     };
     auto prefetch_v = [&](int n) {
         const uint16_t* vc = dvB + static_cast<std::size_t>(n * kC) * rowHVV;
@@ -181,7 +188,8 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
                     *reinterpret_cast<unsigned*>(xp) = static_cast<unsigned>(f2bf(bf2f(p[0][qq]) * sc[0])) |
                                                        (static_cast<unsigned>(f2bf(bf2f(p[1][qq]) * sc[1])) << 16);
                 else
-                    *reinterpret_cast<unsigned*>(xp) = static_cast<unsigned>(p[0][qq]) | (static_cast<unsigned>(p[1][qq]) << 16);
+                    *reinterpret_cast<unsigned*>(xp) =
+                        static_cast<unsigned>(p[0][qq]) | (static_cast<unsigned>(p[1][qq]) << 16);
             }
         }
     };
@@ -202,7 +210,8 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
 #pragma unroll
             for (int qq = 0; qq < 8; ++qq)
                 *reinterpret_cast<unsigned*>(sDT + (dv8 + qq) * DSTR + dt0) =
-                    static_cast<unsigned>(f2bf(bf2f(pd[0][qq]) * s0)) | (static_cast<unsigned>(f2bf(bf2f(pd[1][qq]) * s1)) << 16);
+                    static_cast<unsigned>(f2bf(bf2f(pd[0][qq]) * s0)) |
+                    (static_cast<unsigned>(f2bf(bf2f(pd[1][qq]) * s1)) << 16);
         }
         if (tid < kC) sG[tid] = pg;
         u16x8 ca[KT16 / 2];
@@ -211,7 +220,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
         lds_barrier();
 
         const float g_last = sG[kC - 1];
-        const float decay = exp2f(g_last);
+        const float decay  = exp2f(g_last);
 
         // ---- q^T into X ----
         write_x(pq, nullptr);
@@ -220,14 +229,15 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
         // ---- dh rows out of sDh: ready since the barrier ----
         {
             if constexpr (DH_VK) {
-                uint16_t* hc = dh + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * V * K + static_cast<std::size_t>(v0) * K;
+                uint16_t* hc =
+                    dh + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * V * K + static_cast<std::size_t>(v0) * K;
 #pragma unroll
                 for (int r = 0; r < NH8; ++r) {
                     const int e = tid + r * kThreads, vr = e / (K / 8), c = (e % (K / 8)) * 8;
                     *reinterpret_cast<u16x8*>(hc + vr * K + c) = *reinterpret_cast<const u16x8*>(sDh + vr * HSTR + c);
                 }
             } else {
-                uint16_t* hc = dh + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * K * V + v0;
+                uint16_t* hc      = dh + ((static_cast<std::size_t>(b) * NT + n) * HV + hv) * K * V + v0;
                 constexpr int UPR = kBV / 8, HKSTEP = kThreads / UPR;
                 const int hkk = tid / UPR, uv8 = (tid % UPR) * 8;
 #pragma unroll
@@ -247,7 +257,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
             const int tv = i / TKW, tkl = i % TKW;
             const unsigned short* ap = sDT + (tv * 16 + lo) * DSTR + hi4;
             const unsigned short* bp = xw + (tkl * 16 + pl) * XSTR + hi4;
-            v4f acc = {0.f, 0.f, 0.f, 0.f};
+            v4f acc                  = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int k0 = 0; k0 < kC; k0 += 16)
                 acc = __builtin_amdgcn_mmac_f32_16x16x16bf16(*reinterpret_cast<const v4s*>(ap + k0),
@@ -263,7 +273,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
         // ---- GEMM1: dv2[t][v] = dv + 2^(g_last-g_t) sum_kk k[t][kk] dh^T[v][kk] ----
         {
             const float dec = exp2f(g_last - sG[tw]);
-            uint16_t* oc = dv2B + static_cast<std::size_t>(t0) * rowHVV + offV;
+            uint16_t* oc    = dv2B + static_cast<std::size_t>(t0) * rowHVV + offV;
 #pragma unroll
             for (int P = 0; P < 2; ++P) {
                 // acc0[i] <-> v = 32P + 8hq + i, acc1[i] <-> v = 32P + 8hq + 4 + i: B lane lo = hq + 4i
@@ -275,19 +285,23 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
                 for (int jj = 0; jj < KT16 / 2; ++jj) {
                     const u16x8 bb0 = *reinterpret_cast<const u16x8*>(b0 + 32 * jj);
                     const u16x8 bb1 = *reinterpret_cast<const u16x8*>(b1 + 32 * jj);
-                    const v4s alo = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 0, 1, 2, 3));
-                    const v4s ahi = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 4, 5, 6, 7));
-                    acc0 = __builtin_amdgcn_mmac_f32_16x16x16bf16(alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 0, 1, 2, 3)), acc0);
-                    acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 0, 1, 2, 3)), acc1);
-                    acc0 = __builtin_amdgcn_mmac_f32_16x16x16bf16(ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 4, 5, 6, 7)), acc0);
-                    acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 4, 5, 6, 7)), acc1);
+                    const v4s alo   = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 0, 1, 2, 3));
+                    const v4s ahi   = __builtin_bit_cast(v4s, __builtin_shufflevector(ca[jj], ca[jj], 4, 5, 6, 7));
+                    acc0            = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 0, 1, 2, 3)), acc0);
+                    acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        alo, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 0, 1, 2, 3)), acc1);
+                    acc0 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb0, bb0, 4, 5, 6, 7)), acc0);
+                    acc1 = __builtin_amdgcn_mmac_f32_16x16x16bf16(
+                        ahi, __builtin_bit_cast(v4s, __builtin_shufflevector(bb1, bb1, 4, 5, 6, 7)), acc1);
                 }
                 u16x8 o;
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const float x = bf2f(pv[P][e]) + dec * (e < 4 ? acc0[e] : acc1[e - 4]);
-                    const unsigned short ob = f2bf(x);
-                    o[e] = ob;
+                    const float x                           = bf2f(pv[P][e]) + dec * (e < 4 ? acc0[e] : acc1[e - 4]);
+                    const unsigned short ob                 = f2bf(x);
+                    o[e]                                    = ob;
                     sVT[(32 * P + 8 * hq + e) * VTSTR + tw] = static_cast<unsigned short>(ob ^ 0x8000u);  // -dv2
                 }
                 *reinterpret_cast<u16x8*>(oc + 32 * P) = o;
@@ -303,7 +317,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
             const int tv = i / TKW, tkl = i % TKW;
             const unsigned short* ap = sVT + (tv * 16 + lo) * VTSTR + hi4;
             const unsigned short* bp = xw + (tkl * 16 + pl) * XSTR + hi4;
-            v4f acc = hreg[i];
+            v4f acc                  = hreg[i];
 #pragma unroll
             for (int k0 = 0; k0 < kC; k0 += 16)
                 acc = __builtin_amdgcn_mmac_f32_16x16x16bf16(*reinterpret_cast<const v4s*>(ap + k0),
@@ -317,21 +331,23 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dhu_kernel(
         for (int i = 0; i < TPW; ++i) {
             const int tv = i / TKW, tk = wave * TKW + i % TKW;
             if constexpr (DH_VK) {  // dh0[bhv][v][kk]
-                *reinterpret_cast<v4f*>(dh0 + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K + tk * 16 + 4 * hq) = hreg[i];
-            } else {      // dh0[bhv][kk][v]
+                *reinterpret_cast<v4f*>(dh0 + (static_cast<std::size_t>(bhv) * V + v0 + tv * 16 + lo) * K + tk * 16 +
+                                        4 * hq) = hreg[i];
+            } else {  // dh0[bhv][kk][v]
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
-                    dh0[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo] = hreg[i][r];
+                    dh0[(static_cast<std::size_t>(bhv) * K + tk * 16 + 4 * hq + r) * V + v0 + tv * 16 + lo] =
+                        hreg[i][r];
             }
         }
     }
 }
 
-template <int K, bool DH_VK>
+template<int K, bool DH_VK>
 int launch(const FlashTrainGDNBwdDhuArgs& a, hipStream_t st) {
     dim3 grid(a.V / kBV, a.B * a.HV);
-    hipLaunchKernelGGL((gdn_bwd_dhu_kernel<K, DH_VK>), grid, dim3(kThreads), 0, st, a.q, a.k, a.w, a.do_, a.dv_local, a.gc,
-                       a.dht, a.dh, a.dv2, a.dh0, a.S, a.H, a.HV, a.V, a.scale);
+    hipLaunchKernelGGL((gdn_bwd_dhu_kernel<K, DH_VK>), grid, dim3(kThreads), 0, st, a.q, a.k, a.w, a.do_, a.dv_local,
+                       a.gc, a.dht, a.dh, a.dv2, a.dh0, a.S, a.H, a.HV, a.V, a.scale);
     return hipGetLastError() == hipSuccess ? 0 : 5;
 }
 

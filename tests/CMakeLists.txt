@@ -77,6 +77,14 @@ add_test(NAME ftrain_test COMMAND ftrain_test)
 # independent read-once environment, including concurrent first-use tests.
 add_executable(ftrain_logging_probe logging_probe.cpp)
 target_link_libraries(ftrain_logging_probe PRIVATE flash_train_impl)
+if(FTRAIN_PLATFORM_HYGON_HIP)
+  # flash_train_impl alone does not link: its operator host wrappers call
+  # symbols that only the operator targets define.
+  get_property(ftrain_hygon_operator_targets GLOBAL PROPERTY FTRAIN_HYGON_OPERATOR_TARGETS)
+  foreach(ftrain_target IN LISTS ftrain_hygon_operator_targets)
+    target_link_libraries(ftrain_logging_probe PRIVATE ${ftrain_target})
+  endforeach()
+endif()
 target_compile_definitions(ftrain_test PRIVATE
   FTRAIN_LOGGING_PROBE_PATH="$<TARGET_FILE:ftrain_logging_probe>")
 add_dependencies(ftrain_test ftrain_logging_probe)

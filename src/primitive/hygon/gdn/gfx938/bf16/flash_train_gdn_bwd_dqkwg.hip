@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // B3 dqkwg of the large-shape GDN backward (chunk = 64, FLA layouts), phase P2.
 //
 // Per (chunk n, head hv), with h / dh the state at the START / state gradient at the END of

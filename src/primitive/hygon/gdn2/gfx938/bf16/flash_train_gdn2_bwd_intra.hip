@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // B4 of the GDN-2 chunked backward: intra-chunk back-propagation + epilogue (FLA chunk_gdn2_bwd_intra +
 // chunk_local_cumsum(reverse) + GQA group sum + dtype casts).
 //

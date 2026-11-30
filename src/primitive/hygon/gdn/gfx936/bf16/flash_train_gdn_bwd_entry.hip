@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // GDN backward entry: orchestrates the stage kernels (see flash_train_gdn_bwd.h and
 // docs/GDN_backward_design_20261027.md).  Lives in gdn_bwd, which links gdn_chunk, so the forward
 // library does not depend on any backward code and the applicability guard is the forward

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // Chunk-parallel stages of the GDN-2 backward (chunk = 64, FLA layouts).
 //   B1 dAv: dAqk = scale tril(do v_new^T) (fp32),  dv_local = tril(Aqk)^T do (bf16)   [FLA chunk_kda_bwd_dAv]
 //

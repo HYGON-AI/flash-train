@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // Chunked / WY-representation GDN forward for gfx936 (HCU BW1000).
 //
 // The existing kernels run the recurrence one timestep at a time, which makes

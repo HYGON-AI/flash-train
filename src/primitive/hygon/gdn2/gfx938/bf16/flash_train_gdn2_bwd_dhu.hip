@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // B2 dhu: serial reverse recursion of the state gradient for the GDN-2 backward
 // (FLA: chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64 with gk = per-channel cumulative log2 gate,
 //  q = qg, k = kg, w = w_wy, as called from fla/ops/gdn2/chunk_bwd.py).

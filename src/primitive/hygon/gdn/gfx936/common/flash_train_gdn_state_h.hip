@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // Inter-chunk state recursion for the large-shape GDN forward route
 // (stage 3 of 4: kkt_solve -> w_u -> state_h -> chunk_o).
 //

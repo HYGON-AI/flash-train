@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // GDN backward, stage B4 (phase P3): wy_bwd + epilogue.
 //
 // Per (chunk n, b, hv) -- 1-D grid, hv fastest, 4 waves.  With A the chunk's (I+L)^-1 (rows t,

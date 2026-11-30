@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // Top-level GDN-2 chunked backward (chunk = 64): R1 intra recompute -> R2 state_h recompute -> B1 dAv -> B2 dhu ->
 // B3 wy_dqkg -> B4 intra_bwd (+ GQA group sum).  Everything is recomputed from the forward inputs (no forward ctx),
 // so the entry takes the forward's inputs and the output gradient.  See flash_train_gdn2_bwd.h for the contract.

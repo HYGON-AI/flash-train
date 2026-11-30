@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // Chunk-parallel stages of the large-shape GDN forward route:
 //   intra   (stages 1+2): gc = chunk-local cumsum(g)/ln2, A = (I + M)^-1 with
 //           M = strict_tril(beta_i 2^(gc_i-gc_j) k_i.k_j), w = A (k*beta*2^gc),

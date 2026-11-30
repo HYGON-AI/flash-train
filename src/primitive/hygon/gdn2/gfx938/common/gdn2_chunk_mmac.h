@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // mmac / GEMM device helpers for the GDN2 chunked forward kernels.
 // Copied from the GDN project (gdn_chunk_mmac.h), namespace renamed to gdn2_mmac.
 #ifndef FLASH_TRAIN_GDN2_CHUNK_MMAC_H

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // B3 wy_dqkg: fused WY backward of GDN-2 (FLA: chunk_gdn2_bwd_kernel_wy_dqkg_fused).  See flash_train_gdn2_bwd.h for the
 // equations and the partial-output contract.
 //

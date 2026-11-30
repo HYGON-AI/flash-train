@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // Option A: the chunked GDN forward split into three kernels so the chunk
 // recurrence stops serialising everything.
 //

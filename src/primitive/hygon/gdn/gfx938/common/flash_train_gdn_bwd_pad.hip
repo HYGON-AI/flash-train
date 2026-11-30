@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 // Pad / crop copy kernel of the backward entry (see flash_train_gdn_bwd_pad.h).  One launch moves up to
 // eight tensors; the destination is written completely (data or zero), so the padded workspace
 // buffers never hold stale values.

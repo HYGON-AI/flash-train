@@ -46,14 +46,13 @@ unsigned char recordGdnStatus(FTrainStatus status) {
 
 const char* lastGdnMessage() { return gdn_error.c_str(); }
 
-void* prepareGdnPlan(int kind, const void* const* memory, const std::int64_t* const* dims,
-                     const std::uint8_t* ranks, const std::uint8_t* types, float scale,
-                     std::uint64_t* workspace_bytes, unsigned char* result) {
-    const int count = kind == 0 ? 8 : kind == 1 ? 14 : kind == 2 ? 7 : 13;
+void* prepareGdnPlan(int kind, const void* const* memory, const std::int64_t* const* dims, const std::uint8_t* ranks,
+                     const std::uint8_t* types, float scale, std::uint64_t* workspace_bytes, unsigned char* result) {
+    const int count       = kind == 0 ? 8 : kind == 1 ? 14 : kind == 2 ? 7 : 13;
     FTrainPattern pattern = nullptr;
-    FTrainOps ops = nullptr;
-    FTrainArgs args = nullptr;
-    FTrainPlan plan = nullptr;
+    FTrainOps ops         = nullptr;
+    FTrainArgs args       = nullptr;
+    FTrainPlan plan       = nullptr;
     FTrainTensorId ids[14]{};
     FTrainGdnForwardOpId gdn_fwd{};
     FTrainGdnBackwardOpId gdn_bwd{};
@@ -63,16 +62,18 @@ void* prepareGdnPlan(int kind, const void* const* memory, const std::int64_t* co
     for (int i = 0; i < count && status == FTRAIN_STATUS_SUCCESS; ++i)
         status = ftrainPatternAddTensor(pattern, &ids[i]);
     if (status == FTRAIN_STATUS_SUCCESS) {
-        if (kind == 0) status = ftrainPatternAddGdnForward(
-            pattern, &gdn_fwd, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7]);
-        else if (kind == 1) status = ftrainPatternAddGdnBackward(
-            pattern, &gdn_bwd, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
-            ids[8], ids[9], ids[10], ids[11], ids[12], ids[13]);
-        else if (kind == 2) status = ftrainPatternAddGdn2Forward(
-            pattern, &gdn2_fwd, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
-        else status = ftrainPatternAddGdn2Backward(
-            pattern, &gdn2_bwd, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6],
-            ids[7], ids[8], ids[9], ids[10], ids[11], ids[12]);
+        if (kind == 0)
+            status = ftrainPatternAddGdnForward(pattern, &gdn_fwd, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5],
+                                                ids[6], ids[7]);
+        else if (kind == 1)
+            status = ftrainPatternAddGdnBackward(pattern, &gdn_bwd, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5],
+                                                 ids[6], ids[7], ids[8], ids[9], ids[10], ids[11], ids[12], ids[13]);
+        else if (kind == 2)
+            status =
+                ftrainPatternAddGdn2Forward(pattern, &gdn2_fwd, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
+        else
+            status = ftrainPatternAddGdn2Backward(pattern, &gdn2_bwd, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5],
+                                                  ids[6], ids[7], ids[8], ids[9], ids[10], ids[11], ids[12]);
     }
     if (status == FTRAIN_STATUS_SUCCESS) status = ftrainOpsCreate(&ops, pattern);
     if (status == FTRAIN_STATUS_SUCCESS) status = ftrainArgsCreate(&args, ops);
@@ -82,10 +83,14 @@ void* prepareGdnPlan(int kind, const void* const* memory, const std::int64_t* co
         status = ftrainArgsSetTensor(args, ids[i], view);
     }
     if (status == FTRAIN_STATUS_SUCCESS) {
-        if (kind == 0) status = ftrainArgsSetGdnForward(args, gdn_fwd, scale);
-        else if (kind == 1) status = ftrainArgsSetGdnBackward(args, gdn_bwd, scale);
-        else if (kind == 2) status = ftrainArgsSetGdn2Forward(args, gdn2_fwd, scale);
-        else status = ftrainArgsSetGdn2Backward(args, gdn2_bwd, scale);
+        if (kind == 0)
+            status = ftrainArgsSetGdnForward(args, gdn_fwd, scale);
+        else if (kind == 1)
+            status = ftrainArgsSetGdnBackward(args, gdn_bwd, scale);
+        else if (kind == 2)
+            status = ftrainArgsSetGdn2Forward(args, gdn2_fwd, scale);
+        else
+            status = ftrainArgsSetGdn2Backward(args, gdn2_bwd, scale);
     }
     if (status == FTRAIN_STATUS_SUCCESS) status = ftrainPlanCreate(&plan, args);
     if (status == FTRAIN_STATUS_SUCCESS)
@@ -99,13 +104,15 @@ void* prepareGdnPlan(int kind, const void* const* memory, const std::int64_t* co
 }
 
 unsigned char executeGdnPlan(void* plan, void* workspace, std::uint64_t workspace_bytes, void* stream) {
-    return recordGdnStatus(ftrainPlanExecutePrimitive(
-        static_cast<FTrainPlan>(plan), 0, workspace, workspace_bytes, static_cast<FTrainStream>(stream)));
+    return recordGdnStatus(ftrainPlanExecutePrimitive(static_cast<FTrainPlan>(plan), 0, workspace, workspace_bytes,
+                                                      static_cast<FTrainStream>(stream)));
 }
 
 void destroyGdnPlan(void* plan) {
     if (plan) ftrainPlanDestroy(static_cast<FTrainPlan>(plan));
 }
+
+namespace {
 
 FTrainStorageView makeKdaView(const KdaBridgeView& v) {
     static const std::int64_t kEmpty[1] = {0};

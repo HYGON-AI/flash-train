@@ -106,7 +106,14 @@ arch_args=()
 if [[ -n "${FTRAIN_HYGON_HIP_ARCHS:-}" ]]; then
   arch_args+=(--config-settings="cmake.define.FTRAIN_HYGON_HIP_ARCHS=$FTRAIN_HYGON_HIP_ARCHS")
 fi
-"$python_bin" -m pip wheel . --no-deps --no-build-isolation --wheel-dir "$staging_dir" \
+# Torch's LoadHIP.cmake finds its dcc through HIP_CLANG_PATH, but aicc finds
+# clang++ through the same variable, so it is scoped to the configure here
+# (FTRAIN_HIP_CLANG_PATH comes from common.sh next to the dcc wrapper).
+configure_env=()
+if [[ -n "${FTRAIN_HIP_CLANG_PATH:-}" ]]; then
+  configure_env+=("HIP_CLANG_PATH=$FTRAIN_HIP_CLANG_PATH")
+fi
+env "${configure_env[@]}" "$python_bin" -m pip wheel . --no-deps --no-build-isolation --wheel-dir "$staging_dir" \
   "${arch_args[@]}" \
   --config-settings="cmake.define.CMAKE_HIP_COMPILER=$hip_compiler" \
   --config-settings="cmake.define.FTRAIN_BUILD_TESTS=$build_tests" \

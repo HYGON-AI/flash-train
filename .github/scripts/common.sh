@@ -23,14 +23,15 @@ case "$DTK_VER" in
     # gdn/gdn2 device sources compile only with aicc. Torch's LoadHIP.cmake
     # re-enables HIP with ${HIP_CLANG_PATH}/dcc, and a CMAKE_HIP_COMPILER that
     # differs from it makes CMake discard the cache: give both the same dcc, a
-    # wrapper around aicc. The wrapper drops HIP_CLANG_PATH because aicc reads
-    # it to locate clang++.
+    # wrapper around aicc. aicc reads HIP_CLANG_PATH to locate clang++, so the
+    # variable is not exported here: _build_hcu_wheel.sh hands it to the CMake
+    # configure alone, and the wrapper drops it.
     aicc_exe="${FTRAIN_AICC:-$(command -v aicc || echo "$DTK_ROOT/bin/aicc")}"
     aicc_dcc_dir="${RUNNER_TEMP:?}/flash-train-aicc-dcc-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
     mkdir -p "$aicc_dcc_dir"
     printf '#!/bin/sh\nexec env -u HIP_CLANG_PATH "%s" "$@"\n' "$aicc_exe" > "$aicc_dcc_dir/dcc"
     chmod +x "$aicc_dcc_dir/dcc"
-    export HIP_CLANG_PATH="$aicc_dcc_dir"
+    export FTRAIN_HIP_CLANG_PATH="$aicc_dcc_dir"
     export FTRAIN_HIP_COMPILER="$aicc_dcc_dir/dcc"
     # Include gfx946 alongside the existing targets for Torch and flash-train.
     export FTRAIN_HYGON_HIP_ARCHS="${FTRAIN_HYGON_HIP_ARCHS:-${PYTORCH_ROCM_ARCH:-gfx936;gfx938;gfx946}}"

@@ -16,7 +16,7 @@ export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VER}/+simple/"
 export PIP_TRUSTED_HOST
 PIP_TRUSTED_HOST=$("$PYTHON" -c 'import os,urllib.parse; print(urllib.parse.urlparse(os.environ["PYPI_URL"]).hostname)')
 case "$DTK_VER" in
-  2610) export AICC_MAJOR_VERSION=2.0.0 ;;
+  2610|2704) export AICC_MAJOR_VERSION=2.0.0 ;;
   *) echo "Unsupported DTK: $DTK_VER" >&2; exit 1 ;;
 esac
 mkdir -p "$CI_WORK_DIR" "$WHEEL_OUTPUT"

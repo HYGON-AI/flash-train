@@ -107,14 +107,14 @@ jobs:
       run: python3 .github/scripts/capture-ci-env.py final
     - name: Upload reproduction metadata
       if: ${{ always() && steps.reproduce.outcome == 'success' }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: reproduce-info-${{ github.run_id }}-${{ github.run_attempt }}-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: ${{ env.CI_REPRO_DIR }}/
         if-no-files-found: warn
         retention-days: 30
     - name: Upload repaired wheel
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: wheel-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: output/
@@ -128,7 +128,7 @@ jobs:
         tar -C build-wheel -czf "${RUNNER_TEMP}/cpp-tests.tar.gz" bin
     - name: Upload C++ test binaries
       if: ${{ inputs.run_tests && inputs.cpp_tests }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: cpp-tests-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: ${{ runner.temp }}/cpp-tests.tar.gz
@@ -175,13 +175,13 @@ jobs:
         fetch-depth: 0
         persist-credentials: false
     - name: Download repaired wheel
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: wheel-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: output
     - name: Download C++ test binaries
       if: ${{ inputs.cpp_tests }}
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: cpp-tests-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: ${{ runner.temp }}
@@ -194,9 +194,15 @@ jobs:
       run: bash .github/scripts/setup-env.sh
     - name: Test installed wheel
       run: bash .github/scripts/test-wheel.sh
+    - name: Publish test summary
+      if: ${{ always() }}
+      run: |
+        python3 .github/scripts/summarize-junit.py \
+          --title "DTK ${{ inputs.dtk_version }} / py${{ inputs.py_version }} / torch ${{ inputs.torch_version }}" \
+          --report-dir output
     - name: Upload test reports
       if: ${{ always() }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: test-reports-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: output/**/*.xml

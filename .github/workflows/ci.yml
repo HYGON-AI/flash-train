@@ -3,7 +3,7 @@
 #
 # Security prerequisite for public repos with self-hosted runners:
 # Settings -> Actions -> General -> Fork pull request workflows from outside collaborators:
-# select "Require approval for all outside collaborators".
+# select "Require approval for all external contributors".
 name: flash-train CI
 
 on:
@@ -21,8 +21,57 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code_changed }}
+    steps:
+      - name: Classify changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != pull_request ]]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
+          code_changed=$(python3 - "$files" <<'PY'
+          import sys
+
+          def is_docs_only(path: str) -> bool:
+              lower = path.lower()
+              if lower.endswith('.md') or lower.startswith('docs/'):
+                  return True
+              if lower == 'mkdocs.yml' or lower == 'license' or lower.startswith('license.'):
+                  return True
+              if lower in ('.github/codeowners',) or lower.startswith('.github/issue_template/') or lower.startswith('.github/pull_request_template'):
+                  return True
+              return False
+
+          paths = [line.strip() for line in sys.argv[1].splitlines() if line.strip()]
+          if paths and all(is_docs_only(p) for p in paths):
+              print('false')
+          else:
+              print('true')
+          PY
+          )
+          if [[ "$code_changed" == false ]]; then
+            echo "::notice::Docs-only PR detected; skipping build and GPU test jobs."
+          fi
+          echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
+
   build2610-torch211:
     name: DTK 26.10 / torch 2.11.0
+    needs: changes
+    if: ${{ needs.changes.outputs.code_changed == 'true' }}
     uses: ./.github/workflows/_build-test-wheel.yml
     with:
       dtk_version: '26.10'
@@ -35,6 +84,8 @@ jobs:
 
   build2610-torch213:
     name: DTK 26.10 / torch 2.13.0
+    needs: changes
+    if: ${{ needs.changes.outputs.code_changed == 'true' }}
     uses: ./.github/workflows/_build-test-wheel.yml
     with:
       dtk_version: '26.10'
@@ -47,6 +98,8 @@ jobs:
 
   build2704:
     name: DTK 27.04 / torch 2.13.0
+    needs: changes
+    if: ${{ needs.changes.outputs.code_changed == 'true' }}
     uses: ./.github/workflows/_build-test-wheel.yml
     with:
       dtk_version: '27.04'
@@ -109,9 +162,10 @@ jobs:
   ci-result:
     name: ci-result
     if: ${{ !cancelled() }}
-    needs: [build2610-torch211, build2610-torch213, build2704]
+    needs: [changes, build2610-torch211, build2610-torch213, build2704]
     runs-on: hygon-cpu
     env:
+      CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
       RES_2610_211: ${{ needs.build2610-torch211.result }}
       RES_2610_213: ${{ needs.build2610-torch213.result }}
       RES_2704_213: ${{ needs.build2704.result }}
@@ -120,6 +174,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$CODE_CHANGED" != true ]]; then
+            {
+              echo "### flash-train CI Summary"
+              echo ""
+              echo "Docs-only change detected — build & GPU tests skipped."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           {
             echo "### flash-train CI Summary"
             echo ""

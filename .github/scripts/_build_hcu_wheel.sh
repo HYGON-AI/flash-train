@@ -119,6 +119,7 @@ if [[ -z "${FTRAIN_HIP_COMPILER:-}" ]]; then
   aicc_exe="${FTRAIN_AICC:-$(command -v aicc || echo "$DTK_ROOT/bin/aicc")}"
   printf '#!/bin/sh\nexec env -u HIP_CLANG_PATH "%s" "$@"\n' "$aicc_exe" > "$staging_dir/dcc"
   chmod +x "$staging_dir/dcc"
+  ln -sf "$staging_dir/dcc" "$staging_dir/clang++"
   hip_compiler="$staging_dir/dcc"
   configure_env=("HIP_CLANG_PATH=$staging_dir")
   printf 'HIP compiler: %s\n' "$hip_compiler"

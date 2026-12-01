@@ -39,6 +39,7 @@ aicc_dcc_dir="${RUNNER_TEMP:?}/flash-train-aicc-dcc-${GITHUB_RUN_ID:?}-${GITHUB_
 mkdir -p "$aicc_dcc_dir"
 printf '#!/bin/sh\nexec env -u HIP_CLANG_PATH "%s" "$@"\n' "$aicc_exe" > "$aicc_dcc_dir/dcc"
 chmod +x "$aicc_dcc_dir/dcc"
+ln -sf "$aicc_dcc_dir/dcc" "$aicc_dcc_dir/clang++"
 export FTRAIN_HIP_CLANG_PATH="$aicc_dcc_dir"
 export FTRAIN_HIP_COMPILER="$aicc_dcc_dir/dcc"
 mkdir -p "$CI_WORK_DIR" "$WHEEL_OUTPUT"

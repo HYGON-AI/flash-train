@@ -50,6 +50,19 @@ jobs:
       CI_RUN_TESTS: ${{ inputs.run_tests }}
       PYTHON: python3
     steps:
+    - name: Mask internal endpoints
+      env:
+        HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+      run: |
+        for val in "${HARBOR_SITE:-}" "${PYPI_URL:-}" "${RESOURCE_SERVER_URL:-}" "${AICC_INSTALLER_URL:-}"; do
+          [[ -n "$val" ]] || continue
+          echo "::add-mask::$val"
+          host="${val#*://}"
+          host="${host%%/*}"
+          [[ -n "$host" ]] && echo "::add-mask::$host"
+          host_only="${host%%:*}"
+          [[ -n "$host_only" ]] && echo "::add-mask::$host_only"
+        done
     - name: Checkout source
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
@@ -143,6 +156,19 @@ jobs:
       CPP_TESTS: ${{ inputs.cpp_tests }}
       PYTHON: python3
     steps:
+    - name: Mask internal endpoints
+      env:
+        HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+      run: |
+        for val in "${HARBOR_SITE:-}" "${PYPI_URL:-}" "${RESOURCE_SERVER_URL:-}" "${AICC_INSTALLER_URL:-}"; do
+          [[ -n "$val" ]] || continue
+          echo "::add-mask::$val"
+          host="${val#*://}"
+          host="${host%%/*}"
+          [[ -n "$host" ]] && echo "::add-mask::$host"
+          host_only="${host%%:*}"
+          [[ -n "$host_only" ]] && echo "::add-mask::$host_only"
+        done
     - name: Checkout source
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:

@@ -4,9 +4,6 @@ name: Build and test wheel
 on:
   workflow_call:
     inputs:
-      source_sha:
-        required: true
-        type: string
       dtk_version:
         required: true
         type: string
@@ -53,24 +50,24 @@ jobs:
       CI_RUN_TESTS: ${{ inputs.run_tests }}
       PYTHON: python3
     steps:
+    - name: Mask internal endpoints
+      env:
+        HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+      run: |
+        for val in "${HARBOR_SITE:-}" "${PYPI_URL:-}" "${RESOURCE_SERVER_URL:-}" "${AICC_INSTALLER_URL:-}"; do
+          [[ -n "$val" ]] || continue
+          echo "::add-mask::$val"
+          host="${val#*://}"
+          host="${host%%/*}"
+          [[ -n "$host" ]] && echo "::add-mask::$host"
+          host_only="${host%%:*}"
+          [[ -n "$host_only" ]] && echo "::add-mask::$host_only"
+        done
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
-        ref: ${{ github.event.pull_request.number && format('refs/pull/{0}/head', github.event.pull_request.number) || inputs.source_sha }}
         fetch-depth: 0
         persist-credentials: false
-    - name: Verify and integrate PR source
-      env:
-        EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
-        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      run: |
-        set -euo pipefail
-        actual_sha=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)
-        if [[ "$actual_sha" != "$EXPECTED_SOURCE_SHA" ]]; then
-          echo "::error::Expected source $EXPECTED_SOURCE_SHA but checked out $actual_sha."
-          exit 1
-        fi
-        bash .github/scripts/checkout-source.sh
     - name: Capture source and base image for reproduction
       id: reproduce
       continue-on-error: true
@@ -78,9 +75,15 @@ jobs:
         CI_CONTAINER_ID: ${{ job.container.id }}
         CI_CONTAINER_IMAGE: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ inputs.dtk_version }}-rockylinux8.6-py${{ inputs.py_version }}
       run: |
+        if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -r "${GITHUB_EVENT_PATH}" ]]; then
+          echo "Skipping reproduction metadata capture: GITHUB_EVENT_PATH is unavailable."
+          echo "captured=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         export CI_REPRO_DIR="$RUNNER_TEMP/reproduce-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-dtk$DTK_VER-py$PYTHON_VERSION-torch$TORCH_VERSION"
         echo "CI_REPRO_DIR=$CI_REPRO_DIR" >> "$GITHUB_ENV"
         python3 .github/scripts/capture-ci-env.py initial
+        echo "captured=true" >> "$GITHUB_OUTPUT"
     - name: Install compiler and dependencies
       id: setup
       run: bash .github/scripts/setup-env.sh
@@ -102,22 +105,22 @@ jobs:
           --outputdir "${WHEEL_OUTPUT}" \
           -f "${CI_WORK_DIR}"/dist/*.whl
     - name: Finalize reproduction metadata
-      if: ${{ always() && steps.reproduce.outcome == 'success' }}
+      if: ${{ always() && steps.reproduce.outputs.captured == 'true' }}
       continue-on-error: true
       env:
         CI_SETUP_OUTCOME: ${{ steps.setup.outcome }}
         CI_BUILD_OUTCOME: ${{ steps.build.outcome }}
       run: python3 .github/scripts/capture-ci-env.py final
     - name: Upload reproduction metadata
-      if: ${{ always() && steps.reproduce.outcome == 'success' }}
-      uses: actions/upload-artifact@v4
+      if: ${{ always() && steps.reproduce.outputs.captured == 'true' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: reproduce-info-${{ github.run_id }}-${{ github.run_attempt }}-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: ${{ env.CI_REPRO_DIR }}/
         if-no-files-found: warn
         retention-days: 30
     - name: Upload repaired wheel
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: wheel-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: output/
@@ -131,7 +134,7 @@ jobs:
         tar -C build-wheel -czf "${RUNNER_TEMP}/cpp-tests.tar.gz" bin
     - name: Upload C++ test binaries
       if: ${{ inputs.run_tests && inputs.cpp_tests }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: cpp-tests-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: ${{ runner.temp }}/cpp-tests.tar.gz
@@ -159,32 +162,32 @@ jobs:
       CPP_TESTS: ${{ inputs.cpp_tests }}
       PYTHON: python3
     steps:
+    - name: Mask internal endpoints
+      env:
+        HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+      run: |
+        for val in "${HARBOR_SITE:-}" "${PYPI_URL:-}" "${RESOURCE_SERVER_URL:-}" "${AICC_INSTALLER_URL:-}"; do
+          [[ -n "$val" ]] || continue
+          echo "::add-mask::$val"
+          host="${val#*://}"
+          host="${host%%/*}"
+          [[ -n "$host" ]] && echo "::add-mask::$host"
+          host_only="${host%%:*}"
+          [[ -n "$host_only" ]] && echo "::add-mask::$host_only"
+        done
     - name: Checkout source
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
-        ref: ${{ github.event.pull_request.number && format('refs/pull/{0}/head', github.event.pull_request.number) || inputs.source_sha }}
         fetch-depth: 0
         persist-credentials: false
-    - name: Verify and integrate PR source
-      env:
-        EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
-        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      run: |
-        set -euo pipefail
-        actual_sha=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)
-        if [[ "$actual_sha" != "$EXPECTED_SOURCE_SHA" ]]; then
-          echo "::error::Expected source $EXPECTED_SOURCE_SHA but checked out $actual_sha."
-          exit 1
-        fi
-        bash .github/scripts/checkout-source.sh
     - name: Download repaired wheel
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: wheel-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: output
     - name: Download C++ test binaries
       if: ${{ inputs.cpp_tests }}
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: cpp-tests-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: ${{ runner.temp }}
@@ -197,9 +200,15 @@ jobs:
       run: bash .github/scripts/setup-env.sh
     - name: Test installed wheel
       run: bash .github/scripts/test-wheel.sh
+    - name: Publish test summary
+      if: ${{ always() }}
+      run: |
+        python3 .github/scripts/summarize-junit.py \
+          --title "DTK ${{ inputs.dtk_version }} / py${{ inputs.py_version }} / torch ${{ inputs.torch_version }}" \
+          --report-dir output
     - name: Upload test reports
       if: ${{ always() }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: test-reports-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: output/**/*.xml

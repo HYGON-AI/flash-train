@@ -1,6 +1,6 @@
 # Flash Train
 
-[![Release PyPI (HCU)](https://github.com/HYGON-AI/flash-train/actions/workflows/release-pypi-hcu.yml/badge.svg)](https://github.com/HYGON-AI/flash-train/actions/workflows/release-pypi-hcu.yml)
+[![CI (HCU)](https://github.com/HYGON-AI/flash-train/actions/workflows/ci.yml/badge.svg)](https://github.com/HYGON-AI/flash-train/actions/workflows/ci.yml)
 
 Flash Train（`flash-train`）是 HCU 上的新算子首发库：新 SOTA 模型带来的新算子，这里最先有高性能开源实现、参考实现与持续性能优化。
 
@@ -22,6 +22,11 @@ Flash Train（`flash-train`）是 HCU 上的新算子首发库：新 SOTA 模型
 | 算子 | 来源 | 状态 | vs PyTorch 组合实现 | 验证/调优卡型 |
 |---|---|---|---|---|
 | GEMM（FP32） | — | 链路验证样例 | — | gfx938 |
+| KDA（Kimi Delta Attention，BF16，K=V=128，前向+反向，变长） | Kimi K3 | 可用 | ×216–327（前向+反向，T=4K–32K） | gfx936 |
+| [DSA（稀疏注意力、索引器、Top-K、CSA 与 THD 布局）](docs/usage.md#计算-dsa-deepseek-sparse-attention) | DeepSeek V4-Flash | 可用 | ×91.53（CSA + DSA 训练组合，BF16，4096 token，64 头，Top-512 + 窗口 128） | gfx936 |
+| [mHC（Sinkhorn、流聚合、残差更新与投影归一化，前向+反向）](docs/usage.md#计算-mhc-manifold-constrained-hyper-connections) | DeepSeek V4-Flash | 可用 | ×8.96（mHC 训练组合，BF16 激活 / FP32 权重，4096 token × 4 路 × 4096 隐藏维） | gfx936 |
+
+DSA 和 mHC 的数字来自同形状的前向、反向组合与 PyTorch 组合对比。 [计时范围、硬件与复现方法](docs/usage.md#复现-dsa--mhc-组合基准)
 
 HIP 实现可源码构建到全系列 HCU，本表只列出已完成正确性验证与性能调优的卡型。
 
@@ -38,12 +43,15 @@ MoE 通信融合算子的原生源码接入、持久化 C API 与多卡验证方
 
 ## 快速上手
 
-在 HCU 环境（DTK + PyTorch）中构建并安装 wheel：
+在 HCU 环境（DTK + AICC + HCU PyTorch）中构建并安装 wheel：
 
 ```bash
-python3 -m pip wheel . --no-deps -w dist
+python3 -m pip install "scikit-build-core>=1.0" "cmake>=3.29" ninja pybind11
+PYTHON=python3 bash build_wheel.sh
 python3 -m pip install --no-deps --force-reinstall dist/flash_train-*.whl
 ```
+
+编译入口为 `.github/scripts/_build_hcu_wheel.sh`，根目录 `build_wheel.sh` 为兼容入口。可用 `--check-only` 检查环境，`--out-dir DIR` 指定产物目录，`--build-tests` 同时编译 C++ 测试。CI 矩阵为 DTK 26.10 / Python 3.12 / Torch 2.11.0、2.13.0，定义在 `.github/workflows/ci.yml`：PR 和手动触发执行测试，develop 推送构建并发布 NIGHTLY。
 
 计算 GEMM：
 

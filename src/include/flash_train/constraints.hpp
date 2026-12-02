@@ -11,6 +11,14 @@
 
 #include "flash_train/common.h"
 
+#if defined(__gfx92a__) || defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__) || defined(__gfx948__)
+#define HIP_DSA_SUPPORTED_DEVICE 1
+#else
+#define HIP_DSA_SUPPORTED_DEVICE 0
+#endif
+
+#define FTRAIN_DSA_SUPPORTED_DEVICE HIP_DSA_SUPPORTED_DEVICE
+
 namespace ftrain {
 
 // Returns the calling thread's current device. A platform runtime failure

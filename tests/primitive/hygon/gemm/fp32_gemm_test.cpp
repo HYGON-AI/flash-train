@@ -35,7 +35,7 @@ struct ProblemPorts {
     FTrainNumericType compute_type = FTRAIN_NUMERIC_TYPE_FP32;
     FTrainIndexType a_index        = FTRAIN_INDEX_TYPE_CONTINUOUS;
 
-    // alignas leads the declaration: aicc rejects it after the storage class.
+    // alignas leads the declaration: GCC 13 and aicc reject it after the storage class.
     alignas(float) static unsigned char kDefaultAMemory[8];
     alignas(float) static unsigned char kDefaultBMemory[8];
     alignas(float) static unsigned char kDefaultCMemory[16];

@@ -26,6 +26,8 @@ enum class OperationKind : std::uint16_t {
     kGroupedABCDGemm,
     kGroupedBCDGemm,
     kGroupedABGemm,
+    kAGGroupGemm,
+    kMoEReduceRS,
     kGdnForward,
     kGdnBackward,
     kGdn2Forward,

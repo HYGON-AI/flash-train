@@ -10,6 +10,7 @@
 #include "flash_train/family/gdn2/finder.hpp"
 #include "flash_train/family/gemm/finder.hpp"
 #include "flash_train/family/gemm/family.hpp"
+#include "flash_train/family/moe/family.hpp"
 #include "flash_train/family/compactify/family.hpp"
 #include "flash_train/family/compactify/finder.hpp"
 #include "flash_train/family/csa_compressor_bwd/family.hpp"
@@ -135,7 +136,8 @@ std::vector<std::shared_ptr<OpsEngineBase>> makeBuiltinOpsEngines() {
             std::make_shared<OpsEngine<ThdCompressorCompactBwdFamily, ThdCompressorCompactBwdRegistrationOrderFinder>>(),
             std::make_shared<OpsEngine<ThdCompressorRankRowFamily, ThdCompressorRankRowRegistrationOrderFinder>>(),
             std::make_shared<OpsEngine<ThdAttentionIndicesFamily, ThdAttentionIndicesRegistrationOrderFinder>>(),
-            };
+            std::make_shared<OpsEngine<AGGroupGemmFamily, ExplicitMoeRouteFinder>>(),
+            std::make_shared<OpsEngine<MoEReduceRSFamily, ExplicitMoeRouteFinder>>()};
 }
 
 }  // namespace ftrain

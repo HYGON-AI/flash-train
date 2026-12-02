@@ -27,6 +27,7 @@ def registry():
 
 
 from . import gemm, kda  # noqa: E402,F401  置于文件底部：register 定义执行后再导入注册
+from . import moe
 
 from . import compactify  # noqa: E402,F401
 from . import csa_compressor_bwd  # noqa: E402,F401

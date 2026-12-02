@@ -62,6 +62,8 @@ except ModuleNotFoundError as exc:
         "FTRAIN_BUILD_TORCH_BINDINGS=ON"
     ) from exc
 
+from .moe import AGGroupGemm, MoEReduceRS, moe_is_available
+
 from .gdn import chunk_gated_delta_rule, chunk_gdn2
 from .dsa_wrappers import (
     DSA,
@@ -94,7 +96,7 @@ from .mhc_wrappers import (
     fused_sinkhorn,
 )
 __all__ = [
-    "gemm", "gdn_forward", "gdn_backward", "gdn2_forward", "gdn2_backward",
+    "gemm", "AGGroupGemm", "MoEReduceRS", "moe_is_available", "gdn_forward", "gdn_backward", "gdn2_forward", "gdn2_backward",
     "chunk_gated_delta_rule", "chunk_gdn2", "chunk_kda", "kimi_delta_attention", "kda_reference",
     "compactify",
     "csa_compressor_bwd",

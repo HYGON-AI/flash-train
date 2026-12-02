@@ -7,6 +7,7 @@
 #include <variant>
 
 #include "flash_train/operation/gemm.hpp"
+#include "flash_train/operation/moe.hpp"
 #include "flash_train/operation/compactify.hpp"
 #include "flash_train/operation/csa_compressor_bwd.hpp"
 #include "flash_train/operation/csa_compressor_fwd.hpp"
@@ -47,6 +48,7 @@ namespace ftrain {
 
 using OperationValue =
     std::variant<GemmAttributes, GroupedABCDGemmAttributes, GroupedBCDGemmAttributes, GroupedABGemmAttributes,
+                 AGGroupGemmAttributes, MoEReduceRSAttributes,
                  GdnAttributes<OperationKind::kGdnForward>, GdnAttributes<OperationKind::kGdnBackward>,
                  GdnAttributes<OperationKind::kGdn2Forward>, GdnAttributes<OperationKind::kGdn2Backward>,
                  KdaAttributes,

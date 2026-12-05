@@ -1,15 +1,19 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
-#include <flash_train/flash_train.h>
+#include <das_train_ops/das_train_ops.h>
 
 namespace py = pybind11;
 
@@ -30,20 +34,19 @@ class DeviceGuard final {
 
 using TensorDescription = std::tuple<uintptr_t, std::vector<int64_t>, int, uintptr_t, uint64_t>;
 
-FTrainMoeTensor makeTensor(const TensorDescription& description) {
+DasTopsMoeTensor makeTensor(const TensorDescription& description) {
     const auto& [address, dimensions, type, identity, version] = description;
-    const auto dtype                                           = type == 0   ? FTRAIN_NUMERIC_TYPE_BF16
-                                                                 : type == 1 ? FTRAIN_NUMERIC_TYPE_INT32
-                                                                             : FTRAIN_NUMERIC_TYPE_INT64;
     if (type < 0 || type > 2 || dimensions.size() > 255) {
         throw std::invalid_argument("Invalid MoE tensor description");
     }
+    const DasTopsNumericType dtype = type == 0   ? DASTOPS_NUMERIC_TYPE_BF16
+                                    : type == 1 ? DASTOPS_NUMERIC_TYPE_INT32
+                                                : DASTOPS_NUMERIC_TYPE_INT64;
     return {
         {reinterpret_cast<void*>(address), dimensions.data(), nullptr, static_cast<uint8_t>(dimensions.size()), dtype,
-         FTRAIN_INDEX_TYPE_CONTINUOUS, false},
+         DASTOPS_INDEX_TYPE_CONTINUOUS, false},
         reinterpret_cast<void*>(identity),
-        version
-    };
+        version};
 }
 
 class MoeSession final {
@@ -53,43 +56,45 @@ class MoeSession final {
                int n_chunks, uintptr_t stream)
         : is_ag_(is_ag), device_(device), world_size_(world_size), gather_(std::move(gather)) {
         DeviceGuard guard(device_);
-        FTrainCollectiveContext context = nullptr;
-        check(ftrainCollectiveContextCreate(&context, rank, world_size, device_, allGather, this));
-        FTrainStatus status;
+        DasTopsCollectiveContext created = nullptr;
+        check(dastopsCollectiveContextCreate(&created, rank, world_size, device_, allGather, this));
+        std::unique_ptr<DasTopsCollectiveContextStruct, decltype(&dastopsCollectiveContextDestroy)> context(
+            created, dastopsCollectiveContextDestroy);
+        DasTopsStatus status = DASTOPS_STATUS_SUCCESS;
         {
             py::gil_scoped_release release;
             if (is_ag_) {
-                FTrainAGGroupGemmConfig config{};
-                ftrainAGGroupGemmConfigInit(&config);
+                DasTopsAGGroupGemmConfig config{};
+                check(dastopsAGGroupGemmConfigInit(&config));
                 config.m_dim            = m_dim;
+                config.capacity_m       = capacity_m;
                 config.n_dim            = n_dim;
                 config.k_dim            = k_dim;
                 config.num_experts      = experts;
                 config.topk             = topk;
-                config.capacity_m       = capacity_m;
-                config.route            = route.c_str();
                 config.rank_m_sizes     = sizes.empty() ? nullptr : sizes.data();
                 config.num_rank_m_sizes = sizes.size();
-                status = ftrainAGGroupGemmCreate(&ag_, context, &config, reinterpret_cast<FTrainStream>(stream));
+                config.route            = route.c_str();
+                status                  = dastopsAGGroupGemmCreate(&ag_, context.get(), &config,
+                                                                 reinterpret_cast<DasTopsStream>(stream));
             } else {
-                FTrainMoEReduceRSConfig config{};
-                ftrainMoEReduceRSConfigInit(&config);
+                DasTopsMoEReduceRSConfig config{};
+                check(dastopsMoEReduceRSConfigInit(&config));
                 config.m_dim            = m_dim;
+                config.capacity_m       = capacity_m;
                 config.n_dim            = n_dim;
                 config.k_dim            = k_dim;
                 config.num_experts      = experts;
                 config.topk             = topk;
-                config.capacity_m       = capacity_m;
-                config.route            = route.c_str();
                 config.rank_m_sizes     = sizes.empty() ? nullptr : sizes.data();
                 config.num_rank_m_sizes = sizes.size();
+                config.route            = route.c_str();
                 config.n_chunks         = n_chunks;
-                status = ftrainMoEReduceRSCreate(&rs_, context, &config, reinterpret_cast<FTrainStream>(stream));
+                status                  = dastopsMoEReduceRSCreate(&rs_, context.get(), &config,
+                                                                  reinterpret_cast<DasTopsStream>(stream));
             }
         }
-        const std::string message = ftrainGetLastMessage();
-        static_cast<void>(ftrainCollectiveContextDestroy(context));
-        check(status, message);
+        check(status);
     }
 
     ~MoeSession() {
@@ -105,17 +110,17 @@ class MoeSession final {
         if (tensors.size() != (is_ag_ ? 4U : 5U)) { throw std::invalid_argument("Invalid MoE tensor count"); }
         DeviceGuard guard(device_);
         callback_error_.clear();
-        FTrainStatus status;
+        DasTopsStatus status = DASTOPS_STATUS_SUCCESS;
         {
             py::gil_scoped_release release;
             if (is_ag_) {
-                status = ftrainAGGroupGemmExecute(ag_, makeTensor(tensors[0]), makeTensor(tensors[1]),
+                status = dastopsAGGroupGemmExecute(ag_, makeTensor(tensors[0]), makeTensor(tensors[1]),
                                                   makeTensor(tensors[2]), makeTensor(tensors[3]),
-                                                  reinterpret_cast<FTrainStream>(stream));
+                                                  reinterpret_cast<DasTopsStream>(stream));
             } else {
-                status = ftrainMoEReduceRSExecute(rs_, makeTensor(tensors[0]), makeTensor(tensors[1]),
+                status = dastopsMoEReduceRSExecute(rs_, makeTensor(tensors[0]), makeTensor(tensors[1]),
                                                   makeTensor(tensors[2]), makeTensor(tensors[3]),
-                                                  makeTensor(tensors[4]), reinterpret_cast<FTrainStream>(stream));
+                                                  makeTensor(tensors[4]), reinterpret_cast<DasTopsStream>(stream));
             }
         }
         check(status);
@@ -125,12 +130,12 @@ class MoeSession final {
         requireOpen();
         DeviceGuard guard(device_);
         callback_error_.clear();
-        FTrainStatus status;
+        DasTopsStatus status = DASTOPS_STATUS_SUCCESS;
         {
             py::gil_scoped_release release;
             const auto* data = sizes.empty() ? nullptr : sizes.data();
-            status           = is_ag_ ? ftrainAGGroupGemmSetRankMSizes(ag_, m_dim, data, sizes.size())
-                                      : ftrainMoEReduceRSSetRankMSizes(rs_, m_dim, data, sizes.size());
+            status           = is_ag_ ? dastopsAGGroupGemmSetRankMSizes(ag_, m_dim, data, sizes.size())
+                                      : dastopsMoEReduceRSSetRankMSizes(rs_, m_dim, data, sizes.size());
         }
         check(status);
     }
@@ -138,10 +143,10 @@ class MoeSession final {
     void synchronize() {
         requireOpen();
         DeviceGuard guard(device_);
-        FTrainStatus status;
+        DasTopsStatus status = DASTOPS_STATUS_SUCCESS;
         {
             py::gil_scoped_release release;
-            status = is_ag_ ? ftrainAGGroupGemmSynchronize(ag_) : ftrainMoEReduceRSSynchronize(rs_);
+            status = is_ag_ ? dastopsAGGroupGemmSynchronize(ag_) : dastopsMoEReduceRSSynchronize(rs_);
         }
         check(status);
     }
@@ -149,7 +154,7 @@ class MoeSession final {
     void close() {
         if (ag_ == nullptr && rs_ == nullptr) { return; }
         DeviceGuard guard(device_);
-        const auto status = is_ag_ ? ftrainAGGroupGemmDestroy(ag_) : ftrainMoEReduceRSDestroy(rs_);
+        const auto status = is_ag_ ? dastopsAGGroupGemmDestroy(ag_) : dastopsMoEReduceRSDestroy(rs_);
         check(status);
         ag_ = nullptr;
         rs_ = nullptr;
@@ -160,15 +165,15 @@ class MoeSession final {
         if (ag_ == nullptr && rs_ == nullptr) { throw std::runtime_error("MoE operator is closed"); }
     }
 
-    void check(FTrainStatus status, const std::string& message = {}) const {
-        if (status != FTRAIN_STATUS_SUCCESS) {
+    void check(DasTopsStatus status) const {
+        if (status != DASTOPS_STATUS_SUCCESS) {
             throw std::runtime_error("MoE C API failed (status " + std::to_string(status) +
-                                     "): " + (message.empty() ? ftrainGetLastMessage() : message) +
+                                     "): " + dastopsGetLastMessage() +
                                      (callback_error_.empty() ? "" : "; bootstrap: " + callback_error_));
         }
     }
 
-    static FTrainStatus allGather(void* state, const void* send, void* receive, uint64_t bytes) {
+    static DasTopsStatus allGather(void* state, const void* send, void* receive, uint64_t bytes) {
         auto& session = *static_cast<MoeSession*>(state);
         py::gil_scoped_acquire acquire;
         try {
@@ -179,11 +184,11 @@ class MoeSession final {
                 throw std::runtime_error("allgather returned an invalid byte count");
             }
             std::memcpy(receive, values.data(), values.size());
-            return FTRAIN_STATUS_SUCCESS;
+            return DASTOPS_STATUS_SUCCESS;
         }
         catch (const std::exception& error) {
             session.callback_error_ = error.what();
-            return FTRAIN_STATUS_INTERNAL_ERROR;
+            return DASTOPS_STATUS_INTERNAL_ERROR;
         }
     }
 
@@ -192,25 +197,22 @@ class MoeSession final {
     int world_size_;
     py::object gather_;
     std::string callback_error_;
-    FTrainAGGroupGemm ag_ = nullptr;
-    FTrainMoEReduceRS rs_ = nullptr;
+    DasTopsAGGroupGemm ag_ = nullptr;
+    DasTopsMoEReduceRS rs_ = nullptr;
 };
 
-}
+}  // namespace
 
 void bindMoe(py::module_& module) {
-    module.def("moe_is_available", [] {
-        bool available = false;
-        if (ftrainMoeIsAvailable(&available) != FTRAIN_STATUS_SUCCESS) {
-            throw std::runtime_error(ftrainGetLastMessage());
-        }
-        return available;
-    });
     py::class_<MoeSession>(module, "_MoeSession")
         .def(py::init<bool, int, int, int, py::object, int, int, int, int, int, int, const std::string&,
-                      const std::vector<int64_t>&, int, uintptr_t>())
-        .def("execute", &MoeSession::execute)
-        .def("set_rank_m_sizes", &MoeSession::setRankMSizes)
+                      const std::vector<int64_t>&, int, uintptr_t>(),
+             py::arg("is_ag"), py::arg("rank"), py::arg("world_size"), py::arg("device"), py::arg("allgather"),
+             py::kw_only(), py::arg("m_dim"), py::arg("n_dim"), py::arg("k_dim"), py::arg("num_experts"),
+             py::arg("topk"), py::arg("capacity_m"), py::arg("route"), py::arg("rank_m_sizes"), py::arg("n_chunks"),
+             py::arg("stream"))
+        .def("execute", &MoeSession::execute, py::arg("tensors"), py::arg("stream"))
+        .def("set_rank_m_sizes", &MoeSession::setRankMSizes, py::arg("m_dim"), py::arg("rank_m_sizes"))
         .def("synchronize", &MoeSession::synchronize)
         .def("close", &MoeSession::close);
 }

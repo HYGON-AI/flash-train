@@ -203,7 +203,7 @@ class MoeOperator final {
             {at::kBFloat16}));
         values.push_back(checkTensor(routing, "routing", {m_dim_, topk_}, {at::kInt, at::kLong}));
         if (is_ag_) {
-            if (expert_weight) { throw py::type_error("AGGroupGemm takes no expert_weight"); }
+            if (expert_weight) { throw py::type_error("AGDispatchGroupGemm takes no expert_weight"); }
         } else {
             if (!expert_weight) { throw py::type_error("expert_weight must be a torch.Tensor"); }
             values.push_back(checkTensor(*expert_weight, "expert_weight", {m_dim_, topk_}, {at::kBFloat16}));

@@ -5,7 +5,7 @@ import torch.distributed as distributed
 
 
 class _MoeOperator:
-    """One persistent MoE operator: AGGroupGemm when is_ag is true, MoEReduceRS otherwise."""
+    """One persistent MoE operator: AGDispatchGroupGemm when is_ag is true, GroupGemmCombineRS otherwise."""
 
     def __init__(self, is_ag: bool, m_dim: int, n_dim: int, k_dim: int, num_experts: int, *, topk: int, capacity_m: int,
                  route: str, rank_m_sizes: Sequence[int] | None, process_group: distributed.ProcessGroup | None,

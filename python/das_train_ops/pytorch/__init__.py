@@ -20,4 +20,4 @@ else:
         "add the loading rule for this platform in das_train_ops/pytorch/__init__.py"
     )
 
-from .moe import AGGroupGemm, MoEReduceRS
+from .comm_gemm_overlap import AGDispatchGroupGemm, GroupGemmCombineRS

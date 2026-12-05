@@ -13,8 +13,8 @@ import torch.distributed as distributed
 from .das_train_ops_torch import _MoeOperator
 
 
-class AGGroupGemm(_MoeOperator):
-    """AG + grouped GEMM; NN weights [E,K,N_local], NT weights [E,N_local,K]."""
+class AGDispatchGroupGemm(_MoeOperator):
+    """AllGather + dispatch + grouped GEMM; NN weights [E,K,N_local], NT weights [E,N_local,K]."""
 
     def __init__(self, m_dim: int, n_dim: int, k_dim: int, num_experts: int, *, topk: int = 1, capacity_m: int = 0,
                  route: str = "ag_nn_ring_chunk", rank_m_sizes: Sequence[int] | None = None,
@@ -32,8 +32,8 @@ class AGGroupGemm(_MoeOperator):
     __call__ = forward
 
 
-class MoEReduceRS(_MoeOperator):
-    """Grouped GEMM + weighted token reduction + RS; NN [E,K_local,N], NT [E,N,K_local]."""
+class GroupGemmCombineRS(_MoeOperator):
+    """Grouped GEMM + weighted combine + ReduceScatter; NN [E,K_local,N], NT [E,N,K_local]."""
 
     def __init__(self, m_dim: int, n_dim: int, k_dim: int, num_experts: int, *, topk: int = 1, capacity_m: int = 0,
                  route: str = "rs_nn", rank_m_sizes: Sequence[int] | None = None,

@@ -121,9 +121,9 @@ DasTopsMoeTensor describe(const at::Tensor& tensor, const std::vector<int64_t>& 
         version};
 }
 
-at::Device resolveDevice(const py::object& device) {
-    at::Device resolved = at::Device(at::kCUDA, c10::cuda::current_device());
-    if (!device.is_none()) { resolved = py::cast<at::Device>(torchModule().attr("device")(device)); }
+std::optional<at::Device> resolveDevice(const py::object& device) {
+    if (device.is_none()) { return std::nullopt; }
+    at::Device resolved = py::cast<at::Device>(torchModule().attr("device")(device));
     if (resolved.type() != at::kCUDA) { throw py::value_error("device must be a CUDA/HIP device"); }
     if (resolved.index() < 0) { return at::Device(at::kCUDA, c10::cuda::current_device()); }
     return resolved;
@@ -211,18 +211,63 @@ class DescribedTensors final {
     std::array<std::vector<int64_t>, Count> dimensions_{};
 };
 
+struct MoeShape {
+    int64_t m_dim = 0;
+    int64_t n_dim = 0;
+    int64_t k_dim = 0;
+    int64_t num_experts = 0;
+    int64_t topk = 0;
+    std::vector<int64_t> rank_m_sizes;
+};
+
+MoeShape readShape(const at::Tensor& routing, const at::Tensor& weight, bool is_nt, int64_t world_size,
+                   const std::optional<std::vector<int64_t>>& rank_m_sizes) {
+    if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
+    if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
+    MoeShape shape;
+    shape.m_dim       = checkInteger(routing.size(0), "M");
+    shape.topk        = checkInteger(routing.size(1), "topk");
+    shape.num_experts = checkInteger(weight.size(0), "num_experts");
+    shape.n_dim       = checkInteger(is_nt ? weight.size(1) : weight.size(2), "n_dim");
+    shape.k_dim       = checkInteger(is_nt ? weight.size(2) : weight.size(1), "k_dim");
+    if (shape.topk > shape.num_experts) { throw py::value_error("topk must not exceed num_experts"); }
+    shape.rank_m_sizes = partition(shape.m_dim, rank_m_sizes, world_size);
+    return shape;
+}
+
+std::string describeShape(const MoeShape& shape) {
+    return "n_dim=" + std::to_string(shape.n_dim) + ", k_dim=" + std::to_string(shape.k_dim) +
+           ", num_experts=" + std::to_string(shape.num_experts) + ", topk=" + std::to_string(shape.topk);
+}
+
+void checkShape(const std::optional<MoeShape>& created, int64_t capacity_m, const MoeShape& call) {
+    if (created && (call.n_dim != created->n_dim || call.k_dim != created->k_dim ||
+                    call.num_experts != created->num_experts || call.topk != created->topk)) {
+        throw py::value_error("the operator was created for " + describeShape(*created) + " and got " +
+                              describeShape(call) + "; construct another operator");
+    }
+    if (call.m_dim > capacity_m) {
+        throw py::value_error("M " + std::to_string(call.m_dim) + " exceeds the operator's capacity_m " +
+                              std::to_string(capacity_m) + "; construct the operator with a larger capacity_m");
+    }
+}
+
+template <typename Config>
+void fillConfig(Config& config, const MoeShape& shape, int64_t capacity_m, const std::string& route) {
+    config.m_dim            = static_cast<int32_t>(shape.m_dim);
+    config.capacity_m       = static_cast<int32_t>(capacity_m);
+    config.n_dim            = static_cast<int32_t>(shape.n_dim);
+    config.k_dim            = static_cast<int32_t>(shape.k_dim);
+    config.num_experts      = static_cast<int32_t>(shape.num_experts);
+    config.topk             = static_cast<int32_t>(shape.topk);
+    config.rank_m_sizes     = shape.rank_m_sizes.data();
+    config.num_rank_m_sizes = static_cast<uint32_t>(shape.rank_m_sizes.size());
+    config.route            = route.c_str();
+}
+
 class MoeContext final {
   public:
-    MoeContext(int64_t m_dim, int64_t num_experts, int64_t topk, int64_t capacity_m,
-               std::optional<std::vector<int64_t>> rank_m_sizes, py::object process_group, const py::object& device)
-        : process_group_(std::move(process_group)) {
-        m_dim_       = checkInteger(m_dim, "m_dim");
-        num_experts_ = checkInteger(num_experts, "num_experts");
-        topk_        = checkInteger(topk, "topk");
-        capacity_m_  = capacity_m == 0 ? m_dim_ : checkInteger(capacity_m, "capacity_m", 0);
-        if (capacity_m_ < m_dim_ || topk_ > num_experts_) {
-            throw py::value_error("capacity_m must be at least M and topk must not exceed num_experts");
-        }
+    explicit MoeContext(py::object process_group) : process_group_(std::move(process_group)) {
         const py::object& distributed = distributedModule();
         const bool available  = py::cast<bool>(distributed.attr("is_available")());
         const bool initialized = py::cast<bool>(distributed.attr("is_initialized")());
@@ -238,40 +283,18 @@ class MoeContext final {
         if (world_size_ < 2 || world_size_ > 8 || rank_ < 0 || rank_ >= world_size_) {
             throw py::value_error("MoE requires 2 to 8 participating ranks on one node");
         }
-        rank_m_sizes_ = partition(m_dim_, rank_m_sizes, world_size_);
-        device_       = resolveDevice(device);
     }
 
-    int64_t mDim() const { return m_dim_; }
-    int64_t numExperts() const { return num_experts_; }
-    int64_t topk() const { return topk_; }
-    int64_t capacityM() const { return capacity_m_; }
     int64_t rank() const { return rank_; }
     int64_t worldSize() const { return world_size_; }
-    int64_t localM() const { return rank_m_sizes_[rank_]; }
-    const std::vector<int64_t>& rankMSizes() const { return rank_m_sizes_; }
-    at::Device device() const { return device_; }
-
-    std::vector<int64_t> validateRankMSizes(int64_t m_dim,
-                                            const std::optional<std::vector<int64_t>>& rank_m_sizes) const {
-        const int64_t checked = checkInteger(m_dim, "m_dim");
-        std::vector<int64_t> sizes = partition(checked, rank_m_sizes, world_size_);
-        if (checked > capacity_m_) { throw py::value_error("M exceeds the operator's capacity_m"); }
-        return sizes;
-    }
-
-    void adoptRankMSizes(int64_t m_dim, std::vector<int64_t> sizes) {
-        m_dim_        = m_dim;
-        rank_m_sizes_ = std::move(sizes);
-    }
 
     using CollectiveContext =
         std::unique_ptr<DasTopsCollectiveContextStruct, decltype(&dastopsCollectiveContextDestroy)>;
 
-    CollectiveContext createCollective() {
+    CollectiveContext createCollective(at::Device device) {
         DasTopsCollectiveContext created = nullptr;
         check(dastopsCollectiveContextCreate(&created, static_cast<int32_t>(rank_), static_cast<int32_t>(world_size_),
-                                             static_cast<int32_t>(device_.index()), allGather, this));
+                                             static_cast<int32_t>(device.index()), allGather, this));
         return CollectiveContext(created, dastopsCollectiveContextDestroy);
     }
 
@@ -309,45 +332,17 @@ class MoeContext final {
         }
     }
 
-    int64_t m_dim_ = 0;
-    int64_t num_experts_ = 0;
-    int64_t topk_ = 0;
-    int64_t capacity_m_ = 0;
     int64_t rank_ = 0;
     int64_t world_size_ = 0;
-    std::vector<int64_t> rank_m_sizes_;
-    at::Device device_ = at::Device(at::kCUDA, 0);
     py::object process_group_;
     std::string callback_error_;
 };
 
 class AGDispatchGroupGemm final {
   public:
-    AGDispatchGroupGemm(int64_t m_dim, int64_t n_dim, int64_t k_dim, int64_t num_experts, int64_t topk,
-                        int64_t capacity_m, std::string route, std::optional<std::vector<int64_t>> rank_m_sizes,
-                        py::object process_group, const py::object& device)
-        : context_(m_dim, num_experts, topk, capacity_m, rank_m_sizes, std::move(process_group), device),
-          n_dim_(checkInteger(n_dim, "n_dim")), k_dim_(checkInteger(k_dim, "k_dim")), route_(std::move(route)),
-          is_nt_(route_.rfind("ag_nt_", 0) == 0) {
-        const at::Device resolved_device = context_.device();
-        HipDeviceGuard guard(resolved_device.index());
-        const auto stream =
-            reinterpret_cast<DasTopsStream>(c10::cuda::getCurrentCUDAStream(resolved_device.index()).stream());
-        auto collective = context_.createCollective();
-        DasTopsAGGroupGemmConfig config{};
-        context_.check(dastopsAGGroupGemmConfigInit(&config));
-        config.m_dim            = static_cast<int32_t>(context_.mDim());
-        config.capacity_m       = static_cast<int32_t>(context_.capacityM());
-        config.n_dim            = static_cast<int32_t>(n_dim_);
-        config.k_dim            = static_cast<int32_t>(k_dim_);
-        config.num_experts      = static_cast<int32_t>(context_.numExperts());
-        config.topk             = static_cast<int32_t>(context_.topk());
-        config.rank_m_sizes     = context_.rankMSizes().data();
-        config.num_rank_m_sizes = static_cast<uint32_t>(context_.rankMSizes().size());
-        config.route            = route_.c_str();
-        context_.check(runNative(
-            resolved_device, [&] { return dastopsAGGroupGemmCreate(&op_, collective.get(), &config, stream); }));
-    }
+    AGDispatchGroupGemm(int64_t capacity_m, std::string route, py::object process_group, const py::object& device)
+        : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m", 0)),
+          device_(resolveDevice(device)), route_(std::move(route)), is_nt_(route_.rfind("ag_nt_", 0) == 0) {}
 
     ~AGDispatchGroupGemm() {
         try {
@@ -357,31 +352,48 @@ class AGDispatchGroupGemm final {
         }
     }
 
-    bool closed() const { return op_ == nullptr; }
-    int64_t nDim() const { return n_dim_; }
-    int64_t kDim() const { return k_dim_; }
+    bool closed() const { return closed_; }
+    int64_t capacityM() const { return capacity_m_; }
     const std::string& route() const { return route_; }
     const MoeContext& context() const { return context_; }
+    std::optional<at::Device> device() const { return device_; }
 
     at::Tensor execute(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
-                       std::optional<at::Tensor> out, std::optional<c10::Stream> stream,
-                       std::optional<int64_t> weight_version, std::optional<int64_t> routing_version) {
+                       const std::optional<std::vector<int64_t>>& rank_m_sizes, std::optional<at::Tensor> out,
+                       std::optional<c10::Stream> stream, std::optional<int64_t> weight_version,
+                       std::optional<int64_t> routing_version) {
         OperatorLock lock(mutex_);
         requireOpen();
-        const at::Device device = context_.device();
+        const at::Device device = device_.value_or(input.device());
+        if (device.type() != at::kCUDA) { throw py::value_error("input must be on a CUDA/HIP device"); }
+        const MoeShape call = readShape(routing, weight, is_nt_, context_.worldSize(), rank_m_sizes);
+        const int64_t capacity_m = shape_ ? capacity_m_ : (capacity_m_ == 0 ? call.m_dim : capacity_m_);
+        checkShape(shape_, capacity_m, call);
         std::vector<at::Tensor> values;
-        values.push_back(checkTensor(input, "input", {context_.localM(), k_dim_}, {at::kBFloat16}, device));
-        values.push_back(checkTensor(weight, "weight", weightShape(), {at::kBFloat16}, device));
         values.push_back(
-            checkTensor(routing, "routing", {context_.mDim(), context_.topk()}, {at::kInt, at::kLong}, device));
+            checkTensor(input, "input", {call.rank_m_sizes[context_.rank()], call.k_dim}, {at::kBFloat16}, device));
+        values.push_back(checkTensor(weight, "weight", weightShape(call), {at::kBFloat16}, device));
+        values.push_back(checkTensor(routing, "routing", {call.m_dim, call.topk}, {at::kInt, at::kLong}, device));
         checkNoGrad(values);
-        const std::vector<int64_t> output_shape{context_.mDim() * context_.topk(), n_dim_};
+        const std::vector<int64_t> output_shape{call.m_dim * call.topk, call.n_dim};
         at::Tensor output;
         if (out) { output = checkOutput(*out, output_shape, values, device); }
         const uint64_t weight_version_value  = tensorVersion(weight, weight_version, "weight");
         const uint64_t routing_version_value = tensorVersion(routing, routing_version, "routing");
         const c10::Stream selected = selectStream(stream, device);
         const auto handle = reinterpret_cast<DasTopsStream>(c10::cuda::CUDAStream(selected).stream());
+        // Everything that can fail locally is checked before the collective steps below.
+        if (!op_) {
+            create(call, capacity_m, device, handle);
+        } else if (call.m_dim != shape_->m_dim || call.rank_m_sizes != shape_->rank_m_sizes) {
+            context_.check(runNative(device, [&] {
+                return dastopsAGGroupGemmSetRankMSizes(op_, static_cast<int32_t>(call.m_dim),
+                                                       call.rank_m_sizes.data(),
+                                                       static_cast<uint32_t>(call.rank_m_sizes.size()));
+            }));
+            shape_->m_dim        = call.m_dim;
+            shape_->rank_m_sizes = call.rank_m_sizes;
+        }
         HipStreamGuard stream_guard(c10::cuda::CUDAStream(selected));
         if (!out) { output = at::empty(output_shape, at::TensorOptions().dtype(at::kBFloat16).device(device)); }
         const std::array<Binding, 4> bindings{{{input, 0},
@@ -399,84 +411,61 @@ class AGDispatchGroupGemm final {
         return output;
     }
 
-    void setRankMSizes(int64_t m_dim, std::optional<std::vector<int64_t>> rank_m_sizes) {
-        OperatorLock lock(mutex_);
-        requireOpen();
-        std::vector<int64_t> sizes = context_.validateRankMSizes(m_dim, rank_m_sizes);
-        context_.check(runNative(context_.device(), [&] {
-            return dastopsAGGroupGemmSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
-                                                   static_cast<uint32_t>(sizes.size()));
-        }));
-        context_.adoptRankMSizes(m_dim, std::move(sizes));
-    }
-
-    void synchronize() {
-        OperatorLock lock(mutex_);
-        requireOpen();
-        context_.check(runNative(context_.device(), [this] { return dastopsAGGroupGemmSynchronize(op_); }));
-    }
-
     void close() {
         OperatorLock lock(mutex_);
         destroy();
     }
 
     void requireOpen() const {
-        if (closed()) { throw std::runtime_error("MoE operator is closed"); }
+        if (closed_) { throw std::runtime_error("MoE operator is closed"); }
     }
 
   private:
-    std::vector<int64_t> weightShape() const {
-        return is_nt_ ? std::vector<int64_t>{context_.numExperts(), n_dim_, k_dim_}
-                      : std::vector<int64_t>{context_.numExperts(), k_dim_, n_dim_};
+    void create(const MoeShape& shape, int64_t capacity_m, at::Device device, DasTopsStream stream) {
+        auto collective = context_.createCollective(device);
+        DasTopsAGGroupGemmConfig config{};
+        context_.check(dastopsAGGroupGemmConfigInit(&config));
+        fillConfig(config, shape, capacity_m, route_);
+        context_.check(
+            runNative(device, [&] { return dastopsAGGroupGemmCreate(&op_, collective.get(), &config, stream); }));
+        capacity_m_ = capacity_m;
+        shape_      = shape;
+        device_     = device;
+    }
+
+    std::vector<int64_t> weightShape(const MoeShape& shape) const {
+        return is_nt_ ? std::vector<int64_t>{shape.num_experts, shape.n_dim, shape.k_dim}
+                      : std::vector<int64_t>{shape.num_experts, shape.k_dim, shape.n_dim};
     }
 
     void destroy() {
-        if (closed()) { return; }
-        HipDeviceGuard guard(context_.device().index());
+        closed_ = true;
+        if (!op_) { return; }
+        HipDeviceGuard guard(device_->index());
         context_.check(dastopsAGGroupGemmDestroy(op_));
         op_              = nullptr;
         cached_bindings_ = {};
     }
 
     MoeContext context_;
-    int64_t n_dim_ = 0;
-    int64_t k_dim_ = 0;
+    int64_t capacity_m_ = 0;
+    std::optional<at::Device> device_;
     std::string route_;
     bool is_nt_ = false;
+    std::optional<MoeShape> shape_;
     std::mutex mutex_;
+    bool closed_ = false;
     std::array<at::Tensor, 2> cached_bindings_{};
     DasTopsAGGroupGemm op_ = nullptr;
 };
 
 class GroupGemmCombineRS final {
   public:
-    GroupGemmCombineRS(int64_t m_dim, int64_t n_dim, int64_t k_dim, int64_t num_experts, int64_t topk,
-                       int64_t capacity_m, std::string route, std::optional<std::vector<int64_t>> rank_m_sizes,
-                       py::object process_group, const py::object& device, int64_t n_chunks)
-        : context_(m_dim, num_experts, topk, capacity_m, rank_m_sizes, std::move(process_group), device),
-          n_dim_(checkInteger(n_dim, "n_dim")), k_dim_(checkInteger(k_dim, "k_dim")),
-          n_chunks_(checkInteger(n_chunks, "n_chunks", 0)), route_(std::move(route)), is_nt_(route_ == "rs_nt") {
-        const at::Device resolved_device = context_.device();
-        HipDeviceGuard guard(resolved_device.index());
-        const auto stream =
-            reinterpret_cast<DasTopsStream>(c10::cuda::getCurrentCUDAStream(resolved_device.index()).stream());
-        auto collective = context_.createCollective();
-        DasTopsMoEReduceRSConfig config{};
-        context_.check(dastopsMoEReduceRSConfigInit(&config));
-        config.m_dim            = static_cast<int32_t>(context_.mDim());
-        config.capacity_m       = static_cast<int32_t>(context_.capacityM());
-        config.n_dim            = static_cast<int32_t>(n_dim_);
-        config.k_dim            = static_cast<int32_t>(k_dim_);
-        config.num_experts      = static_cast<int32_t>(context_.numExperts());
-        config.topk             = static_cast<int32_t>(context_.topk());
-        config.rank_m_sizes     = context_.rankMSizes().data();
-        config.num_rank_m_sizes = static_cast<uint32_t>(context_.rankMSizes().size());
-        config.route            = route_.c_str();
-        config.n_chunks         = static_cast<int32_t>(n_chunks_);
-        context_.check(runNative(
-            resolved_device, [&] { return dastopsMoEReduceRSCreate(&op_, collective.get(), &config, stream); }));
-    }
+    GroupGemmCombineRS(int64_t capacity_m, std::string route, py::object process_group, const py::object& device,
+                       int64_t n_chunks)
+        : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m", 0)),
+          device_(resolveDevice(device)), route_(std::move(route)), is_nt_(route_ == "rs_nt"),
+          n_chunks_(checkInteger(n_chunks, "n_chunks", 0)) {}
 
     ~GroupGemmCombineRS() {
         try {
@@ -486,35 +475,49 @@ class GroupGemmCombineRS final {
         }
     }
 
-    bool closed() const { return op_ == nullptr; }
-    int64_t nDim() const { return n_dim_; }
-    int64_t kDim() const { return k_dim_; }
+    bool closed() const { return closed_; }
+    int64_t capacityM() const { return capacity_m_; }
     const std::string& route() const { return route_; }
     const MoeContext& context() const { return context_; }
+    std::optional<at::Device> device() const { return device_; }
 
     at::Tensor execute(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
-                       const at::Tensor& expert_weight, std::optional<at::Tensor> out,
-                       std::optional<c10::Stream> stream, std::optional<int64_t> weight_version,
-                       std::optional<int64_t> routing_version) {
+                       const at::Tensor& expert_weight, const std::optional<std::vector<int64_t>>& rank_m_sizes,
+                       std::optional<at::Tensor> out, std::optional<c10::Stream> stream,
+                       std::optional<int64_t> weight_version, std::optional<int64_t> routing_version) {
         OperatorLock lock(mutex_);
         requireOpen();
-        const at::Device device = context_.device();
+        const at::Device device = device_.value_or(input.device());
+        if (device.type() != at::kCUDA) { throw py::value_error("input must be on a CUDA/HIP device"); }
+        const MoeShape call = readShape(routing, weight, is_nt_, context_.worldSize(), rank_m_sizes);
+        const int64_t capacity_m = shape_ ? capacity_m_ : (capacity_m_ == 0 ? call.m_dim : capacity_m_);
+        checkShape(shape_, capacity_m, call);
         std::vector<at::Tensor> values;
+        values.push_back(checkTensor(input, "input", {call.m_dim * call.topk, call.k_dim}, {at::kBFloat16}, device));
+        values.push_back(checkTensor(weight, "weight", weightShape(call), {at::kBFloat16}, device));
+        values.push_back(checkTensor(routing, "routing", {call.m_dim, call.topk}, {at::kInt, at::kLong}, device));
         values.push_back(
-            checkTensor(input, "input", {context_.mDim() * context_.topk(), k_dim_}, {at::kBFloat16}, device));
-        values.push_back(checkTensor(weight, "weight", weightShape(), {at::kBFloat16}, device));
-        values.push_back(
-            checkTensor(routing, "routing", {context_.mDim(), context_.topk()}, {at::kInt, at::kLong}, device));
-        values.push_back(checkTensor(expert_weight, "expert_weight", {context_.mDim(), context_.topk()},
-                                     {at::kBFloat16}, device));
+            checkTensor(expert_weight, "expert_weight", {call.m_dim, call.topk}, {at::kBFloat16}, device));
         checkNoGrad(values);
-        const std::vector<int64_t> output_shape{context_.localM(), n_dim_};
+        const std::vector<int64_t> output_shape{call.rank_m_sizes[context_.rank()], call.n_dim};
         at::Tensor output;
         if (out) { output = checkOutput(*out, output_shape, values, device); }
         const uint64_t weight_version_value  = tensorVersion(weight, weight_version, "weight");
         const uint64_t routing_version_value = tensorVersion(routing, routing_version, "routing");
         const c10::Stream selected = selectStream(stream, device);
         const auto handle = reinterpret_cast<DasTopsStream>(c10::cuda::CUDAStream(selected).stream());
+        // Everything that can fail locally is checked before the collective steps below.
+        if (!op_) {
+            create(call, capacity_m, device, handle);
+        } else if (call.m_dim != shape_->m_dim || call.rank_m_sizes != shape_->rank_m_sizes) {
+            context_.check(runNative(device, [&] {
+                return dastopsMoEReduceRSSetRankMSizes(op_, static_cast<int32_t>(call.m_dim),
+                                                       call.rank_m_sizes.data(),
+                                                       static_cast<uint32_t>(call.rank_m_sizes.size()));
+            }));
+            shape_->m_dim        = call.m_dim;
+            shape_->rank_m_sizes = call.rank_m_sizes;
+        }
         HipStreamGuard stream_guard(c10::cuda::CUDAStream(selected));
         if (!out) { output = at::empty(output_shape, at::TensorOptions().dtype(at::kBFloat16).device(device)); }
         const std::array<Binding, 5> bindings{{{input, 0},
@@ -533,53 +536,52 @@ class GroupGemmCombineRS final {
         return output;
     }
 
-    void setRankMSizes(int64_t m_dim, std::optional<std::vector<int64_t>> rank_m_sizes) {
-        OperatorLock lock(mutex_);
-        requireOpen();
-        std::vector<int64_t> sizes = context_.validateRankMSizes(m_dim, rank_m_sizes);
-        context_.check(runNative(context_.device(), [&] {
-            return dastopsMoEReduceRSSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
-                                                   static_cast<uint32_t>(sizes.size()));
-        }));
-        context_.adoptRankMSizes(m_dim, std::move(sizes));
-    }
-
-    void synchronize() {
-        OperatorLock lock(mutex_);
-        requireOpen();
-        context_.check(runNative(context_.device(), [this] { return dastopsMoEReduceRSSynchronize(op_); }));
-    }
-
     void close() {
         OperatorLock lock(mutex_);
         destroy();
     }
 
     void requireOpen() const {
-        if (closed()) { throw std::runtime_error("MoE operator is closed"); }
+        if (closed_) { throw std::runtime_error("MoE operator is closed"); }
     }
 
   private:
-    std::vector<int64_t> weightShape() const {
-        return is_nt_ ? std::vector<int64_t>{context_.numExperts(), n_dim_, k_dim_}
-                      : std::vector<int64_t>{context_.numExperts(), k_dim_, n_dim_};
+    void create(const MoeShape& shape, int64_t capacity_m, at::Device device, DasTopsStream stream) {
+        auto collective = context_.createCollective(device);
+        DasTopsMoEReduceRSConfig config{};
+        context_.check(dastopsMoEReduceRSConfigInit(&config));
+        fillConfig(config, shape, capacity_m, route_);
+        config.n_chunks = static_cast<int32_t>(n_chunks_);
+        context_.check(
+            runNative(device, [&] { return dastopsMoEReduceRSCreate(&op_, collective.get(), &config, stream); }));
+        capacity_m_ = capacity_m;
+        shape_      = shape;
+        device_     = device;
+    }
+
+    std::vector<int64_t> weightShape(const MoeShape& shape) const {
+        return is_nt_ ? std::vector<int64_t>{shape.num_experts, shape.n_dim, shape.k_dim}
+                      : std::vector<int64_t>{shape.num_experts, shape.k_dim, shape.n_dim};
     }
 
     void destroy() {
-        if (closed()) { return; }
-        HipDeviceGuard guard(context_.device().index());
+        closed_ = true;
+        if (!op_) { return; }
+        HipDeviceGuard guard(device_->index());
         context_.check(dastopsMoEReduceRSDestroy(op_));
         op_              = nullptr;
         cached_bindings_ = {};
     }
 
     MoeContext context_;
-    int64_t n_dim_ = 0;
-    int64_t k_dim_ = 0;
-    int64_t n_chunks_ = 0;
+    int64_t capacity_m_ = 0;
+    std::optional<at::Device> device_;
     std::string route_;
     bool is_nt_ = false;
+    int64_t n_chunks_ = 0;
+    std::optional<MoeShape> shape_;
     std::mutex mutex_;
+    bool closed_ = false;
     std::array<at::Tensor, 2> cached_bindings_{};
     DasTopsMoEReduceRS op_ = nullptr;
 };
@@ -587,24 +589,11 @@ class GroupGemmCombineRS final {
 template <typename Operator>
 void bindMoeOperator(py::class_<Operator>& cls) {
     cls.def_property_readonly("closed", &Operator::closed)
-        .def_property_readonly("m_dim", [](const Operator& self) { return self.context().mDim(); })
-        .def_property_readonly("n_dim", &Operator::nDim)
-        .def_property_readonly("k_dim", &Operator::kDim)
-        .def_property_readonly("num_experts", [](const Operator& self) { return self.context().numExperts(); })
-        .def_property_readonly("topk", [](const Operator& self) { return self.context().topk(); })
-        .def_property_readonly("capacity_m", [](const Operator& self) { return self.context().capacityM(); })
+        .def_property_readonly("capacity_m", &Operator::capacityM)
         .def_property_readonly("rank", [](const Operator& self) { return self.context().rank(); })
         .def_property_readonly("world_size", [](const Operator& self) { return self.context().worldSize(); })
-        .def_property_readonly("rank_m_sizes", [](const Operator& self) {
-            const std::vector<int64_t>& sizes = self.context().rankMSizes();
-            py::tuple result(sizes.size());
-            for (size_t index = 0; index < sizes.size(); ++index) { result[index] = sizes[index]; }
-            return result;
-        })
-        .def_property_readonly("device", [](const Operator& self) { return self.context().device(); })
+        .def_property_readonly("device", &Operator::device)
         .def_property_readonly("route", &Operator::route)
-        .def("set_rank_m_sizes", &Operator::setRankMSizes, py::arg("m_dim"), py::arg("rank_m_sizes") = py::none())
-        .def("synchronize", &Operator::synchronize)
         .def("close", &Operator::close)
         .def("__enter__", [](Operator& self) -> Operator& {
             self.requireOpen();
@@ -622,20 +611,16 @@ void bindMoe(py::module_& module) {
     bindMoeOperator(ag);
     bindMoeOperator(rs);
 
-    ag.def(py::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, std::string,
-                      std::optional<std::vector<int64_t>>, py::object, py::object>(),
-           py::arg("m_dim"), py::arg("n_dim"), py::arg("k_dim"), py::arg("num_experts"), py::kw_only(),
-           py::arg("topk"), py::arg("capacity_m"), py::arg("route"), py::arg("rank_m_sizes") = py::none(),
-           py::arg("process_group") = py::none(), py::arg("device") = py::none())
+    ag.def(py::init<int64_t, std::string, py::object, py::object>(), py::kw_only(), py::arg("capacity_m"),
+           py::arg("route"), py::arg("process_group"), py::arg("device"))
         .def("execute", &AGDispatchGroupGemm::execute, py::arg("input"), py::arg("weight"), py::arg("routing"),
-             py::kw_only(), py::arg("out") = py::none(), py::arg("stream") = py::none(),
-             py::arg("weight_version") = py::none(), py::arg("routing_version") = py::none());
-    rs.def(py::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, std::string,
-                      std::optional<std::vector<int64_t>>, py::object, py::object, int64_t>(),
-           py::arg("m_dim"), py::arg("n_dim"), py::arg("k_dim"), py::arg("num_experts"), py::kw_only(),
-           py::arg("topk"), py::arg("capacity_m"), py::arg("route"), py::arg("rank_m_sizes") = py::none(),
-           py::arg("process_group") = py::none(), py::arg("device") = py::none(), py::arg("n_chunks") = 0)
+             py::kw_only(), py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(),
+             py::arg("stream") = py::none(), py::arg("weight_version") = py::none(),
+             py::arg("routing_version") = py::none());
+    rs.def(py::init<int64_t, std::string, py::object, py::object, int64_t>(), py::kw_only(), py::arg("capacity_m"),
+           py::arg("route"), py::arg("process_group"), py::arg("device"), py::arg("n_chunks"))
         .def("execute", &GroupGemmCombineRS::execute, py::arg("input"), py::arg("weight"), py::arg("routing"),
-             py::arg("expert_weight"), py::kw_only(), py::arg("out") = py::none(), py::arg("stream") = py::none(),
-             py::arg("weight_version") = py::none(), py::arg("routing_version") = py::none());
+             py::arg("expert_weight"), py::kw_only(), py::arg("rank_m_sizes") = py::none(),
+             py::arg("out") = py::none(), py::arg("stream") = py::none(), py::arg("weight_version") = py::none(),
+             py::arg("routing_version") = py::none());
 }

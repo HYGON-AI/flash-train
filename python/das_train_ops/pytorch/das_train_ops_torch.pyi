@@ -5,35 +5,25 @@ import torch.distributed as distributed
 
 
 class _AGDispatchGroupGemm:
-    """One persistent AGDispatchGroupGemm operator."""
+    """One AGDispatchGroupGemm operator, created by its first execute."""
 
-    def __init__(self, m_dim: int, n_dim: int, k_dim: int, num_experts: int, *, topk: int, capacity_m: int,
-                 route: str, rank_m_sizes: Sequence[int] | None, process_group: distributed.ProcessGroup | None,
-                 device: torch.device | str | int | None) -> None:
-        """Collective on every rank."""
+    def __init__(self, *, process_group: distributed.ProcessGroup | None, device: torch.device | str | int | None,
+                 capacity_m: int, route: str) -> None: ...
 
-    m_dim: int
-    n_dim: int
-    k_dim: int
-    num_experts: int
-    topk: int
     capacity_m: int
     rank: int
     world_size: int
-    rank_m_sizes: tuple[int, ...]
-    device: torch.device
+    device: torch.device | None
     route: str
 
     @property
     def closed(self) -> bool: ...
 
     def execute(self, input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor, *,
-                out: torch.Tensor | None = ..., stream: torch.cuda.Stream | None = ...,
-                weight_version: int | None = ..., routing_version: int | None = ...) -> torch.Tensor: ...
-
-    def set_rank_m_sizes(self, m_dim: int, rank_m_sizes: Sequence[int] | None = ...) -> None: ...
-
-    def synchronize(self) -> None: ...
+                rank_m_sizes: Sequence[int] | None = ..., out: torch.Tensor | None = ...,
+                stream: torch.cuda.Stream | None = ..., weight_version: int | None = ...,
+                routing_version: int | None = ...) -> torch.Tensor:
+        """Collective on every rank: the first call creates the operator, a changed M updates it."""
 
     def close(self) -> None: ...
 
@@ -43,35 +33,25 @@ class _AGDispatchGroupGemm:
 
 
 class _GroupGemmCombineRS:
-    """One persistent GroupGemmCombineRS operator."""
+    """One GroupGemmCombineRS operator, created by its first execute."""
 
-    def __init__(self, m_dim: int, n_dim: int, k_dim: int, num_experts: int, *, topk: int, capacity_m: int,
-                 route: str, rank_m_sizes: Sequence[int] | None, process_group: distributed.ProcessGroup | None,
-                 device: torch.device | str | int | None, n_chunks: int = ...) -> None:
-        """Collective on every rank."""
+    def __init__(self, *, process_group: distributed.ProcessGroup | None, device: torch.device | str | int | None,
+                 capacity_m: int, route: str, n_chunks: int = ...) -> None: ...
 
-    m_dim: int
-    n_dim: int
-    k_dim: int
-    num_experts: int
-    topk: int
     capacity_m: int
     rank: int
     world_size: int
-    rank_m_sizes: tuple[int, ...]
-    device: torch.device
+    device: torch.device | None
     route: str
 
     @property
     def closed(self) -> bool: ...
 
-    def execute(self, input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor, expert_weight: torch.Tensor, *,
+    def execute(self, input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor,
+                expert_weight: torch.Tensor, *, rank_m_sizes: Sequence[int] | None = ...,
                 out: torch.Tensor | None = ..., stream: torch.cuda.Stream | None = ...,
-                weight_version: int | None = ..., routing_version: int | None = ...) -> torch.Tensor: ...
-
-    def set_rank_m_sizes(self, m_dim: int, rank_m_sizes: Sequence[int] | None = ...) -> None: ...
-
-    def synchronize(self) -> None: ...
+                weight_version: int | None = ..., routing_version: int | None = ...) -> torch.Tensor:
+        """Collective on every rank: the first call creates the operator, a changed M updates it."""
 
     def close(self) -> None: ...
 

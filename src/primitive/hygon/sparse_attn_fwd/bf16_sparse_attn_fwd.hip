@@ -680,7 +680,7 @@ __device__ __forceinline__ static mla_f2 mla_exp_pair(mla_f2 x) {
 }
 // Short sparse rows retain logits and probabilities in registers between
 // QK and PV. Q fragments die before output accumulators become live.
-template<int TOPK, int STRIDE = TOPK>
+template<int TOPK, int STRIDE = TOPK, bool HoistAddress = false, bool LdsOutputTranspose = false>
 __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q, const bf* kv, const float* sink,
                                                                     const int* idx, const int* lens, bf* out, float* mx,
                                                                     float* lse, int H, int S, float scale) {
@@ -690,8 +690,31 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
     const int r = lane & 15, g = lane >> 4, h = hb + w * 16 + r;
     const int valid = lens ? max(0, min(TOPK, lens[t])) : TOPK;
     __shared__ bf sm[8192];
+#if defined(__gfx938__) && __clang_major__ >= 22
+    constexpr bool RetainQkSlice = LdsOutputTranspose;
+#else
+    constexpr bool RetainQkSlice = false;
+#endif
+    static_assert(!RetainQkSlice || TOPK == 128);
+    static_assert(!RetainQkSlice || HoistAddress);
     const unsigned long long ka = (unsigned long long)kv;
     const Desc kd               = {(int)ka, (int)((ka >> 32) | 0x40000000u), (int)0x80000000u, 0x00020000};
+    static_assert(!HoistAddress || (TOPK == 128 && STRIDE == 128));
+    const auto gather_base = [S](int key, unsigned col_bytes) {
+        return static_cast<unsigned>(key) < static_cast<unsigned>(S)
+            ? static_cast<unsigned>(key) * (D * 2u) + col_bytes : 0x80000000u;
+    };
+    // Scalar LDS and vector global addresses both receive the immediate.
+    const auto load_stripe = [&](unsigned base, int offset, bool front_slot, bf* dest) {
+        if (front_slot) {
+            ld(kd, static_cast<int>(base + static_cast<unsigned>(offset)), dest);
+        } else {
+            asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\t"
+                         "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
+                         :: "v"(base), "s"((unsigned)(size_t)dest - static_cast<unsigned>(offset)),
+                            "s"(kd), "n"(offset) : "m0", "memory");
+        }
+    };
     // The specialized prefix is legal only when every physical suffix key
     // is invalid. Each wave reads the same suffix; the early exit is uniform.
     if constexpr (STRIDE > TOPK) {
@@ -715,6 +738,8 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
     };
     CF score[NF];
     int rowkeys[NT];
+    int affine_keys[NT];
+    bool active_tiles[NT];
     {
         AF qf[32];
         using U4 = unsigned int __attribute__((ext_vector_type(4)));
@@ -738,21 +763,59 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
             *(unsigned long long*)&qf[j * 2 + 1].x[0] = ((unsigned long long*)&v)[1];
         }
 #    pragma unroll
-        for (int tile = 0; tile < NT; tile++) {
+        for (int tile_index = 0; tile_index < NT; tile_index++) {
+            // Score fragments are independent. Finish the first key tile last
+            // so PV can consume its final four column stripes in place.
+            const int tile = RetainQkSlice ? NT - 1 - tile_index : tile_index;
             const int BK       = tile * 64 + 64 <= TOPK ? 64 : 32;
             const int pos      = tile * 64 + lane;
-            const int tile_key = pos < valid ? idx[(size_t)t * STRIDE + pos] : -1;
+            int tile_key = pos < valid ? idx[(size_t)t * STRIDE + pos] : -1;
             rowkeys[tile]      = tile_key;
 #    pragma unroll
             for (int k = 0; k < BK / 16; k++) du_fill_fragment(score[tile * 4 + k], 0.f);
-            const bool active = __builtin_amdgcn_readfirstlane(__any(tile_key >= 0 && tile_key < S));
+            unsigned long long valid_slots = 0;
+            int affine_key = -1;
+            bool active;
+            if constexpr (RetainQkSlice) {
+                valid_slots = __ballot(static_cast<unsigned>(tile_key) < static_cast<unsigned>(S));
+                active = valid_slots != 0;
+                active_tiles[tile] = active;
+                if (valid_slots == ~0ull) {
+                    // All 64 indices are already in bounds. A full wave
+                    // verifies that its indices follow the first key in order.
+                    const unsigned first = __builtin_amdgcn_readfirstlane(tile_key);
+                    if (!__ballot(static_cast<unsigned>(tile_key) != first + static_cast<unsigned>(lane)))
+                        affine_key = static_cast<int>(first);
+                }
+                affine_keys[tile] = affine_key;
+            } else {
+                active = __builtin_amdgcn_readfirstlane(__any(tile_key >= 0 && tile_key < S));
+            }
             if (active) {
                 const int flat = lane * 8, unsw = flat ^ ((flat >> 6 & 7) << 3);
                 const int row = w * 16 + unsw / 32, col = unsw % 32;
-                const int key = __shfl(tile_key, row);
-                auto fetch    = [&](int j) {
-                    const int off = key >= 0 && key < S ? key * (D * 2) + (j * 32 + col) * 2 : -1;
-                    if (w < BK / 16) ld(kd, off, sm + (j % 4) * (BK * 32) + w * 512);
+                const int key = RetainQkSlice ? 0 : __shfl(tile_key, row);
+                unsigned key_base = 0;
+                if constexpr (HoistAddress) {
+                    if constexpr (RetainQkSlice) {
+                        if (affine_key >= 0) {
+                            key_base = (static_cast<unsigned>(affine_key) + row) * (D * 2u) + col * 2u;
+                        } else {
+                            key_base = gather_base(__shfl(tile_key, row), col * 2u);
+                        }
+                    } else {
+                        key_base = gather_base(key, col * 2u);
+                    }
+                    asm volatile("" : "+v"(key_base));
+                }
+                auto fetch = [&](int j) {
+                    auto* dest = sm + (j % 4) * (BK * 32) + w * 512;
+                    if constexpr (HoistAddress) {
+                        load_stripe(key_base, j * 64, j % 4 == 0, dest);
+                    } else {
+                        const int off = key >= 0 && key < S ? key * (D * 2) + (j * 32 + col) * 2 : -1;
+                        if (w < BK / 16) ld(kd, off, dest);
+                    }
                 };
 #    pragma unroll
                 for (int j = 0; j < 3; j++) fetch(j);
@@ -796,12 +859,35 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
                 }
                 bar();
             }
+            if constexpr (RetainQkSlice) {
+                if (valid_slots == ~0ull) {
+#    pragma unroll
+                    for (int k = 0; k < BK / 16; ++k) {
+#    pragma unroll
+                        for (int z = 0; z < 4; ++z) score[tile * 4 + k].x[z] *= scale;
+                    }
+                    continue;
+                }
+            } else if constexpr (HoistAddress) {
+                asm volatile("" : "+v"(tile_key) :: "memory");
+                valid_slots = __ballot(static_cast<unsigned>(tile_key) < static_cast<unsigned>(S));
+            }
 #    pragma unroll
             for (int k = 0; k < BK / 16; k++) {
+                unsigned group_slots = 0;
+                if constexpr (HoistAddress) {
+                    group_slots = static_cast<unsigned>(valid_slots >> (16 * k)) >> g;
+                }
 #    pragma unroll
                 for (int z = 0; z < 4; z++) {
-                    const int ix             = __shfl(tile_key, k * 16 + g + 4 * z);
-                    score[tile * 4 + k].x[z] = ix >= 0 && ix < S ? score[tile * 4 + k].x[z] * scale : -INFINITY;
+                    bool slot_valid;
+                    if constexpr (HoistAddress) {
+                        slot_valid = (group_slots >> (4 * z)) & 1u;
+                    } else {
+                        const int ix = __shfl(tile_key, k * 16 + g + 4 * z);
+                        slot_valid = ix >= 0 && ix < S;
+                    }
+                    score[tile * 4 + k].x[z] = slot_valid ? score[tile * 4 + k].x[z] * scale : -INFINITY;
                 }
             }
         }
@@ -816,12 +902,39 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
     m       = fmaxf(m, __shfl_xor(m, 32));
     float l = 0.f;
     AF pa[NF];
+#if defined(__gfx938__) && __clang_major__ >= 22
+    unsigned probability_selector;
+    int cross_half_address;
+    if constexpr (LdsOutputTranspose) {
+        asm volatile("v_bfe_i32 %0, %1, 4, 1\n\t"
+                     "v_and_b32_e32 %0, 0x06060606, %0\n\t"
+                     "v_xor_b32_e32 %0, 0x05040100, %0"
+                     : "=v"(probability_selector) : "v"(lane));
+        unsigned physical_lane;
+        asm volatile("v_mbcnt_lo_u32_b32 %0, -1, 0\n\t"
+                     "v_mbcnt_hi_u32_b32 %0, -1, %0" : "=v"(physical_lane));
+        cross_half_address = (physical_lane ^ 32u) * sizeof(unsigned);
+    }
+#endif
 #    pragma unroll
     for (int k = 0; k < NF; k++) {
         unsigned short eb[4];
 #    pragma unroll
         for (int z = 0; z < 4; z += 2) {
-            const mla_f2 ex  = mla_exp_pair((mla_f2){score[k].x[z] - m, score[k].x[z + 1] - m});
+            const mla_f2 delta = {score[k].x[z] - m, score[k].x[z + 1] - m};
+            mla_f2 ex;
+#if defined(__gfx938__) && __clang_major__ >= 22
+            if constexpr (LdsOutputTranspose) {
+                // Shifting by 32 keeps the native intermediate normal when
+                // a finite FP32 exponential can still be nonzero.
+                const float log2_e = __uint_as_float(0x3fb8aa3bu);
+                const mla_f2 shifted = mla_pk_fma(delta, (mla_f2){log2_e, log2_e},
+                                                  (mla_f2){32.f, 32.f});
+                ex = {__builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(shifted[0]), -32),
+                      __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(shifted[1]), -32)};
+            } else
+#endif
+                ex = mla_exp_pair(delta);
             const float e0   = score[k].x[z] == -INFINITY ? 0.f : ex[0];
             const float e1   = score[k].x[z + 1] == -INFINITY ? 0.f : ex[1];
             l               += e0;
@@ -832,9 +945,19 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
         unsigned a  = unsigned(eb[0]) | (unsigned(eb[1]) << 16);
         unsigned b  = unsigned(eb[2]) | (unsigned(eb[3]) << 16);
         unsigned ap = swap16(a), bp = swap16(b);
-        unsigned lo    = (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
-        unsigned hi    = (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
-        unsigned other = __shfl_xor((g & 2) ? lo : hi, 32);
+        unsigned lo, hi, other;
+#if defined(__gfx938__) && __clang_major__ >= 22
+        if constexpr (LdsOutputTranspose) {
+            lo = __builtin_amdgcn_perm(ap, a, probability_selector);
+            hi = __builtin_amdgcn_perm(bp, b, probability_selector);
+            other = __builtin_amdgcn_ds_bpermute(cross_half_address, (g & 2) ? lo : hi);
+        } else
+#endif
+        {
+            lo = (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
+            hi = (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
+            other = __shfl_xor((g & 2) ? lo : hi, 32);
+        }
         if (g & 2)
             lo = other;
         else
@@ -859,27 +982,85 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
     CF acc[32];
 #    pragma unroll
     for (int j = 0; j < 32; j++) du_fill_fragment(acc[j], 0.f);
+    if constexpr (RetainQkSlice) {
+        if (active_tiles[0]) {
+            using U4 = unsigned __attribute__((ext_vector_type(4)));
+            const int raw = lane * 8;
+            const int swizzled = raw ^ ((raw >> 6 & 7) << 3);
+            const unsigned plane_base = (unsigned)(size_t)(sm + swizzled);
+            // QK slots are indexed by column, with one plane per key group.
+            // Consume those planes in the baseline PV key order.
+#    pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                U4 values[4];
+#    pragma unroll
+                for (int dc = 0; dc < 4; ++dc) {
+                    asm volatile("ds_read_m32x16_b16_alt %0, %1 offset:%2"
+                                 : "=v"(values[dc])
+                                 : "v"(plane_base), "n"(dc * 4096 + k * 1024) : "memory");
+                }
+#    pragma unroll
+                for (int dc = 0; dc < 4; ++dc) {
+                    if (dc == 0) asm volatile("s_waitcnt lgkmcnt(3)" ::: "memory");
+                    if (dc == 1) asm volatile("s_waitcnt lgkmcnt(2)" ::: "memory");
+                    if (dc == 2) asm volatile("s_waitcnt lgkmcnt(1)" ::: "memory");
+                    if (dc == 3) asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    const U4 v = values[dc];
+                    BR b0, b1;
+                    *(unsigned long long*)&b0.x[0] = ((const unsigned long long*)&v)[0];
+                    *(unsigned long long*)&b1.x[0] = ((const unsigned long long*)&v)[1];
+                    du_mma_sync(acc[24 + dc * 2], pa[k], b0, acc[24 + dc * 2]);
+                    du_mma_sync(acc[25 + dc * 2], pa[k], b1, acc[25 + dc * 2]);
+                }
+            }
+            bar();
+        }
+    }
 #    pragma unroll
     for (int tile = 0; tile < NT; tile++) {
         const int BK       = tile * 64 + 64 <= TOPK ? 64 : 32;
         const int tile_key = rowkeys[tile];
-        if (!__builtin_amdgcn_readfirstlane(__any(tile_key >= 0 && tile_key < S))) continue;
+        if constexpr (RetainQkSlice) {
+            if (!active_tiles[tile]) continue;
+        } else {
+            if (!__builtin_amdgcn_readfirstlane(__any(tile_key >= 0 && tile_key < S))) continue;
+        }
         int vk[4];
+        if (RetainQkSlice && affine_keys[tile] >= 0) {
+            const unsigned key = static_cast<unsigned>(affine_keys[tile]) + lane / 4;
+            const unsigned base = key * (D * 2u) + (w * 32u + (lane % 4) * 8u) * 2u;
 #    pragma unroll
-        for (int k = 0; k < BK / 16; k++) vk[k] = __shfl(tile_key, k * 16 + lane / 4);
+            for (int k = 0; k < BK / 16; ++k) vk[k] = static_cast<int>(base + k * 16 * (D * 2u));
+        } else {
+#    pragma unroll
+            for (int k = 0; k < BK / 16; k++) {
+                const int key = __shfl(tile_key, k * 16 + lane / 4);
+                if constexpr (HoistAddress) {
+                    vk[k] = static_cast<int>(gather_base(key, (w * 32u + (lane % 4) * 8u) * 2u));
+                } else {
+                    vk[k] = key;
+                }
+            }
+        }
 #    pragma unroll
         for (int k = 0; k < BK / 16; k++) asm volatile("" : "+v"(vk[k])::"memory");
         auto fetch = [&](int j) {
             int k = j % (BK / 16), c = j / (BK / 16), ix = vk[k];
-            int off = ix >= 0 && ix < S ? ix * (D * 2) + (c * 128 + w * 32 + lane % 4 * 8) * 2 : -1;
-            ld(kd, off, sm + (j % 4) * 2048 + w * 512);
+            auto* dest = sm + (j % 4) * 2048 + w * 512;
+            if constexpr (HoistAddress) {
+                load_stripe(static_cast<unsigned>(ix), c * 256, j % 4 == 0, dest);
+            } else {
+                const int off = ix >= 0 && ix < S ? ix * (D * 2) + (c * 128 + w * 32 + lane % 4 * 8) * 2 : -1;
+                ld(kd, off, dest);
+            }
         };
 #    pragma unroll
         for (int j = 0; j < 3; j++) fetch(j);
 #    pragma unroll
-        for (int j = 0; j < BK / 4; j++) {
-            waitn(min(2, BK / 4 - 1 - j));
-            if (j + 3 < BK / 4) fetch(j + 3);
+        for (int j = 0; j < BK / 4 - (RetainQkSlice && tile == 0 ? 4 : 0); j++) {
+            const int stripes = BK / 4 - (RetainQkSlice && tile == 0 ? 4 : 0);
+            waitn(min(2, stripes - 1 - j));
+            if (j + 3 < stripes) fetch(j + 3);
             int vl = lane;
             asm volatile("" : "+v"(vl));
             if constexpr (TOPK == 128) {
@@ -922,6 +1103,46 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
         }
         bar();
     }
+    const auto store = [&](int stripe, auto values) {
+        __builtin_nontemporal_store(values, (decltype(values)*)(out + ((size_t)t * H + h) * D + stripe * 32 + g * 8));
+    };
+    using Store = unsigned __attribute__((ext_vector_type(4)));
+#if defined(__gfx938__) && __clang_major__ >= 22
+    static_assert(!LdsOutputTranspose || HoistAddress);
+    if constexpr (LdsOutputTranspose) {
+        const auto wave_address = (unsigned)(size_t)sm + w * 4096;
+        // Each wave transposes four independent 4x4 matrices per head
+        // through its own 4 KiB slice of the drained PV ring.
+#    pragma unroll
+        for (int group = 0; group < 16; group += 4) {
+#    pragma unroll
+            for (int slot = 0; slot < 4; ++slot) {
+                const int stripe = group + slot;
+                Store values;
+#    pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    values[z] = hip_dsa_numeric::bf16_pair(acc[stripe * 2].x[z] * factor,
+                                                           acc[stripe * 2 + 1].x[z] * factor);
+                }
+                const unsigned address = wave_address + slot * 1024 + lane * 16;
+                asm volatile("ds_write_b128 %0, %1" :: "v"(address), "v"(values) : "memory");
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#    pragma unroll
+            for (int slot = 0; slot < 4; ++slot) {
+                using Pair = unsigned __attribute__((ext_vector_type(2)));
+                Pair lower, upper;
+                const unsigned address = wave_address + slot * 1024 + r * 16 + g * 4;
+                asm volatile("ds_read2_b32 %0, %2 offset0:0 offset1:64\n\t"
+                             "ds_read2_b32 %1, %2 offset0:128 offset1:192\n\t"
+                             "s_waitcnt lgkmcnt(0)"
+                             : "=&v"(lower), "=v"(upper) : "v"(address) : "memory");
+                store(group + slot, Store{lower[0], lower[1], upper[0], upper[1]});
+            }
+        }
+        return;
+    }
+#endif
 #    pragma unroll
     for (int j = 0; j < 16; j++) {
         unsigned v[4], x[4], y[4];
@@ -938,9 +1159,7 @@ __global__ __launch_bounds__(256, 1) static void h64_short_two_pass(const bf* q,
             const unsigned peer = __shfl_xor(x[z ^ 2], 32);
             y[z]                = ((g ^ z) & 2) ? peer : x[z];
         }
-        using Store = unsigned __attribute__((ext_vector_type(4)));
-        __builtin_nontemporal_store((Store){y[0], y[1], y[2], y[3]},
-                                    (Store*)(out + ((size_t)t * H + h) * 512 + j * 32 + g * 8));
+        store(j, Store{y[0], y[1], y[2], y[3]});
     }
 }
 
@@ -957,8 +1176,8 @@ __device__ __forceinline__ void pv_mmac_lit(C& d,const A& a,const B& b,const C& 
 }
 #endif
 
-#if HIP_DSA_SUPPORTED_DEVICE
-template<bool Enable>
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+template<bool Enable, bool PackedNegation = false>
 __device__ __forceinline__ static mla_f2 mla_bounded_exp_pair(mla_f2 x) {
     if constexpr (Enable) {
         const unsigned abs_x0 = __float_as_uint(x[0]) & 0x7fffffffu;
@@ -968,158 +1187,283 @@ __device__ __forceinline__ static mla_f2 mla_bounded_exp_pair(mla_f2 x) {
             return {__builtin_amdgcn_exp2f(x[0] * log2_e), __builtin_amdgcn_exp2f(x[1] * log2_e)};
         }
     }
-    return mla_exp_pair(x);
+    return mla_exp_pair<PackedNegation>(x);
 }
 #endif
 
-template<int D, bool MASK16 = false, bool PARTIAL_HEADS = false, int NT = 256, bool BUFFER_Q = false,
-         bool FULL_TILE_SCORES = false, bool REUSE_TAIL = false, bool CoherentK = false, bool PairedV = false, bool GroupedVAndShortQk = false, bool RetainExtraK = false, bool KeepBoundedExp = false>
-__global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const float* sink, const int* idx,
-                                            const int* lens, bf* out, float* mx, float* lse, float* li, int T,
-                                            int H, int S, int K, int IK, float scale) {
 #if defined(__gfx938__)
-    // Reverse the CTA order for long GLM causal rows without changing row arithmetic.
-    const int t = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && BUFFER_Q
-        ? T - 1 - (int)blockIdx.x : (int)blockIdx.x;
+#define DSA_BOUNDED_EXP_PAIR mla_bounded_exp_pair<(D==512 && MASK16 && !PARTIAL_HEADS && NT==256 && (!FLASH_FAST || KEEP_BOUNDED_EXP))>
 #else
-    const int t = blockIdx.x;
+#define DSA_BOUNDED_EXP_PAIR mla_exp_pair
 #endif
-    const int hb = blockIdx.y * 64, lane = threadIdx.x & 63,
-              w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), r = lane & 15, g = lane >> 4, h = hb + w * 16 + r;
-    const int valid = lens ? max(0, min(K, lens[t])) : K;
+__device__ __forceinline__ auto read_pv_offset(
+    __attribute__((address_space(3))) __fp16* base, int offset) {
+  // Offsets are uniform constants after unrolling the four PV planes.
+  switch (offset) {
+    case 0: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 0);
+    case 512: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 1024);
+    case 1024: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 2048);
+    case 1536: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 3072);
+    case 2048: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 4096);
+    case 2560: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 5120);
+    case 3072: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 6144);
+    case 3584: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 7168);
+    case 4096: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 8192);
+    case 4608: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 9216);
+    case 5120: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 10240);
+    case 5632: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 11264);
+    case 6144: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 12288);
+    case 6656: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 13312);
+    case 7168: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 14336);
+    case 7680: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 15360);
+    case 8192: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 16384);
+    case 8704: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 17408);
+    case 9216: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 18432);
+    case 9728: return __builtin_amdgcn_ds_read_m32x16f16_alt(base, 19456);
+  }
+  return __builtin_amdgcn_ds_read_m32x16f16_alt(base + offset, 0);
+}
+
+template <int D, bool MASK16=false, bool PARTIAL_HEADS=false, int NT=256, bool FLASH_FAST=false, bool KEEP_BOUNDED_EXP=false, bool FULL_TILE_SCORES=false, bool REUSE_TAIL=false, bool CoherentK = false, bool PairedV = false, int FwdScheduleId = 0, bool SmallHeadTail = false, bool KCacheSwizzle = true, bool LegacyPartial = false>
+__global__
+__launch_bounds__(NT, 1) void h64(const bf *q, const bf *kv, const float *sink,
+                                   const int *idx, const int *lens, bf *out,
+                                   float *mx, float *lse, float *li, int T,
+                                   int H, int S, int K, int IK, float scale) {
+#if defined(__gfx938__)
+  // Schedule long causal rows first. Row ownership and all arithmetic stay local.
+  const int t = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && FLASH_FAST
+      ? T - 1 - (int)blockIdx.x : (int)blockIdx.x;
+#else
+  const int t = blockIdx.x;
+#endif
+  const int hb = blockIdx.y * 64, lane = threadIdx.x & 63,
+            w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), r = lane & 15,
+            g = lane >> 4, h = hb + w * 16 + r;
+  // Wave one still stages its half of K and V and joins every barrier.
+  // Only wave zero has output heads on the small-head tail schedule.
+  const bool execute_head_wave = !SmallHeadTail || w == 0;
+  // Schedules 14 and 15 keep schedule 9's K/V pipeline and use byte selection.
+  // Schedule 15 also uses exp2 on bounded score differences.
+  // Schedule 16 keeps the narrow PV batches and uses bounded exp2.
+  // Schedule 17 retains schedule 12 and specializes the probability exchange.
+  // Schedule 18 applies the physical cross-half exchange to schedule 15.
+  // Schedules 19 and 20 lay out QK scores in PV A operand order.
+  constexpr bool TransposedKeyRows = FwdScheduleId == 19 || FwdScheduleId == 20;
+  constexpr bool ShortPool4 = FwdScheduleId == 16 || FwdScheduleId == 20;
+  constexpr bool PackedBoundedExp =
+      FwdScheduleId == 15 || FwdScheduleId == 16 || FwdScheduleId == 18 || TransposedKeyRows;
+  // The 4K Pool4 instance also uses physical lane exchange and BF16 byte selection.
+  constexpr bool PhysicalProbabilityExchange =
+      FwdScheduleId == 16 || FwdScheduleId == 17 || FwdScheduleId == 18 || TransposedKeyRows;
+  // The short Pool4 schedules require a null indexer LSE output.
+#if defined(__gfx938__) && __clang_major__ >= 22
+  // Swizzled schedule 19 also requires a null indexer LSE output.
+  constexpr bool TrackIndexerLse =
+      !ShortPool4 && !(D == 512 && KCacheSwizzle && FwdScheduleId == 19);
+#else
+  constexpr bool TrackIndexerLse = !ShortPool4;
+#endif
+  constexpr int FwdSchedule = FwdScheduleId == 17 ? 12 : ShortPool4 ? 13 :
+      (FwdScheduleId == 14 || FwdScheduleId == 15 || FwdScheduleId == 18 || TransposedKeyRows)
+          ? 9 : FwdScheduleId;
+#if defined(__gfx938__) && __clang_major__ >= 22
+  constexpr bool SkipUnusedSelector = KCacheSwizzle && FwdScheduleId == 19;
+  constexpr bool PermuteProbabilities = !SkipUnusedSelector &&
+      (FwdScheduleId == 14 || FwdScheduleId == 15 || PhysicalProbabilityExchange);
+#endif
+  constexpr bool reuse_key_strips = REUSE_TAIL || SmallHeadTail;
+  constexpr bool batch_flash_lds = SmallHeadTail ||
+      (D == 512 && FLASH_FAST && !PARTIAL_HEADS && MASK16 && NT == 256 &&
+       !REUSE_TAIL && !KEEP_BOUNDED_EXP && KCacheSwizzle);
+#if defined(__gfx936__) && __clang_major__ >= 22
+  constexpr bool ShortGatherOffsets =
+      D == 576 && NT == 256 && !MASK16 && !PARTIAL_HEADS && !FLASH_FAST &&
+      !KEEP_BOUNDED_EXP && !FULL_TILE_SCORES && !REUSE_TAIL && !CoherentK &&
+      !PairedV && FwdSchedule == 0 && !SmallHeadTail && KCacheSwizzle && !LegacyPartial;
+#else
+  constexpr bool ShortGatherOffsets = false;
+#endif
+#if defined(__gfx938__) && __clang_major__ >= 22
+  constexpr bool ShuffleKeyRowOffset = D == 512 && KCacheSwizzle && FwdScheduleId == 19;
+#endif
+  const int valid = lens ? max(0, min(K, lens[t])) : K;
 #if defined(__gfx938__)
     constexpr bool TP_ADDR = PARTIAL_HEADS && NT == 128;
-    constexpr bool BoundedExp = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 &&
-                                (!BUFFER_Q || KeepBoundedExp);
+#elif defined(__gfx936__)
+    // The short partial schedule can share the checked offsets across stripes.
+    constexpr bool TP_ADDR = SmallHeadTail || LegacyPartial;
 #else
-    constexpr bool TP_ADDR = false;
-    constexpr bool BoundedExp = KeepBoundedExp && D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256;
+    constexpr bool TP_ADDR = SmallHeadTail;
 #endif
-    constexpr bool USE_MASK = MASK16 || TP_ADDR;
+    constexpr bool USE_MASK = MASK16 || TP_ADDR || LegacyPartial;
 #if defined(__gfx938__)
-    constexpr int RING_SLOTS = PARTIAL_HEADS && NT == 128 ? 3 : 4;
+  constexpr int RING_SLOTS = PARTIAL_HEADS && NT == 128 && !FLASH_FAST && !SmallHeadTail ? 3 : 4;
+#elif FTRAIN_DSA_SUPPORTED_DEVICE
+  constexpr int RING_SLOTS = D == 576 && PARTIAL_HEADS && NT == 128 && !FLASH_FAST ? 3 : 4;
 #else
-    constexpr int RING_SLOTS = 4;
+  constexpr int RING_SLOTS = 4;
 #endif
-    static_assert(!REUSE_TAIL || (D == 512 && MASK16 && !PARTIAL_HEADS &&
-                                  NT == 256 && RING_SLOTS == 4 && BUFFER_Q));
-    static_assert(!PairedV || REUSE_TAIL);
-    static_assert(!GroupedVAndShortQk || PairedV);
-    constexpr int AHEAD = RING_SLOTS - 1;
-    static_assert(!RetainExtraK || GroupedVAndShortQk);
-    constexpr int ExtraSlot = 4;
-    constexpr int ExtraStripe = 11;
-    __shared__ bf sm[(RING_SLOTS + RetainExtraK) * 2048];
-    const auto key_slot = [](int stripe) {
-        return RetainExtraK && stripe == ExtraStripe ? ExtraSlot : stripe % RING_SLOTS;
-    };
-    const unsigned long long ka = (unsigned long long)kv;
-    const Desc kd               = {(int)ka, (int)((ka >> 32) | 0x40000000u), (int)0x80000000u, 0x00020000};
-    auto swap16                 = [&](auto value) {
-        if constexpr (D == 576 || BUFFER_Q) {
-            int bits = __builtin_bit_cast(int, value);
-            bits     = __builtin_amdgcn_ds_swizzle(bits, 0x401F);
-            return __builtin_bit_cast(decltype(value), bits);
-        } else
-            return __shfl_xor(value, 16);
-    };
-    AF qf[D / 16];
-    // Adjacent NN32 Q fragments occupy one aligned 16-byte vector.
-    // Load the pair together; preserve every BF16 bit and the MMAC order.
-    using QVec = unsigned int __attribute__((ext_vector_type(4)));
-#    pragma unroll
-    for (int j = 0; j < D / 32; j++) {
-        QVec v;
-        if constexpr (D == 576 || BUFFER_Q) {
-            const unsigned long long qa = (unsigned long long)(q + ((size_t)t * H + hb) * D);
-            const QVec qdesc            = {(unsigned)qa, (unsigned)(qa >> 32) | ((D * 2) << 16) | 0x40000000u,
-                                           (unsigned)(PARTIAL_HEADS ? H - hb : 64), 0x00020000u};
-            using B8                    = __bf16 __attribute__((ext_vector_type(8)));
-            union {
-                B8 b;
-                QVec u;
-            } loaded;
-            loaded.b = __builtin_amdgcn_buffer_load_dwordx4(qdesc, w * 16 + r, (j * 32 + g * 8) * 2, CoherentK, false);
-            v        = loaded.u;
-        } else {
-            v = (!PARTIAL_HEADS || h < H) ? *(const QVec*)(q + ((size_t)t * H + h) * D + j * 32 + g * 8)
-                                          : QVec{0, 0, 0, 0};
-            asm volatile("" : "+v"(v)::"memory");
-        }
-        *(unsigned long long*)&qf[j * 2].x[0]     = ((unsigned long long*)&v)[0];
-        *(unsigned long long*)&qf[j * 2 + 1].x[0] = ((unsigned long long*)&v)[1];
-    }
-    CF acc[32];
-#    pragma unroll
-    for (int j = 0; j < 32; j++) du_fill_fragment(acc[j], 0.f);
-    float m = -INFINITY, l = 0, mi = -INFINITY, il = 0;
+  static_assert(!REUSE_TAIL || (D == 512 && MASK16 && !PARTIAL_HEADS &&
+                              NT == 256 && RING_SLOTS == 4 && FLASH_FAST));
+  static_assert(!SmallHeadTail ||
+                (D == 512 && PARTIAL_HEADS && NT == 128 && RING_SLOTS == 4 && !FLASH_FAST));
+  static_assert(!PairedV || REUSE_TAIL);
+  static_assert(FwdSchedule == 0 || PairedV);
+  constexpr int GATHER_AHEAD = RING_SLOTS - 1;
+  // The two-fragment PV schedule retains the long-row K stripe reuse.
+  constexpr bool NarrowPvBatch = FwdSchedule == 13;
+  constexpr bool FifthStripe = FwdSchedule == 9 || NarrowPvBatch;
+  // C4 keeps each caller's exponent and BF16 probability conversion.
+  constexpr bool TailExp = REUSE_TAIL && FwdSchedule != 12;
+  constexpr int ExtraSlot = 4;
+  constexpr int ExtraStripe = 11;
+  __shared__ bf sm[(RING_SLOTS + FifthStripe) * 2048];
+  const auto key_slot = [](int stripe) {
+    return FifthStripe && stripe == ExtraStripe ? ExtraSlot : stripe % RING_SLOTS;
+  };
+  const unsigned long long ka = (unsigned long long)kv;
+  const Desc kd = {(int)ka, (int)((ka >> 32) | (KCacheSwizzle ? 0x40000000u : 0u)), (int)0x80000000u,
+                   0x00020000};
+  auto swap16=[&](auto value) {
+    if constexpr(D==576 || FLASH_FAST) {
+      int bits=__builtin_bit_cast(int,value);
+      bits=__builtin_amdgcn_ds_swizzle(bits,0x401F);
+      return __builtin_bit_cast(decltype(value),bits);
+    } else return __shfl_xor(value,16);
+  };
+  AF qf[D / 16];
+  // Adjacent NN32 Q fragments occupy one aligned 16-byte vector.
+  // Load the pair together; preserve every BF16 bit and the MMAC order.
+  using QVec = unsigned int __attribute__((ext_vector_type(4)));
+#pragma unroll
+  for (int j = 0; j < D / 32; j++) {
+    QVec v;
 #if defined(__gfx936__)
-    constexpr bool track_special_scores = true;
-#elif defined(__gfx938__)
-    constexpr bool track_special_scores = D == 576 && PARTIAL_HEADS && NT == 128;
+    // Load contiguous partial head rows through the bounded Q descriptor.
+    constexpr bool BOUNDED_Q = LegacyPartial;
 #else
-    constexpr bool track_special_scores = false;
+    constexpr bool BOUNDED_Q = false;
 #endif
-    // Per-head NaN bits for all valid selection slots and the indexer prefix.
-    unsigned selected_nan_heads = 0;
-#if defined(__gfx938__)
-    constexpr bool index_ahead = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && BUFFER_Q;
-#else
-    constexpr bool index_ahead = false;
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    if constexpr(!FLASH_FAST && !PARTIAL_HEADS && NT==256 && D==512 && MASK16) {
+      // Original Q BF16 payload and fragment order. Structured address uses
+      // head stride D*2 and a complete 64-head tile, without per-load fences.
+      const unsigned long long qa=(unsigned long long)(q+((size_t)t*H+hb)*D);
+      const QVec qdesc={(unsigned)qa,(unsigned)(qa>>32)|((D*2)<<16)|0x40000000u,64u,0x00020000u};
+      using B8=__bf16 __attribute__((ext_vector_type(8)));
+      union {B8 b;QVec u;} loaded;
+      loaded.b=__builtin_amdgcn_buffer_load_dwordx4(qdesc,w*16+r,(j*32+g*8)*2,CoherentK,false);
+      v=loaded.u;
+    } else
 #endif
-    int next_key = -1;
-    if constexpr (index_ahead) {
-        next_key = lane < valid ? idx[(size_t)t * K + lane] : -1;
+    if constexpr(D==576 || FLASH_FAST || BOUNDED_Q) {
+      const unsigned long long qa=(unsigned long long)(q+((size_t)t*H+hb)*D);
+      const QVec qdesc={(unsigned)qa,(unsigned)(qa>>32)|((D*2)<<16)|0x40000000u,(unsigned)(PARTIAL_HEADS ? H-hb : 64),0x00020000u};
+      using B8=__bf16 __attribute__((ext_vector_type(8)));
+      union {B8 b;QVec u;} loaded;
+      loaded.b=__builtin_amdgcn_buffer_load_dwordx4(qdesc,w*16+r,(j*32+g*8)*2,CoherentK,false);
+      v=loaded.u;
+    } else {
+      v=(!PARTIAL_HEADS || h<H) ? *(const QVec*)(q+((size_t)t*H+h)*D+j*32+g*8) : QVec{0,0,0,0};
+      asm volatile("" : "+v"(v) :: "memory");
     }
-    for (int base = 0; base < valid; base += 64) {
-        // Every wave examines the same 64 keys, so skipping an empty tile is
-        // CTA-uniform.
-        const int tile_pos                  = base + lane;
-        const int tile_key = index_ahead ? next_key : (tile_pos < valid ? idx[(size_t)t * K + tile_pos] : -1);
-        if constexpr (index_ahead) {
-            // Load the following tile before the MMAC work. Its own bounds test
-            // also covers a final partial tile and explicit per-query lengths.
-            const int following = tile_pos + 64;
-            next_key = following < valid ? idx[(size_t)t * K + following] : -1;
-        }
-        const unsigned long long valid_mask = USE_MASK ? __ballot(tile_key >= 0 && tile_key < S) : 0;
-        if constexpr (USE_MASK) {
-            if (!valid_mask) continue;
-        } else if (!__builtin_amdgcn_readfirstlane(__any(tile_key >= 0 && tile_key < S)))
-            continue;
-        const int flat = lane * 8, unsw = flat ^ ((flat >> 6 & 7) << 3), row = w * 16 + unsw / 32, col = unsw % 32;
-        // Every lane already holds one of this query's 64 tile indices.
-        // Reuse it for K, score masking and V; invalid and tail slots remain -1.
-        int key     = __shfl(tile_key, row);
-        int key2    = __shfl(tile_key, row + 32);
-        // Precompute the row offsets for both the buffered-Q and regular schedules.
-        constexpr bool HOIST_ADDR = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256;
+    *(unsigned long long*)&qf[j * 2].x[0] = ((unsigned long long*)&v)[0];
+    *(unsigned long long*)&qf[j * 2 + 1].x[0] = ((unsigned long long*)&v)[1];
+  }
+  CF acc[32];
+#pragma unroll
+  for (int j = 0; j < 32; j++)
+    du_fill_fragment(acc[j], 0.f);
+  float m = -INFINITY, l = 0, mi = -INFINITY, il = 0;
+#if defined(__gfx936__)
+  constexpr bool track_special_scores = true;
+#elif defined(__gfx938__)
+  constexpr bool track_special_scores = LegacyPartial || (D == 576 && PARTIAL_HEADS && NT == 128);
+#else
+  constexpr bool track_special_scores = false;
+#endif
+  // One bit per head. The low 16 bits cover all scores, the high 16 the indexer prefix.
+  unsigned selected_nan_heads = 0;
+  bool legacy_nan = false;
+#if defined(__gfx938__)
+  constexpr bool index_ahead = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && FLASH_FAST;
+#else
+  constexpr bool index_ahead = false;
+#endif
+  int next_key = -1;
+  if constexpr (index_ahead) {
+    next_key = lane < valid ? idx[(size_t)t * K + lane] : -1;
+  }
+  for (int base = 0; base < valid; base += 64) {
+    // Every wave examines the same 64 keys, so skipping an empty tile is
+    // CTA-uniform.
+    const int tile_pos = base + lane;
+    const int tile_key = index_ahead ? next_key : (tile_pos < valid ? idx[(size_t)t * K + tile_pos] : -1);
+    if constexpr (index_ahead) {
+      // Load the following tile while retaining the final partial tile bounds.
+      const int following = tile_pos + 64;
+      next_key = following < valid ? idx[(size_t)t * K + following] : -1;
+    }
+    const bool tile_key_valid = tile_key >= 0 && tile_key < S;
+    const unsigned long long valid_mask = USE_MASK ? __ballot(tile_key_valid) : 0;
+#if defined(__gfx938__) && __clang_major__ >= 22
+    // Normalize the row offset once in its owning lane for the QK and PV gathers.
+    const unsigned tile_key_row_offset = ShuffleKeyRowOffset && tile_key_valid
+        ? (unsigned)tile_key * (D * 2u) : 0x80000000u;
+#endif
+    if constexpr (USE_MASK) { if(!valid_mask) continue; }
+    else if (!__builtin_amdgcn_readfirstlane(__any(tile_key >= 0 && tile_key < S))) continue;
+    int gather_lane = lane;
+    if constexpr (ShortGatherOffsets) {
+      // Keep the lane-derived gather row in this tile on AICC.
+      asm volatile("" : "+v"(gather_lane));
+    }
+    const int flat = gather_lane * 8, unsw = flat ^ ((flat >> 6 & 7) << 3),
+              row = w * 16 + unsw / 32, col = unsw % 32;
+    // Every lane already holds one of this query's 64 tile indices.
+    // Reuse it for K, score masking and V; invalid and tail slots remain -1.
+    int key = __shfl(tile_key, row);
+    int key2=__shfl(tile_key,row+32);
+    // Precompute the row offsets for both the buffered-Q and regular schedules.
+    constexpr bool HOIST_ADDR = D==512 && MASK16 && !PARTIAL_HEADS && NT==256;
     // Use an OOB offset that stays outside the native 2 GiB descriptor
-        // after adding any of the 16 column displacements.
-        unsigned k_base=0;
-        if constexpr(HOIST_ADDR) {
-          k_base=(unsigned)key<(unsigned)S ? (unsigned)key*1024u+(unsigned)col*2u : 0x80000000u;
-          asm volatile("" : "+v"(k_base));
-        }
-        auto ld_immediate = [&](unsigned base, int imm, bf* dst) {
+    // after adding any of the 16 column displacements.
+    unsigned k_base=0;
+    if constexpr (HOIST_ADDR || ShortGatherOffsets) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+      if constexpr (ShuffleKeyRowOffset) {
+        k_base = __shfl(tile_key_row_offset, row) + (unsigned)col * 2u;
+      } else
+#endif
+      {
+        k_base = (unsigned)key < (unsigned)S
+            ? (unsigned)key * (D * 2u) + (unsigned)col * 2u : 0x80000000u;
+      }
+      asm volatile("" : "+v"(k_base));
+    }
+    auto ld_immediate = [&](unsigned base, int imm, bf* dst) {
       if constexpr (CoherentK) {
         asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\t"
-                       "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 glc lds"
-                       :: "v"(base), "s"((unsigned)(size_t)dst-(unsigned)imm), "s"(kd), "n"(imm)
-                       : "m0", "memory");
+                   "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 glc lds"
+                   :: "v"(base), "s"((unsigned)(size_t)dst-(unsigned)imm), "s"(kd), "n"(imm)
+                   : "m0", "memory");
       } else {
         asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\t"
-                       "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
-                       :: "v"(base), "s"((unsigned)(size_t)dst-(unsigned)imm), "s"(kd), "n"(imm)
-                       : "m0", "memory");
+                   "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
+                   :: "v"(base), "s"((unsigned)(size_t)dst-(unsigned)imm), "s"(kd), "n"(imm)
+                   : "m0", "memory");
       }
     };
         const auto key_offset = [=](int index, unsigned bytes) {
             return static_cast<unsigned>(index) < static_cast<unsigned>(S)
                 ? static_cast<unsigned>(index) * (D * 2) + bytes : 0x80000000u;
         };
-        const auto stage_tp = [&](unsigned base, int offset, int j, int part) {
+        const auto stage_tp = [&](unsigned base, int offset, int j, int part, bool value_plane = false) {
             auto* dest = sm + (j % RING_SLOTS) * 2048 + part * 512;
+            if constexpr (SmallHeadTail) {
+                if (value_plane) dest = sm + part * 2048 + (j % 4) * 512;
+            }
             if (j % RING_SLOTS) {
                 asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\t"
                              "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
@@ -1131,460 +1475,754 @@ __global__ __launch_bounds__(NT, 1) void h64(const bf* q, const bf* kv, const fl
         };
         const unsigned key_lo = TP_ADDR ? key_offset(key, unsigned(col) * 2u) : 0u;
         const unsigned key_hi = TP_ADDR ? key_offset(key2, unsigned(col) * 2u) : 0u;
-        auto fetchk = [&](int j) {
+    auto fetchk = [&](int j) {
             if constexpr (TP_ADDR) {
                 stage_tp(key_lo, j * 64, j, w);
                 stage_tp(key_hi, j * 64, j, w + 2);
-            } else {
-          auto* dst=sm+key_slot(j)*2048+w*512;
-          if constexpr(HOIST_ADDR) {
-            // The 12-bit immediate is added to both global and LDS addresses.
-            // Keep the front slot on vector offsets to avoid underflow in m0.
-            if (j % RING_SLOTS) ld_immediate(k_base,j*64,dst);
-            else if constexpr (CoherentK) ld_immediate(k_base + (unsigned)j * 64u, 0, dst);
+        } else {
+      auto* dst=sm+key_slot(j)*2048+w*512;
+      if constexpr (HOIST_ADDR || ShortGatherOffsets) {
+        // The 12-bit immediate is added to both global and LDS addresses.
+        // Keep the front slot on vector offsets to avoid underflow in m0.
+        if(j%RING_SLOTS) ld_immediate(k_base,j*64,dst);
+        else if constexpr (CoherentK) ld_immediate(k_base + (unsigned)j * 64u, 0, dst);
         else ld(kd,(int)(k_base+(unsigned)j*64u),dst);
-          }
-          else {
-            const int off=(key >= 0 && key < S) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
-            ld(kd,off,dst);
-          }
-          if constexpr(NT==128) {
-            const int off2=(key2>=0 && key2<S)?key2*(D*2)+(j*32+col)*2:-1;
-            ld(kd,off2,sm+(j % RING_SLOTS)*2048+(w+2)*512);
-          }
-            }
-        };
-        CF sc[4];
-#    pragma unroll
-        for (int k = 0; k < 4; k++) du_fill_fragment(sc[k], 0.f);
-        auto qk = [&](auto count) {
-            constexpr int groups = decltype(count)::value;
-    #    pragma unroll
-            for (int j = 0; j < AHEAD; j++) fetchk(j);
-    #    pragma unroll
-            for (int j = 0; j < D / 32; j++) {
-                // Three gathers are initially in flight. Complete the oldest before
-                // each consume; the CTA barrier also releases the previous ring slot.
-                // The fourth slot accepts the next gather without overwriting a slot
-                // another wave can still be reading. Drain the remaining transfers
-                // at the end of the tile.
-                const int rem = D / 32 - 1 - j;
-                if constexpr (RING_SLOTS == 3) {
-                    waitn(2 * min(1, rem));
-                } else if constexpr (NT == 128) {
-                    if (rem >= 2) {
-                        asm volatile("s_waitcnt vmcnt(4)" ::: "memory");
-                        bar();
-                    } else
-                        waitn(2 * rem);
-                } else
-                    waitn(min(2, rem));
-                if (j + AHEAD < D / 32) fetchk(j + AHEAD);  // The prefetch slot is free after the preceding barrier.
-                // The LDS swizzle only uses bits 6..8 of the element index, and every
-                // k step adds 512 elements (a multiple of 64), so the swizzle result is
-                // identical for all k. Hoist one per-lane base address and let the k
-                // loop use immediate offsets instead of recomputing the whole address
-                // for every read (VALU was this kernel's top pipe).
-                const int kb_raw = (lane & 15) * 32 + (lane >> 4) * 8;
-                const int kbase  = kb_raw ^ ((kb_raw >> 6) << 3);
-    #    pragma unroll
-                for (int k = 0; k < groups; k++) {
-                    using U4 = unsigned int __attribute__((ext_vector_type(4)));
-                    U4 v     = *(const U4*)(sm + key_slot(j) * 2048 + kbase + 512 * k);
-                    BC b0, b1;
-                    *(unsigned long long*)&b0.x[0] = ((unsigned long long*)&v)[0];
-                    *(unsigned long long*)&b1.x[0] = ((unsigned long long*)&v)[1];
-                    du_mma_sync(sc[k], qf[j * 2], b0, sc[k]);
-                    du_mma_sync(sc[k], qf[j * 2 + 1], b1, sc[k]);
-                }
-            }
-        };
-        if constexpr (GroupedVAndShortQk) {
-            // Preserve the LDS writes and the PV accumulation for masked slots.
-            if (valid_mask >> 16 == 0)
-                qk(std::integral_constant<int, 1>{});
-            else
-                qk(std::integral_constant<int, 4>{});
-        } else {
-            qk(std::integral_constant<int, 4>{});
+      }
+      else {
+        const int off=(key >= 0 && key < S) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
+        ld(kd,off,dst);
+      }
+      if constexpr(NT==128) {
+        const int off2=(key2>=0 && key2<S)?key2*(D*2)+(j*32+col)*2:-1;
+        ld(kd,off2,sm+(j%RING_SLOTS)*2048+(w+2)*512);
+      }
         }
-
-        bar();
-        int vk[4];
-        if constexpr (index_ahead) {
+    };
+    CF sc[4];
 #pragma unroll
-        for (int k = 0; k < 4; k++) {
-          vk[k] = __shfl(tile_key, k * 16 + lane / 4);
-          if constexpr(HOIST_ADDR) {
-            const unsigned ix=(unsigned)vk[k];
-            vk[k]=(int)(ix<(unsigned)S ? ix*1024u+(w*32u+lane%4*8u)*2u : 0x80000000u);
-          }
-        }
-        }
-        float nm = m;
-        bool tile_score_nan = false;
-        // Full tiles preserve the multiply/max order of the masked path.
-        if (FULL_TILE_SCORES && valid_mask == ~0ull) {
-#    pragma unroll
-            for (int k = 0; k < 4; ++k) {
-#    pragma unroll
-                for (int z = 0; z < 4; ++z) {
-                    sc[k].x[z] = sc[k].x[z] * scale;
-                    if constexpr (track_special_scores) tile_score_nan |= isnan(sc[k].x[z]);
-                    nm = fmaxf(nm, sc[k].x[z]);
-                }
-            }
-        } else {
-#    pragma unroll
-            for (int k = 0; k < 4; k++) {
-                const unsigned valid16 = (unsigned)(valid_mask >> (k * 16));
-#    pragma unroll
-                for (int z = 0; z < 4; z++) {
-                    bool slot_valid;
-                    if constexpr (USE_MASK)
-                        slot_valid = (valid16 >> (g + 4 * z)) & 1u;
-                    else {
-                        const int ix = __shfl(tile_key, k * 16 + g + 4 * z);
-                        slot_valid   = ix >= 0 && ix < S;
-                    }
-                    sc[k].x[z] = slot_valid ? sc[k].x[z] * scale : -INFINITY;
-                    if constexpr (track_special_scores) tile_score_nan |= isnan(sc[k].x[z]);
-                    nm = fmaxf(nm, sc[k].x[z]);
-                }
-            }
-        }
-        if constexpr (track_special_scores) {
-            // Lane r + 16*g represents one head across all four key groups.
-            const auto votes = __ballot(tile_score_nan);
-            unsigned nan_heads = static_cast<unsigned>(votes) | static_cast<unsigned>(votes >> 32);
-            nan_heads = (nan_heads | (nan_heads >> 16)) & 0xffffu;
-            selected_nan_heads |= nan_heads;
-            if (base < IK) selected_nan_heads |= nan_heads << 16;
-        }
-        nm = fmaxf(nm, swap16(nm));
-        nm         = fmaxf(nm, __shfl_xor(nm, 32));
-        float corr = l > 0 ? hip_dsa_numeric::softmax_exp(m - nm) : 0, sum = 0;
-        // Transpose the 4x4 probability fragment within each head's four lanes.
-        // This removes the shared-memory round trip and its two CTA barriers.
-        // If the maximum is -Inf, all scores are -Inf or NaN.
-        // Subtract zero there: the exponential's -Inf clamp returns zero,
-        // and a NaN still flows to the original floating-point path.
-        const float exp_shift = REUSE_TAIL && nm == -INFINITY ? 0.f : nm;
-        const mla_f2 negative_shift = {-exp_shift, -exp_shift};
-        AF pa[4];
-#    pragma unroll
-        for (int k = 0; k < 4; k++) {
-            unsigned packed_prob[2];
-            if constexpr (D == 512 || (D == 576)) {
-// nm includes every score and the prior running maximum. Thus each
-// difference is nonpositive or NaN, including infinite-score inputs.
-// Pair independent FP32 exp arithmetic; keep the original sum order.
-#    pragma unroll
-                for (int z = 0; z < 4; z += 2) {
-                    const mla_f2 shifted = {sc[k].x[z] - exp_shift, sc[k].x[z + 1] - exp_shift};
-                    const mla_f2 ex = REUSE_TAIL
-                        ? mla_exp_pair<true>(mla_pk_add((mla_f2){sc[k].x[z], sc[k].x[z + 1]}, negative_shift))
-#if HIP_DSA_SUPPORTED_DEVICE
-                        : mla_bounded_exp_pair<BoundedExp>(shifted);
+    for (int k = 0; k < 4; k++)
+      du_fill_fragment(sc[k], 0.f);
+    auto qk = [&](auto count) {
+      constexpr int groups = decltype(count)::value;
+  #pragma unroll
+      for (int j = 0; j < GATHER_AHEAD; j++)
+        fetchk(j);
+  #pragma unroll
+      for (int j = 0; j < D / 32; j++) {
+        // Three gathers are initially in flight. Complete the oldest before
+        // each consume; the CTA barrier also releases the previous ring slot.
+        // The fourth slot accepts the next gather without overwriting a slot
+        // another wave can still be reading. Drain the remaining transfers
+        // at the end of the tile.
+        const int rem = D / 32 - 1 - j;
+        if constexpr(RING_SLOTS==3 && NT==128) {
+          waitn(2*min(1,rem));
+        } else if constexpr(NT==128) {
+          if(rem>=2) {asm volatile("s_waitcnt vmcnt(4)" ::: "memory");bar();}
+          else waitn(2*rem);
+        } else waitn(min(2,rem));
+        if (j + GATHER_AHEAD < D / 32)
+          fetchk(j + GATHER_AHEAD); // Slot j+3 is free after the preceding barrier.
+        // The LDS swizzle only uses bits 6..8 of the element index, and every
+        // k step adds 512 elements (a multiple of 64), so the swizzle result is
+        // identical for all k. Hoist one per-lane base address and let the k
+        // loop use immediate offsets instead of recomputing the whole address
+        // for every read (VALU was this kernel's top pipe).
+        const int kb_raw =
+#if defined(__gfx938__) && __clang_major__ >= 22
+            TransposedKeyRows ? ((lane & 3) * 4 + ((lane >> 2) & 3)) * 32 + (lane >> 4) * 8 :
+#endif
+            (lane & 15) * 32 + (lane >> 4) * 8;
+        const int kbase = kb_raw ^ ((kb_raw >> 6) << 3);
+        if (execute_head_wave) {
+          using U4 = unsigned int __attribute__((ext_vector_type(4)));
+#if defined(__gfx938__) && __clang_major__ >= 22
+          constexpr bool batch_lds = groups == 4 && (FwdSchedule == 9 || NarrowPvBatch || FwdSchedule == 12 || batch_flash_lds);
 #else
-                        : mla_exp_pair(shifted);
+          constexpr bool batch_lds = false;
 #endif
-                    const float e0   = !REUSE_TAIL && sc[k].x[z] == -INFINITY ? 0.f : ex[0];
-                    const float e1   = !REUSE_TAIL && sc[k].x[z + 1] == -INFINITY ? 0.f : ex[1];
-                    sum             += e0;
-                    sum             += e1;
-#if defined(__gfx938__)
-                    if constexpr (D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && BUFFER_Q) {
-                        if constexpr (REUSE_TAIL) {
-                            // The packed conversion quiets the two NaN payloads independently.
-                            packed_prob[z / 2] = hip_dsa_numeric::bf16_pair(e0, e1);
-                        } else {
-                            packed_prob[z / 2] = (isnan(e0) || isnan(e1))
-                                ? unsigned(bf16_rne_bits(e0)) | (unsigned(bf16_rne_bits(e1)) << 16)
-                                : hip_dsa_numeric::bf16_pair(e0, e1);
-                        }
-                    } else
-#endif
-                    packed_prob[z / 2] = unsigned(bf16_rne_bits(e0)) | (unsigned(bf16_rne_bits(e1)) << 16);
-                }
-            } else {
-#    pragma unroll
-                for (int z = 0; z < 4; z++) {
-                    float e  = sc[k].x[z] == -INFINITY ? 0 : hip_dsa_numeric::softmax_exp(sc[k].x[z] - nm);
-                    sum     += e;
-                    if ((z & 1) == 0) packed_prob[z / 2] = bf16_rne_bits(e);
-                    else packed_prob[z / 2] |= unsigned(bf16_rne_bits(e)) << 16;
-                }
-            }
-            unsigned a = packed_prob[0];
-            unsigned b = packed_prob[1];
-            unsigned ap = swap16(a), bp = swap16(b);
-            unsigned lo    = (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
-            unsigned hi    = (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
-            unsigned other = __shfl_xor((g & 2) ? lo : hi, 32);
-            if (g & 2)
-                lo = other;
-            else
-                hi = other;
-            ((unsigned*)&pa[k].x[0])[0] = lo;
-            ((unsigned*)&pa[k].x[0])[1] = hi;
-        }
-        sum += swap16(sum);
-        sum += __shfl_xor(sum, 32);
-        l    = l * corr + sum;
-        m    = nm;
-        // The host dispatch requires an indexer prefix aligned to 64 keys.
-        if (base < IK) {
-            mi = m;
-            il = l;
-        }
-        if constexpr (!index_ahead) {
+          U4 staged_keys[groups];
+          if constexpr (batch_lds) {
+            // waitn() has drained older LDS requests. Issue all four independent
+            // fragment reads before waiting so each can overlap earlier MMACs.
+            const auto address = (unsigned)(size_t)(sm + kbase);
 #pragma unroll
-        for (int k = 0; k < 4; k++) {
-          vk[k] = __shfl(tile_key, k * 16 + lane / 4);
-          if constexpr(HOIST_ADDR) {
-            const unsigned ix=(unsigned)vk[k];
-            vk[k]=(int)(ix<(unsigned)S ? ix*1024u+(w*32u+lane%4*8u)*2u : 0x80000000u);
+            for (int k = 0; k < groups; ++k) {
+              asm volatile("ds_read_b128 %0, %1 offset:%2"
+                           : "=v"(staged_keys[k])
+                           : "v"(address), "n"((key_slot(j) * 2048 + 512 * k) * 2)
+                           : "memory");
+            }
+          }
+#pragma unroll
+          for (int k = 0; k < groups; ++k) {
+            U4 v;
+            if constexpr (batch_lds) {
+              v = staged_keys[k];
+              // Mark the loaded VGPR tuple as read/write so the compiler
+              // keeps both consumers after the wait that makes it ready.
+              asm volatile("s_waitcnt lgkmcnt(%1)" : "+v"(v) : "n"(groups - 1 - k) : "memory");
+            } else {
+              v = *(const U4 *)(sm + key_slot(j) * 2048 + kbase + 512 * k);
+            }
+            BC b0, b1;
+            *(unsigned long long *)&b0.x[0] = ((unsigned long long *)&v)[0];
+            *(unsigned long long *)&b1.x[0] = ((unsigned long long *)&v)[1];
+            du_mma_sync(sc[k], qf[j * 2], b0, sc[k]);
+            du_mma_sync(sc[k], qf[j * 2 + 1], b1, sc[k]);
           }
         }
-        }
+      }
+    };
+#if defined(__gfx938__) && __clang_major__ >= 22
+    // Keep a single QK body for these schedules. Duplicating the gather
+    // and MMAC loop for a short tail increases AICC register pressure.
+    constexpr bool separate_tail_qk = FwdSchedule >= 3 && FwdSchedule != 9 && FwdSchedule != 12 && !NarrowPvBatch;
+#else
+    constexpr bool separate_tail_qk = FwdSchedule >= 3;
+#endif
+    if constexpr (separate_tail_qk) {
+      // Masked slots cannot affect the score reduction. Retain their LDS
+      // writes and PV arithmetic so the tail preserves the original values.
+      if (valid_mask >> 16 == 0)
+        qk(std::integral_constant<int, 1>{});
+      else
+        qk(std::integral_constant<int, 4>{});
+    } else {
+      qk(std::integral_constant<int, 4>{});
+    }
+
+    bar();
+    AF pa[4];
+    float corr = 1.f;
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+#if defined(__gfx938__)
+    constexpr bool EARLY_V_RESCALE=!PARTIAL_HEADS && NT==256 && D==512 && MASK16;
+#else
+    constexpr bool EARLY_V_RESCALE=!FLASH_FAST && !PARTIAL_HEADS && NT==256 && D==512 && MASK16;
+#endif
+#endif
+    if (execute_head_wave) {
+      float nm = m;
+      bool tile_score_nan = false;
+#if defined(__gfx938__) && __clang_major__ >= 22
+      constexpr bool PackScoreScale = FwdScheduleId == 20;
+      if constexpr (PackScoreScale) {
+        const mla_f2 scales = {scale, scale};
 #pragma unroll
-        for (int k = 0; k < 4; k++)
-          asm volatile("" : "+v"(vk[k])::"memory");
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+          for (int z = 0; z < 4; z += 2) {
+            const auto scaled = mla_pk_mul((mla_f2){sc[k].x[z], sc[k].x[z + 1]}, scales);
+            sc[k].x[z] = scaled[0];
+            sc[k].x[z + 1] = scaled[1];
+          }
+        }
+      }
+#else
+      constexpr bool PackScoreScale = false;
+#endif
+      // All waves see the same validity ballot. Full tiles retain the masked
+      // path's multiply/max order while omitting each slot's mask extraction.
+      if (FULL_TILE_SCORES && valid_mask == ~0ull) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+#pragma unroll
+          for (int z = 0; z < 4; z++) {
+            if constexpr (!PackScoreScale) sc[k].x[z] *= scale;
+            if constexpr (track_special_scores)
+              tile_score_nan |= isnan(sc[k].x[z]);
+            nm = fmaxf(nm, sc[k].x[z]);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          const unsigned valid16 = (unsigned)(valid_mask >> (k * 16));
+#pragma unroll
+          for (int z = 0; z < 4; z++) {
+            bool slot_valid;
+#if defined(__gfx938__) && __clang_major__ >= 22
+            if constexpr (TransposedKeyRows) slot_valid = (valid16 >> (4 * g + z)) & 1u;
+            else
+#endif
+            if constexpr (USE_MASK) slot_valid = (valid16 >> (g + 4 * z)) & 1u;
+            else { const int ix = __shfl(tile_key, k * 16 + g + 4 * z); slot_valid = ix >= 0 && ix < S; }
+            if constexpr (PackScoreScale) {
+              if (!slot_valid) sc[k].x[z] = -INFINITY;
+            } else {
+              sc[k].x[z] = slot_valid ? sc[k].x[z] * scale : -INFINITY;
+            }
+            if constexpr (track_special_scores)
+              tile_score_nan |= isnan(sc[k].x[z]);
+            nm = fmaxf(nm, sc[k].x[z]);
+          }
+        }
+      }
+      if constexpr (track_special_scores) {
+        // lane=r+16*g: folding all four g votes never mixes heads.
+        // Keep every matrix/key lane active, including phantom heads.
+        const unsigned long long nan_votes = __ballot(tile_score_nan);
+        unsigned nan_heads = (unsigned)nan_votes | (unsigned)(nan_votes >> 32);
+        nan_heads = (nan_heads | (nan_heads >> 16)) & 0xffffu;
+        selected_nan_heads |= nan_heads;
+        // The native indexer prefix is aligned to this64-key tile.
+        if (TrackIndexerLse && base < IK) selected_nan_heads |= nan_heads << 16;
+      }
+      if constexpr (LegacyPartial) {
+        // The original path starts its online reduction with the first
+        // nonempty 16-key tile. A tile with only -Inf logits produces NaN
+        // before a later tile can contribute a finite maximum.
+        if (__any(m == -INFINITY)) {
+          const int first_group = (__ffsll(valid_mask) - 1) / 16;
+          float first_max = -INFINITY;
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            if (k == first_group) {
+#pragma unroll
+              for (int z = 0; z < 4; ++z)
+                first_max = fmaxf(first_max, sc[k].x[z]);
+            }
+          }
+          first_max = fmaxf(first_max, swap16(first_max));
+          first_max = fmaxf(first_max, __shfl_xor(first_max, 32));
+          legacy_nan |= m == -INFINITY && first_max == -INFINITY;
+        }
+      }
+      // The masked tile test and head-wave selection are wave-uniform here.
+#if defined(__gfx938__) && __clang_major__ >= 22
+      int cross_half_address = 0;
+      if constexpr (PhysicalProbabilityExchange) {
+        unsigned physical_lane;
+        asm volatile("v_mbcnt_lo_u32_b32 %0, -1, 0\n\t"
+                     "v_mbcnt_hi_u32_b32 %0, -1, %0" : "=v"(physical_lane));
+        cross_half_address = (physical_lane ^ 32) * sizeof(int);
+      }
+#endif
+      auto swap32 = [&](auto value) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+        if constexpr (PhysicalProbabilityExchange) {
+          const int bits = __builtin_bit_cast(int, value);
+          return __builtin_bit_cast(decltype(value), __builtin_amdgcn_ds_bpermute(cross_half_address, bits));
+        }
+#endif
+        return __shfl_xor(value, 32);
+      };
+      nm = fmaxf(nm, swap16(nm));
+      nm = fmaxf(nm, swap32(nm));
+      corr = l > 0 ? hip_dsa_numeric::softmax_exp(m - nm) : 0;
+      float sum = 0;
+      // Transpose the 4x4 probability fragment within each head's four lanes.
+      // This removes the shared-memory round trip and its two CTA barriers.
+      // If the maximum is -Inf, all scores are -Inf or NaN.
+      // Subtract zero there: the exponential's -Inf clamp returns zero,
+      // and a NaN still flows to the original floating-point path.
+      const float exp_shift = TailExp && nm == -INFINITY ? 0.f : nm;
+      const mla_f2 negative_shift = {-exp_shift, -exp_shift};
+#if defined(__gfx938__) && __clang_major__ >= 22
+      unsigned probability_selector;
+      if constexpr (PermuteProbabilities) {
+        // XOR16 peers own adjacent keys. Select the low BF16 halves for an
+        // even group and the high halves for an odd group, in key order.
+        // Build the selector in the softmax body so it does not need a
+        // register or scratch slot across the QK pipeline.
+        asm volatile("v_bfe_i32 %0, %1, 4, 1\n\t"
+                     "v_and_b32_e32 %0, 0x06060606, %0\n\t"
+                     "v_xor_b32_e32 %0, 0x05040100, %0"
+                     : "=v"(probability_selector) : "v"(lane));
+      }
+#endif
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        unsigned packed_prob[2];
+  if constexpr(D == 512 || (D==576)) {
+          // nm includes every score and the prior running maximum. Thus each
+          // difference is nonpositive or NaN, including infinite-score inputs.
+          // Pair independent FP32 exp arithmetic; keep the original sum order.
+        #pragma unroll
+          for (int z=0;z<4;z+=2) {
+            mla_f2 ex;
+#if defined(__gfx938__) && __clang_major__ >= 22
+            if constexpr (PackedBoundedExp) {
+              const mla_f2 delta =
+                  mla_pk_add((mla_f2){sc[k].x[z], sc[k].x[z + 1]}, negative_shift);
+              if constexpr (D == 512 && ((KCacheSwizzle && FwdScheduleId == 18) ||
+                                         FwdScheduleId == 19 || FwdScheduleId == 20)) {
+                // The online maximum bounds delta to nonpositive values or NaN.
+                const float log2_e = __uint_as_float(0x3fb8aa3bu);
+                const mla_f2 scaled = mla_pk_fma(delta, (mla_f2){log2_e, log2_e},
+                                                (mla_f2){32.f, 32.f});
+                if constexpr (KCacheSwizzle && FwdScheduleId == 19) {
+                  const mla_f2 native_exp = {__builtin_amdgcn_exp2f(scaled[0]),
+                                             __builtin_amdgcn_exp2f(scaled[1])};
+                  ex = mla_pk_mul(native_exp, (mla_f2){0x1p-32f, 0x1p-32f});
+                } else {
+                  ex = {
+                      __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(scaled[0]), -32),
+                      __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(scaled[1]), -32),
+                  };
+                }
+              } else {
+                ex = mla_bounded_exp_pair<true, true>(delta);
+              }
+            } else
+#endif
+            {
+              ex = TailExp
+                  ? mla_exp_pair<true>(mla_pk_add((mla_f2){sc[k].x[z], sc[k].x[z + 1]}, negative_shift))
+                  : DSA_BOUNDED_EXP_PAIR((mla_f2){sc[k].x[z] - exp_shift, sc[k].x[z + 1] - exp_shift});
+            }
+            const float e0=!TailExp && sc[k].x[z] == -INFINITY ? 0.f : ex[0];
+            const float e1=!TailExp && sc[k].x[z + 1] == -INFINITY ? 0.f : ex[1];
+            sum+=e0;sum+=e1;
+#if defined(__gfx938__)
+            if constexpr (D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256 && FLASH_FAST) {
+              // On the selected gfx938 pipeline the packed conversion
+              // rounds each operand and quiets its NaN payload independently.
+              if constexpr (TailExp) {
+                packed_prob[z / 2] = hip_dsa_numeric::bf16_pair(e0, e1);
+              } else {
+                packed_prob[z / 2] = (isnan(e0) || isnan(e1))
+                  ? unsigned(bf16_rne_bits(e0)) | (unsigned(bf16_rne_bits(e1)) << 16)
+                  : hip_dsa_numeric::bf16_pair(e0, e1);
+              }
+            } else
+#endif
+            packed_prob[z / 2] = unsigned(bf16_rne_bits(e0)) | (unsigned(bf16_rne_bits(e1)) << 16);
+          }
+        } else {
+        #pragma unroll
+          for (int z = 0; z < 4; z++) {
+            const float e = sc[k].x[z] == -INFINITY ? 0 : hip_dsa_numeric::softmax_exp(sc[k].x[z] - nm);
+            sum += e;
+            if ((z & 1) == 0) packed_prob[z / 2] = bf16_rne_bits(e);
+            else packed_prob[z / 2] |= unsigned(bf16_rne_bits(e)) << 16;
+        }
+        }
+#if defined(__gfx938__) && __clang_major__ >= 22
+        if constexpr (TransposedKeyRows) {
+          ((unsigned *)&pa[k].x[0])[0] = packed_prob[0];
+          ((unsigned *)&pa[k].x[0])[1] = packed_prob[1];
+          continue;
+        }
+#endif
+        unsigned a = packed_prob[0];
+        unsigned b = packed_prob[1];
+        unsigned ap = swap16(a), bp = swap16(b);
+        unsigned lo, hi;
+#if defined(__gfx938__) && __clang_major__ >= 22
+        if constexpr (PermuteProbabilities) {
+          lo = __builtin_amdgcn_perm(ap, a, probability_selector);
+          hi = __builtin_amdgcn_perm(bp, b, probability_selector);
+        } else
+#endif
+        {
+          lo = (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
+          hi = (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
+        }
+        unsigned other = swap32((g & 2) ? lo : hi);
+        if (g & 2)
+          lo = other;
+        else
+          hi = other;
+        ((unsigned *)&pa[k].x[0])[0] = lo;
+        ((unsigned *)&pa[k].x[0])[1] = hi;
+      }
+      sum += swap16(sum);
+      sum += swap32(sum);
+      l = l * corr + sum;
+      m = nm;
+      // The host dispatch requires an indexer prefix aligned to 64 keys.
+      if (TrackIndexerLse && base < IK) {
+        mi = m;
+        il = l;
+      }
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+      if constexpr(!(D==576 && PARTIAL_HEADS && NT==128) && !EARLY_V_RESCALE) {
+#pragma unroll
+      // Packed FP32 multiplies preserve independent per-element rounding.
+      // Pair adjacent elements within each accumulator fragment; no reduction
+      // order changes, extra BF16 conversion, or cross-head/query operations.
+      for (int j = 0; j < 32; j++) {
+#pragma unroll
+        for (int z = 0; z < 4; z += 2) {
+          float2 x = {acc[j].x[z], acc[j].x[z + 1]};
+          float2 c = {corr, corr}, result;
+          asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(x), "v"(c));
+          acc[j].x[z] = result.x;
+          acc[j].x[z + 1] = result.y;
+        }
+      }
+      }
+#else
+#pragma unroll
+      // Packed FP32 multiplies preserve independent per-element rounding.
+      // Pair adjacent elements within each accumulator fragment; no reduction
+      // order changes, extra BF16 conversion, or cross-head/query operations.
+      for (int j = 0; j < 32; j++) {
+#pragma unroll
+        for (int z = 0; z < 4; z += 2) {
+          float2 x = {acc[j].x[z], acc[j].x[z + 1]};
+          float2 c = {corr, corr}, result;
+          asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(x), "v"(c));
+          acc[j].x[z] = result.x;
+          acc[j].x[z + 1] = result.y;
+        }
+      }
+#endif
+    }
+    int vk[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+      if constexpr (ShuffleKeyRowOffset) {
+        const unsigned row_offset = __shfl(tile_key_row_offset, k * 16 + lane / 4);
+        vk[k] = (int)(row_offset + (w * 32u + lane % 4 * 8u) * 2u);
+      } else
+#endif
+      {
+        vk[k] = __shfl(tile_key, k * 16 + lane / 4);
+        if constexpr (HOIST_ADDR) {
+          const unsigned ix = (unsigned)vk[k];
+          vk[k] = (int)(ix < (unsigned)S ? ix * 1024u + (w * 32u + lane % 4 * 8u) * 2u : 0x80000000u);
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++)
+      asm volatile("" : "+v"(vk[k])::"memory");
         unsigned v_base[4];
         if constexpr (TP_ADDR) {
 #pragma unroll
             for (int j = 0; j < 4; ++j)
                 v_base[j] = key_offset(vk[j], (w * 32u + lane % 4u * 8u) * 2u);
         }
-        auto fetchv = [&](int j) {
+    auto fetchv = [&](int j) {
             if constexpr (TP_ADDR) {
                 const int c = j / 4;
                 const unsigned off = v_base[j % 4];
-                stage_tp(off, c * 256, j, w);
-                stage_tp(off + 128u, c * 256, j, w + 2);
-            } else {
-          int k = j % 4, c = j / 4, ix = vk[k];
-          // One wave's 32 value columns remain in the fifth K slot.
-          if constexpr (RetainExtraK) {
-            if (c == ExtraStripe / 4 && w == ExtraStripe % 4) return;
-          }
-          auto* dst = REUSE_TAIL ? sm + w * 2048 + (j % 4) * 512
-                                   : sm + (j % RING_SLOTS) * 2048 + w * 512;
-          if constexpr(HOIST_ADDR) {
-            if (j % RING_SLOTS) ld_immediate((unsigned)ix,c*256,dst);
-            else if constexpr (CoherentK) ld_immediate((unsigned)ix + (unsigned)c * 256u, 0, dst);
+                stage_tp(off, c * 256, j, w, true);
+                stage_tp(off + 128u, c * 256, j, w + 2, true);
+        } else {
+      int k = j % 4, c = j / 4, ix = vk[k];
+      // The final 32 columns of group two still reside in the extra K slot.
+      if constexpr (FifthStripe) {
+        if (c == ExtraStripe / 4 && w == ExtraStripe % 4) return;
+      }
+      auto* dst = reuse_key_strips ? sm + w * 2048 + (j % 4) * 512
+                                 : sm + (j % RING_SLOTS) * 2048 + w * 512;
+      if constexpr(HOIST_ADDR) {
+        if(j%RING_SLOTS) ld_immediate((unsigned)ix,c*256,dst);
+        else if constexpr (CoherentK) ld_immediate((unsigned)ix + (unsigned)c * 256u, 0, dst);
         else ld(kd,(int)((unsigned)ix+(unsigned)c*256u),dst);
-          }
-          else {
-            const int off=(ix >= 0 && ix < S) ? ix*(D*2)+(c*128+w*32+lane%4*8)*2 : -1;
-            ld(kd,off,dst);
-          }
-          if constexpr(NT==128) {
-            const int off2=(ix>=0 && ix<S)?ix*(D*2)+(c*128+(w+2)*32+lane%4*8)*2:-1;
-            ld(kd,off2,sm+(j % RING_SLOTS)*2048+(w+2)*512);
-          }
-            }
-        };
-#if defined(__gfx938__)
-        constexpr bool EARLY_V_RESCALE = D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256;
-        if constexpr (EARLY_V_RESCALE && !REUSE_TAIL) fetchv(0);
-#else
-        constexpr bool EARLY_V_RESCALE = false;
-#endif
-#if defined(__gfx938__)
-    const bool rescale_values = GroupedVAndShortQk && !__all(corr == 1.f);
-    if (!GroupedVAndShortQk && (!(EARLY_V_RESCALE && BUFFER_Q) || !__all(corr == 1.f))) {
-#endif
-#    pragma unroll
-        // Packed FP32 multiplies preserve independent per-element rounding.
-        // Pair adjacent elements within each accumulator fragment; no reduction
-        // order changes, extra BF16 conversion, or cross-head/query operations.
-        for (int j = 0; j < 32; j++) {
-#    pragma unroll
-            for (int z = 0; z < 4; z += 2) {
-                float2 x = {acc[j].x[z], acc[j].x[z + 1]};
-                float2 c = {corr, corr}, result;
-                asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(x), "v"(c));
-                acc[j].x[z]     = result.x;
-                acc[j].x[z + 1] = result.y;
-            }
+      }
+      else {
+        const int off=(ix >= 0 && ix < S) ? ix*(D*2)+(c*128+w*32+lane%4*8)*2 : -1;
+        ld(kd,off,dst);
+      }
+      if constexpr(NT==128) {
+        const int off2=(ix>=0 && ix<S)?ix*(D*2)+(c*128+(w+2)*32+lane%4*8)*2:-1;
+        ld(kd,off2,sm+(j%RING_SLOTS)*2048+(w+2)*512);
+      }
         }
+    };
+    const bool rescale_values = FwdSchedule != 0 && !__all(corr == 1.f);
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+    if constexpr(EARLY_V_RESCALE) {
+      if constexpr (!reuse_key_strips) fetchv(0);
+#if defined(__gfx938__)
+    if (FwdSchedule == 0 && (!(EARLY_V_RESCALE && FLASH_FAST) || !__all(corr == 1.f))) {
+#endif
+#pragma unroll
+    // Packed FP32 multiplies preserve independent per-element rounding.
+    // Pair adjacent elements within each accumulator fragment; no reduction
+    // order changes, extra BF16 conversion, or cross-head/query operations.
+    for (int j = 0; j < 32; j++) {
+#pragma unroll
+      for (int z = 0; z < 4; z += 2) {
+        float2 x = {acc[j].x[z], acc[j].x[z + 1]};
+        float2 c = {corr, corr}, result;
+        asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(x), "v"(c));
+        acc[j].x[z] = result.x;
+        acc[j].x[z + 1] = result.y;
+      }
+    }
+
 #if defined(__gfx938__)
     }
 #endif
-        if constexpr (!REUSE_TAIL) {
-#    pragma unroll
-            for (int j = EARLY_V_RESCALE ? 1 : 0; j < AHEAD; j++) fetchv(j);
-        }
-#    pragma unroll
-        for (int step = 0; step < 16; ++step) {
-            // Output groups have independent accumulators. Finish the saved
-            // 128 channels first, then refill each retired 16-key LDS plane.
-            const bool saved = REUSE_TAIL && step < 4;
-            const int j = REUSE_TAIL ? (step + 12) % 16 : step;
-            if constexpr (PairedV) {
-                if (step == 2) {
-                    // The first two saved key planes have finished across all waves.
-                    bar();
-                    fetchv(0);
-                    fetchv(1);
-                }
-                if (!saved && !(j & 1)) {
-                    // Publish both resident stripes, then refill the alternate pair.
-                    waitn(0);
-                    if (j + 3 < 12) {
-                        fetchv(j + 2);
-                        fetchv(j + 3);
-                    }
-                }
-            } else {
-                if constexpr (REUSE_TAIL) {
-                    if (step > 0 && step < 4) {
-                        bar();
-                        fetchv(step - 1);
-                    }
-                }
-                if (!saved) {
-                    constexpr int stream_end = REUSE_TAIL ? 12 : 16;
-                    const int rem = stream_end - 1 - j;
-                    if constexpr (RING_SLOTS == 3) {
-                        waitn(2 * min(1, rem));
-                    } else if constexpr (NT == 128) {
-                        if (rem >= 2) {
-                            asm volatile("s_waitcnt vmcnt(4)" ::: "memory");
-                            bar();
-                        } else
-                            waitn(2 * rem);
-                    } else
-                        waitn(min(2, rem));
-                    if (j + AHEAD < stream_end) fetchv(j + AHEAD);
-                }
-            }
-#if defined(__gfx938__)
-            if constexpr (GroupedVAndShortQk) {
-                // Each 128-column group is scaled before its first V contribution.
-                if (rescale_values && j % 4 == 0) {
-#    pragma unroll
-                    for (int fragment = 0; fragment < 8; ++fragment) {
-                        auto& accumulator = acc[(j / 4) * 8 + fragment];
-#    pragma unroll
-                        for (int z = 0; z < 4; z += 2) {
-                            float2 x = {accumulator.x[z], accumulator.x[z + 1]};
-                            float2 c = {corr, corr}, result;
-                            asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(x), "v"(c));
-                            accumulator.x[z] = result.x;
-                            accumulator.x[z + 1] = result.y;
-                        }
-                    }
-                }
-            }
+      if constexpr (!reuse_key_strips) {
+#pragma unroll
+        for (int remaining = 1; remaining < GATHER_AHEAD; remaining++) fetchv(remaining);
+      }
+    } else
 #endif
-            // Keep V address lifetimes within this pipeline stage.
-            int vl = saved ? lane ^ ((lane >> 3) & 7) : lane;
-            asm volatile("" : "+v"(vl));
-#    pragma unroll
-            for (int dc = 0; dc < 4; dc++) {
-                // The ALT lane offset selects the saved K swizzle.
-                const bool from_extra = RetainExtraK && j / 4 == ExtraStripe / 4 && dc == ExtraStripe % 4;
-                const int offset = from_extra ? ExtraSlot * 2048 + (j % 4) * 512
-                    : REUSE_TAIL ? dc * 2048 + (j % 4) * 512
-                                 : (j % RING_SLOTS) * 2048 + dc * 512;
-                const int value_lane = from_extra ? lane ^ ((lane >> 3) & 7) : vl;
-                auto vp = (__attribute__((address_space(3))) __fp16*)(sm + offset + value_lane * 8);
-                auto v  = __builtin_amdgcn_ds_read_m32x16f16_alt(vp, 0);
-                BR b0, b1;
-                *(unsigned long long*)&b0.x[0] = ((unsigned long long*)&v)[0];
-                *(unsigned long long*)&b1.x[0] = ((unsigned long long*)&v)[1];
-#if defined(__gfx938__)
-                if constexpr (D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256) {
-                pv_mmac_lit(acc[(j / 4) * 8 + dc * 2], pa[j % 4], b0, acc[(j / 4) * 8 + dc * 2]);
-                pv_mmac_lit(acc[(j / 4) * 8 + dc * 2 + 1], pa[j % 4], b1, acc[(j / 4) * 8 + dc * 2 + 1]);
-                } else
-#endif
-                {
-                du_mma_sync(acc[(j / 4) * 8 + dc * 2], pa[j % 4], b0, acc[(j / 4) * 8 + dc * 2]);
-                du_mma_sync(acc[(j / 4) * 8 + dc * 2 + 1], pa[j % 4], b1, acc[(j / 4) * 8 + dc * 2 + 1]);
-                }
-            }
-        }
-        bar();
-    }
-    if constexpr (PARTIAL_HEADS) {
-        if (h >= H) return;
-    }
     {
-        float sk = sink ? sink[h] : -INFINITY, factor = 0;
-        if (isnan(sk) || isnan(l) || (track_special_scores && sk == INFINITY))
-            factor = track_special_scores && K == 0 ? 0.f : NAN;
-        else if (!(isinf(sk) && sk > 0) && l > 0) {
-            float mm = fmaxf(m, sk), c = hip_dsa_numeric::softmax_exp(m - mm);
-            factor = c / (l * c + ((sk > -INFINITY) ? hip_dsa_numeric::softmax_exp(sk - mm) : 0.f) + 1e-30f);
-        }
-        // Exchange already-rounded BF16 pairs across the four lanes of each head.
-        // This gives each lane eight adjacent outputs for one aligned 128-bit store.
-#    pragma unroll
-        for (int j = 0; j < 16; j++) {
-            unsigned v[4], x[4], y[4];
-#    pragma unroll
-            for (int z = 0; z < 4; z++)
-                v[z] = hip_dsa_numeric::bf16_pair(acc[j * 2].x[z] * factor, acc[j * 2 + 1].x[z] * factor);
-#if defined(__gfx938__)
-            if constexpr (D == 512 && MASK16 && !PARTIAL_HEADS && NT == 256) {
-#    pragma unroll
-                for (int z = 0; z < 4; ++z) y[z] = v[z];
-            } else
-#endif
-            {
-#    pragma unroll
-            for (int z = 0; z < 4; z++) {
-                const unsigned peer = __shfl_xor(v[z ^ 1], 16);
-                x[z]                = ((g ^ z) & 1) ? peer : v[z];
-            }
-#    pragma unroll
-            for (int z = 0; z < 4; z++) {
-                const unsigned peer = __shfl_xor(x[z ^ 2], 32);
-                y[z]                = ((g ^ z) & 2) ? peer : x[z];
-            }
-            }
-            using Store = unsigned __attribute__((ext_vector_type(4)));
-            __builtin_nontemporal_store((Store){y[0], y[1], y[2], y[3]},
-                                        (Store*)(out + ((size_t)t * H + h) * 512 + j * 32 + g * 8));
-        }
-        if (g == 0) {
-            if constexpr (track_special_scores) {
-                const size_t pos = size_t(t) * H + h;
-                const bool score_nan = (selected_nan_heads >> r) & 1u;
-                if (mx) mx[pos] = score_nan ? NAN : m;
-                if (score_nan) lse[pos] = NAN;
-                else if (m == INFINITY) lse[pos] = INFINITY;
-                else lse[pos] = isnan(l) ? NAN : (l > 0 ? m + logf(l) : -INFINITY);
-                if (li) {
-                    float prefix = il > 0 ? mi + logf(il) : -INFINITY;
-                    if ((selected_nan_heads >> (16 + r)) & 1u) prefix = NAN;
-                    else if (mi == INFINITY) prefix = INFINITY;
-                    const float hi = fmaxf(prefix, sk);
-                    if (isnan(prefix) || isnan(sk) || (prefix == INFINITY && sk == INFINITY)) li[pos] = NAN;
-                    else if (isinf(hi)) li[pos] = hi;
-                    else li[pos] = hi + logf(hip_dsa_numeric::softmax_exp(prefix - hi) +
-                                            hip_dsa_numeric::softmax_exp(sk - hi));
-                }
-                return;
-            }
-            if (mx) mx[(size_t)t * H + h] = m;
-            lse[(size_t)t * H + h] = isnan(l) ? NAN : (l > 0 ? m + logf(l) : -INFINITY);
-            if (li) {
-                float a = il > 0 ? mi + logf(il) : -INFINITY, b = fmaxf(a, sk);
-                li[(size_t)t * H + h] =
-                    isnan(sk) ? NAN
-                              : (b == -INFINITY ? -INFINITY
-                                                : (isinf(b) ? b
-                                                            : b + logf(hip_dsa_numeric::softmax_exp(a - b) +
-                                                                       hip_dsa_numeric::softmax_exp(sk - b))));
-            }
-        }
+      if constexpr (!reuse_key_strips) {
+#pragma unroll
+        for (int j = 0; j < GATHER_AHEAD; j++) fetchv(j);
+      }
     }
+#pragma unroll
+    for (int step = 0; step < 16; ++step) {
+      // Output column slices have independent accumulators. Do the last
+      // 128 columns first, using the K strips still in the four ring slots.
+      const bool saved = reuse_key_strips && step < 4;
+      const int j = reuse_key_strips ? (step + 12) % 16 : step;
+      if constexpr (PairedV) {
+        if (step == 2) {
+          // The first two saved key planes have finished across all waves.
+          bar();
+          fetchv(0);
+          fetchv(1);
+        }
+        if (!saved && !(j & 1)) {
+          // Publish both resident stripes, then refill the alternate pair.
+          waitn(0);
+          if (j + 3 < 12) {
+            fetchv(j + 2);
+            fetchv(j + 3);
+          }
+        }
+      } else {
+        if constexpr (reuse_key_strips) {
+          // Each saved step retires one 16-key plane across all four K
+          // strips. Use those freed planes for the first three PV gathers.
+          if (step > 0 && step < 4) {
+            bar();
+            fetchv(step - 1);
+          }
+        }
+        if (!saved) {
+          constexpr int stream_end = reuse_key_strips ? 12 : 16;
+          const int rem = stream_end - 1 - j;
+          if constexpr(RING_SLOTS==3 && NT==128) {
+            waitn(2*min(1,rem));
+          } else if constexpr(NT==128) {
+            if(rem>=2) {asm volatile("s_waitcnt vmcnt(4)" ::: "memory");bar();}
+            else waitn(2*rem);
+          } else waitn(min(2,rem));
+          if (j + GATHER_AHEAD < stream_end) fetchv(j + GATHER_AHEAD);
+        }
+      }
+      if constexpr (FwdSchedule == 1 || FwdSchedule >= 4) {
+        // Rescale just before the first contribution to a 128-column group.
+        if (rescale_values && j % 4 == 0) {
+#pragma unroll
+          for (int fragment = 0; fragment < 8; ++fragment) {
+            auto& accumulator = acc[(j / 4) * 8 + fragment];
+#pragma unroll
+            for (int z = 0; z < 4; z += 2) {
+              float2 x = {accumulator.x[z], accumulator.x[z + 1]};
+              float2 c = {corr, corr}, result;
+              asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(x), "v"(c));
+              accumulator.x[z] = result.x;
+              accumulator.x[z + 1] = result.y;
+            }
+          }
+        }
+      }
+      if (execute_head_wave) {
+        // Keep V address lifetimes within this pipeline stage.
+        int vl = saved ? lane ^ ((lane >> 3) & 7) : lane;
+        asm volatile("" : "+v"(vl));
+        const auto extra_value_plane = [&](int dc) {
+          return FifthStripe && j / 4 == ExtraStripe / 4 && dc == ExtraStripe % 4;
+        };
+        const auto value_lds_offset = [&](int dc) {
+          return extra_value_plane(dc) ? ExtraSlot * 2048 + (j % 4) * 512
+              : reuse_key_strips ? dc * 2048 + (j % 4) * 512
+                           : (j % RING_SLOTS) * 2048 + dc * 512;
+        };
+        const auto value_lds_base = [&](int dc) {
+          // The saved strips use the K writer's lane swizzle.
+          const int value_lane = extra_value_plane(dc) ? lane ^ ((lane >> 3) & 7) : vl;
+          return (__attribute__((address_space(3))) __fp16 *)(sm + value_lane * 8);
+        };
+#if defined(__gfx938__) && __clang_major__ >= 22
+        constexpr bool batch_value_reads = FwdSchedule == 9 || NarrowPvBatch || FwdSchedule == 12 || batch_flash_lds;
+#else
+        constexpr bool batch_value_reads = false;
+#endif
+        using VWords = unsigned __attribute__((ext_vector_type(4)));
+        // The four-way sequence improves Flash latency. Keep only two
+        // fragments live in CSA to avoid extra VGPR spills.
+        constexpr int value_batch_size = FwdSchedule == 9 || batch_flash_lds ? 4 : 2;
+        VWords staged_values[value_batch_size];
+        if constexpr (batch_value_reads && value_batch_size == 4) {
+          // Issue the four independent reads before consuming any fragment.
+#pragma unroll
+          for (int dc = 0; dc < 4; ++dc) {
+            asm volatile("ds_read_m32x16_b16_alt %0, %1 offset:%2"
+                         : "=v"(staged_values[dc])
+                         : "v"((unsigned)(size_t)value_lds_base(dc)), "n"(value_lds_offset(dc) * 2)
+                         : "memory");
+          }
+        }
+#pragma unroll
+        for (int dc = 0; dc < 4; ++dc) {
+          VWords v;
+          if constexpr (batch_value_reads) {
+            if constexpr (value_batch_size == 2) {
+              if (dc % 2 == 0) {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                  const int plane = dc + k;
+                  asm volatile("ds_read_m32x16_b16_alt %0, %1 offset:%2"
+                               : "=v"(staged_values[k])
+                               : "v"((unsigned)(size_t)value_lds_base(plane)), "n"(value_lds_offset(plane) * 2)
+                               : "memory");
+                }
+              }
+            }
+            v = staged_values[dc % value_batch_size];
+            asm volatile("s_waitcnt lgkmcnt(%1)" : "+v"(v)
+                         : "n"(value_batch_size - 1 - dc % value_batch_size) : "memory");
+          } else {
+            auto vp = value_lds_base(dc);
+            const int offset = value_lds_offset(dc);
+            const auto fragments = (FwdSchedule == 9 || NarrowPvBatch || FwdSchedule == 12) ? read_pv_offset(vp, offset)
+                : __builtin_amdgcn_ds_read_m32x16f16_alt(vp + offset, 0);
+            v = __builtin_bit_cast(VWords, fragments);
+          }
+          BR b0, b1;
+          *(unsigned long long *)&b0.x[0] = ((unsigned long long *)&v)[0];
+          *(unsigned long long *)&b1.x[0] = ((unsigned long long *)&v)[1];
+#if FTRAIN_DSA_SUPPORTED_DEVICE
+          if constexpr(D==576 && PARTIAL_HEADS && NT==128) {
+            if(j%4==0) {
+              // Each value-column fragment is rescaled exactly once, immediately
+              // before its first key-block contribution. Same packed FP32 MUL,
+              // same per-accumulator MMAC order; only independent work moves.
+#pragma unroll
+              for(int part=0;part<2;part++) {
+#pragma unroll
+                for(int z=0;z<4;z+=2) {
+                  float2 x={acc[(j/4)*8+dc*2+part].x[z],acc[(j/4)*8+dc*2+part].x[z+1]};
+                  float2 c={corr,corr},result;
+                  asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(x), "v"(c));
+                  acc[(j/4)*8+dc*2+part].x[z]=result.x;
+                  acc[(j/4)*8+dc*2+part].x[z+1]=result.y;
+                }
+              }
+            }
+          }
+#endif
+#if defined(__gfx938__)
+          if constexpr(!PARTIAL_HEADS && NT==256 && ((!FLASH_FAST && D==576 && !MASK16) || (D==512 && MASK16))) {
+          pv_mmac_lit(acc[(j / 4) * 8 + dc * 2], pa[j % 4], b0,
+                      acc[(j / 4) * 8 + dc * 2]);
+          pv_mmac_lit(acc[(j / 4) * 8 + dc * 2 + 1], pa[j % 4], b1,
+                      acc[(j / 4) * 8 + dc * 2 + 1]);
+          } else {
+#endif
+          du_mma_sync(acc[(j / 4) * 8 + dc * 2], pa[j % 4], b0,
+                      acc[(j / 4) * 8 + dc * 2]);
+          du_mma_sync(acc[(j / 4) * 8 + dc * 2 + 1], pa[j % 4], b1,
+                      acc[(j / 4) * 8 + dc * 2 + 1]);
+#if defined(__gfx938__)
+          }
+#endif
+        }
+      }
+    }
+    bar();
+  }
+  const unsigned score_nan = ((selected_nan_heads >> r) & 1u) |
+      (((selected_nan_heads >> (16 + r)) & 1u) << 1);
+  if constexpr (PARTIAL_HEADS) { if (h >= H) return; }
+  {
+    float sk = sink ? sink[h] : -INFINITY, factor = 0;
+    const bool legacy_nan_lse = LegacyPartial && (legacy_nan || m == INFINITY);
+    constexpr bool nan_positive_sink =
+#if defined(__gfx938__)
+        track_special_scores && !LegacyPartial;
+#else
+        track_special_scores;
+#endif
+    if (legacy_nan_lse || isnan(sk) || isnan(l) || (nan_positive_sink && sk == INFINITY))
+      factor = track_special_scores && K == 0 ? 0.f : NAN;
+    else if (sk != INFINITY && l > 0) {
+      float mm = fmaxf(m, sk), c = hip_dsa_numeric::softmax_exp(m - mm);
+      factor = c / (l * c + ((sk > -INFINITY) ? hip_dsa_numeric::softmax_exp(sk - mm) : 0.f) + 1e-30f);
+    }
+// Exchange already-rounded BF16 pairs across the four lanes of each head.
+    // This gives each lane eight adjacent outputs for one aligned 128-bit store.
+#pragma unroll
+    for(int j=0;j<16;j++) {
+      unsigned v[4], x[4], y[4];
+#if defined(__gfx938__) && __clang_major__ >= 22
+      if constexpr (ShuffleKeyRowOffset) {
+        // Multiply within each existing FP32 accumulator tuple. Order factor first, as in the scalar epilogue. The BF16
+        // conversion still pairs the same even and odd output columns.
+        const mla_f2 factors = {factor, factor};
+#pragma unroll
+        for (int z = 0; z < 4; z += 2) {
+          const auto even = mla_pk_mul(factors, (mla_f2){acc[2 * j].x[z], acc[2 * j].x[z + 1]});
+          const auto odd = mla_pk_mul(factors, (mla_f2){acc[2 * j + 1].x[z], acc[2 * j + 1].x[z + 1]});
+          v[z] = hip_dsa_numeric::bf16_pair(even[0], odd[0]);
+          v[z + 1] = hip_dsa_numeric::bf16_pair(even[1], odd[1]);
+        }
+      } else
+#endif
+      {
+#pragma unroll
+        for (int z = 0; z < 4; ++z)
+          v[z] = hip_dsa_numeric::bf16_pair(acc[2 * j].x[z] * factor, acc[2 * j + 1].x[z] * factor);
+      }
+#if defined(__gfx938__)
+      if constexpr(!PARTIAL_HEADS && NT==256 && ((!FLASH_FAST && D==576 && !MASK16) || (D==512 && MASK16))) {
+        // LIT already gives each lane the four adjacent even/odd pairs.
+#pragma unroll
+        for(int z=0;z<4;z++) y[z]=v[z];
+      } else {
+#endif
+#pragma unroll
+      for(int z=0;z<4;z++) {const unsigned peer=__shfl_xor(v[z^1],16);x[z]=((g^z)&1)?peer:v[z];}
+#pragma unroll
+      for(int z=0;z<4;z++) {const unsigned peer=__shfl_xor(x[z^2],32);y[z]=((g^z)&2)?peer:x[z];}
+#if defined(__gfx938__)
+      }
+#endif
+      using Store=unsigned __attribute__((ext_vector_type(4)));
+      __builtin_nontemporal_store((Store){y[0],y[1],y[2],y[3]},(Store*)(out+((size_t)t*H+h)*512+j*32+g*8));
+    }
+    if (g == 0) {
+      if constexpr (track_special_scores) {
+        if (mx)
+          mx[(size_t)t * H + h] = (score_nan&1u)?NAN:m;
+        lse[(size_t)t * H + h] = (legacy_nan_lse || (score_nan & 1u)) ? NAN :
+            (m==INFINITY?INFINITY:(isnan(l)?NAN:(l>0?m+logf(l):-INFINITY)));
+        if (TrackIndexerLse && li) {
+          float a = il > 0 ? mi + logf(il) : -INFINITY;
+          if(score_nan&2u)a=NAN;
+          else if(mi==INFINITY)a=INFINITY;
+          const float b=fmaxf(a,sk);
+          li[(size_t)t * H + h] =
+              (isnan(sk)||isnan(a))?NAN:
+              (b==-INFINITY?-INFINITY:
+               (isinf(b)?((a==INFINITY && sk==INFINITY)?NAN:b):
+                b+logf(hip_dsa_numeric::softmax_exp(a-b)+hip_dsa_numeric::softmax_exp(sk-b))));
+        }
+      } else {
+        if (mx)
+          mx[(size_t)t * H + h] = m;
+        lse[(size_t)t * H + h] =
+            isnan(l) ? NAN : (l > 0 ? m + logf(l) : -INFINITY);
+        if (TrackIndexerLse && li) {
+          float a = il > 0 ? mi + logf(il) : -INFINITY, b = fmaxf(a, sk);
+          li[(size_t)t * H + h] =
+              isnan(sk)
+                  ? NAN
+                  : (b == -INFINITY
+                         ? -INFINITY
+                         : (isinf(b) ? b : b + logf(hip_dsa_numeric::softmax_exp(a - b) + hip_dsa_numeric::softmax_exp(sk - b))));
+        }
+      }
+    }
+  }
 }
+#undef DSA_BOUNDED_EXP_PAIR
 
 // Physical K=160 ends in 32 slots. Keep the existing 64-key kernel above
 // untouched for other shapes. Peeling the final tile avoids loop-merge
@@ -2849,17 +3487,34 @@ __global__ void forward_check_finite_flags(const uint16_t* kv,int* flags,int n,f
 }
 // Plain physical-H64 D576 specialization. Numerical reuse requires a
 // per-query exact positive-zero/sink proof and finite KV/scale flags.
-template<bool QK_ZERO,bool PV_COPY>
+#if defined(__gfx938__) && __clang_major__ >= 22
+#define DSA_BOUNDED_EXP_PAIR mla_bounded_exp_pair<PairedPV>
+#else
+#define DSA_BOUNDED_EXP_PAIR mla_exp_pair
+#endif
+template<bool QK_ZERO, bool PV_COPY, bool PairedPV = false>
 __global__ __launch_bounds__(256,1) void h64_duplicate576(
  const bf* q,const bf* kv,const float* sink,const int* idx,const int* lens,
  bf* out,float* lse,int T,int S,int K,float scale,int* flags) {
  constexpr int D=576,H=64;
 
-  const int t = blockIdx.x, hb = 0, lane = threadIdx.x & 63,
+#if defined(__gfx938__) && __clang_major__ >= 22
+  // Start the trailing queries first on the fixed long-context PairedPV shape.
+  const int t = PairedPV ? T - 1 - (int)blockIdx.x : (int)blockIdx.x;
+#else
+  const int t = blockIdx.x;
+#endif
+  const int hb = 0, lane = threadIdx.x & 63,
             w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), r = lane & 15,
             g = lane >> 4, h = hb + w * 16 + r;
   const int valid = lens ? max(0, min(K, lens[t])) : K;
-  __shared__ __align__(16) bf sm[8192+2048];   // 4 slots: three loads ahead, one barrier per consumer
+#if defined(__gfx938__) && __clang_major__ >= 22
+  // Keep the PairedPV corrections outside the two value staging slots.
+  constexpr int correction_elements = PairedPV ? 64 * sizeof(float) / sizeof(bf) : 0;
+#else
+  constexpr int correction_elements = 0;
+#endif
+  __shared__ __align__(16) bf sm[8192 + 2048 + correction_elements];
   const unsigned long long ka = (unsigned long long)kv;
   const Desc kd = {(int)ka, (int)((ka >> 32) | 0x40000000u), (int)0x80000000u,
                    0x00020000};
@@ -2868,6 +3523,14 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
     bits=__builtin_amdgcn_ds_swizzle(bits,0x401F);
     return __builtin_bit_cast(decltype(value),bits);
   };
+#if defined(__gfx938__) && __clang_major__ >= 22
+  auto lane_position = []() {
+    unsigned result;
+    asm volatile("v_mbcnt_lo_u32_b32 %0, -1, 0\n\t"
+                 "v_mbcnt_hi_u32_b32 %0, -1, %0" : "=&v"(result));
+    return result;
+  };
+#endif
   AF qf[(D-32)/16];
   // Adjacent NN32 Q fragments occupy one aligned 16-byte vector.
   // Load the pair together; preserve every BF16 bit and the MMAC order.
@@ -2926,15 +3589,38 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
     // Keep future index load before the three original K-ring preloads.
     asm volatile("" ::: "memory");
     if (!__builtin_amdgcn_readfirstlane(__any(tile_key >= 0 && tile_key < S))) continue;
-    const int flat = lane * 8, unsw = flat ^ ((flat >> 6 & 7) << 3),
+    int gather_lane = lane;
+#if defined(__gfx938__) && __clang_major__ >= 22
+    if constexpr (PairedPV) gather_lane = lane_position();
+#endif
+    const int flat = gather_lane * 8, unsw = flat ^ ((flat >> 6 & 7) << 3),
               row = w * 16 + unsw / 32, col = unsw % 32;
     // Every lane already holds one of this query's 64 tile indices.
     // Reuse it for K, score masking and V; invalid and tail slots remain -1.
     int key = __shfl(tile_key, row);
+#if defined(__gfx938__) && __clang_major__ >= 22
+    const unsigned key_base = (unsigned)key < (unsigned)S
+        ? (unsigned)key * (D * 2u) + col * 2u : 0x80000000u;
+#endif
     auto fetchk = [&](int j) {
-      int off = (key >= 0 && key < S) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
-      ld(kd, off, sm + (j % 4) * 2048 + w * 512);
-
+      bf* dst = sm + (j % 4) * 2048 + w * 512;
+#if defined(__gfx938__) && __clang_major__ >= 22
+      if constexpr (PairedPV) {
+        // Each ring turn has a common vector base. The destination is
+        // compensated for the same immediate added by the gfx938 MLS.
+        const unsigned offset = key_base + (j / 4) * 256u;
+        const unsigned immediate = (j % 4) * 64u;
+        const unsigned destination = (unsigned)(size_t)dst - immediate;
+        asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\t"
+                     "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
+                     :: "v"(offset), "s"(destination), "s"(kd), "n"(immediate)
+                     : "m0", "memory");
+      } else
+#endif
+      {
+        const int off = (key >= 0 && key < S) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
+        ld(kd, off, dst);
+      }
     };
     CF sc[4];
 #pragma unroll
@@ -2953,7 +3639,7 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
       const int rem = D / 32 - 1 - j;
       waitn(min(2,rem));
       if (j + 3 < D / 32)
-        fetchk(j + 3); // The prefetch slot is free after the preceding barrier.
+        fetchk(j + 3); // Slot j+3 is free after the preceding barrier.
       // The LDS swizzle only uses bits 6..8 of the element index, and every
       // k step adds 512 elements (a multiple of 64), so the swizzle result is
       // identical for all k. Hoist one per-lane base address and let the k
@@ -2964,14 +3650,33 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
       if(!QK_ZERO || !duplicate || w<2) {
         AF qtail0,qtail1;
         if(j==D/32-1){
-          const QVec tail=((const QVec*)(sm+8192))[threadIdx.x];
+          int query_lane = threadIdx.x;
+#if defined(__gfx938__) && __clang_major__ >= 22
+          if constexpr (PairedPV) query_lane = w * 64 + lane_position();
+#endif
+          const QVec tail=((const QVec*)(sm+8192))[query_lane];
           *(unsigned long long*)&qtail0.x[0]=((const unsigned long long*)&tail)[0];
           *(unsigned long long*)&qtail1.x[0]=((const unsigned long long*)&tail)[1];
         }
+#if defined(__gfx938__) && __clang_major__ >= 22
+      QVec staged_keys[4];
+      const unsigned key_address = (unsigned)(size_t)(sm + kbase);
 #pragma unroll
-      for (int k = 0; k < 4; k++) {
-        using U4 = unsigned int __attribute__((ext_vector_type(4)));
-        U4 v = *(const U4 *)(sm + (j % 4) * 2048 + kbase + 512 * k);
+      for (int k = 0; k < 4; ++k) {
+        asm volatile("ds_read_b128 %0, %1 offset:%2"
+                     : "=v"(staged_keys[k])
+                     : "v"(key_address), "n"(((j % 4) * 2048 + 512 * k) * 2)
+                     : "memory");
+      }
+#endif
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+        QVec v = staged_keys[k];
+        asm volatile("s_waitcnt lgkmcnt(%1)" : "+v"(v) : "n"(3 - k) : "memory");
+#else
+        QVec v = *(const QVec *)(sm + (j % 4) * 2048 + kbase + 512 * k);
+#endif
         BC b0, b1;
         *(unsigned long long *)&b0.x[0] = ((unsigned long long *)&v)[0];
         *(unsigned long long *)&b1.x[0] = ((unsigned long long *)&v)[1];
@@ -2988,37 +3693,146 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
 
     bar();
     float nm = m;
+#if defined(__gfx938__) && __clang_major__ >= 22
+    // Keep the ballot local to score masking so that its scalar registers
+    // are available for scheduling the QK ring.
+    asm volatile("" : "+v"(tile_key) :: "memory");
+    const unsigned long long valid_slots = __ballot((unsigned)tile_key < (unsigned)S);
+#endif
 #pragma unroll
     for (int k = 0; k < 4; k++) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+      // Each lane's four score slots are four bits apart in this 16-key group.
+      const unsigned group_slots = (unsigned)(valid_slots >> (16 * k)) >> g;
+#endif
 #pragma unroll
       for (int z = 0; z < 4; z++) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+        const bool slot_valid = (group_slots >> (4 * z)) & 1u;
+#else
         const int ix = __shfl(tile_key, k * 16 + g + 4 * z);
         const bool slot_valid = ix >= 0 && ix < S;
+#endif
         sc[k].x[z] = slot_valid ? sc[k].x[z] * scale : -INFINITY;
-        row_nan_lanes|=__ballot(isnan(sc[k].x[z]));
+#if defined(__gfx938__) && __clang_major__ >= 22
+        if constexpr (PairedPV) {
+          if (z & 1) {
+            // An unordered comparison detects NaN in either masked score.
+            row_nan_lanes |= __ballot(__builtin_isunordered(sc[k].x[z - 1], sc[k].x[z]));
+          }
+        } else
+#endif
+        {
+          row_nan_lanes |= __ballot(isnan(sc[k].x[z]));
+        }
         nm = fmaxf(nm, sc[k].x[z]);
       }
     }
+#if defined(__gfx938__) && __clang_major__ >= 22
+    // All 64 lanes participate in each of these fixed cross-half swaps.
+    int cross_half_address = 0;
+    if constexpr (PairedPV) cross_half_address = (lane_position() ^ 32) * sizeof(int);
+#endif
+    auto swap32 = [&](auto value) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+      if constexpr (PairedPV) {
+        const int bits = __builtin_bit_cast(int, value);
+        return __builtin_bit_cast(decltype(value), __builtin_amdgcn_ds_bpermute(cross_half_address, bits));
+      }
+#endif
+      return __shfl_xor(value, 32);
+    };
     nm = fmaxf(nm, swap16(nm));
-    nm = fmaxf(nm, __shfl_xor(nm, 32));
+    nm = fmaxf(nm, swap32(nm));
     float corr = l > 0 ? hip_dsa_numeric::softmax_exp(m - nm) : 0, sum = 0;
     // Transpose the 4x4 probability fragment within each head's four lanes.
     // This removes the shared-memory round trip and its two CTA barriers.
     AF pa[4];
+#if defined(__gfx938__) && __clang_major__ >= 22
+    unsigned probability_selector;
+    float probability_shift;
+    if constexpr (PairedPV) {
+      // A -Inf maximum means scores are -Inf or NaN. Subtract zero
+      // so -Inf scores still yield the exact zero probability.
+      probability_shift = nm == -INFINITY ? 0.f : nm;
+      // Select adjacent BF16 keys from the two XOR16 peers in key order.
+      asm volatile("v_bfe_i32 %0, %1, 4, 1\n\t"
+                   "v_and_b32_e32 %0, 0x06060606, %0\n\t"
+                   "v_xor_b32_e32 %0, 0x05040100, %0"
+                   : "=v"(probability_selector) : "v"(lane));
+    }
+#endif
 #pragma unroll
     for (int k = 0; k < 4; k++) {
       unsigned short eb[4];
+#if defined(__gfx938__) && __clang_major__ >= 22
+      unsigned packed_prob[2];
+#endif
       // nm includes every score and the prior running maximum. Thus each
       // difference is nonpositive or NaN, including infinite-score inputs.
       // Pair independent FP32 exp arithmetic; keep the original sum order.
       #pragma unroll
       for (int z=0;z<4;z+=2) {
-        const mla_f2 ex=mla_exp_pair((mla_f2){sc[k].x[z]-nm,sc[k].x[z+1]-nm});
-        const float e0=sc[k].x[z]==-INFINITY?0.f:ex[0];
-        const float e1=sc[k].x[z+1]==-INFINITY?0.f:ex[1];
+#if defined(__gfx938__)
+        // ExistingcompletezeroQ/finiteKV-scaleproof: validupper score-nm
+        // is signedzero and exactexp=1. Original-invalidscore maskstaysbelow.
+        mla_f2 ex;
+#if __clang_major__ >= 22
+        if constexpr (PairedPV) {
+          // Raise the native exp2 input by 32. The intermediate stays
+          // normal whenever the final FP32 result can be nonzero.
+          const float log2_e = __uint_as_float(0x3fb8aa3bu);
+          const mla_f2 delta = {sc[k].x[z] - probability_shift,
+                                sc[k].x[z + 1] - probability_shift};
+          const mla_f2 scaled = mla_pk_fma(delta, (mla_f2){log2_e, log2_e},
+                                          (mla_f2){32.f, 32.f});
+          const mla_f2 native_exp = {__builtin_amdgcn_exp2f(scaled[0]),
+                                     __builtin_amdgcn_exp2f(scaled[1])};
+          ex = mla_pk_mul(native_exp, (mla_f2){0x1p-32f, 0x1p-32f});
+          // In a zero-Q wave, the exact ±0 delta produces 1 via exp2(32).
+        } else
+#endif
+        {
+          ex = (QK_ZERO && duplicate && w >= 2)
+              ? (mla_f2){1.f, 1.f}
+              : DSA_BOUNDED_EXP_PAIR((mla_f2){sc[k].x[z] - nm, sc[k].x[z + 1] - nm});
+        }
+#else
+        const mla_f2 ex=DSA_BOUNDED_EXP_PAIR((mla_f2){sc[k].x[z]-nm,sc[k].x[z+1]-nm});
+#endif
+        float e0 = ex[0], e1 = ex[1];
+#if defined(__gfx938__) && __clang_major__ >= 22
+        if constexpr (!PairedPV)
+#endif
+        {
+          e0 = sc[k].x[z] == -INFINITY ? 0.f : e0;
+          e1 = sc[k].x[z + 1] == -INFINITY ? 0.f : e1;
+        }
         sum+=e0;sum+=e1;
-        eb[z]=bf16_rne_bits(e0);eb[z+1]=bf16_rne_bits(e1);
+#if defined(__gfx938__) && __clang_major__ >= 22
+        if constexpr (PairedPV) {
+          packed_prob[z / 2] = hip_dsa_numeric::bf16_pair(e0, e1);
+        } else
+#endif
+        {
+          eb[z] = bf16_rne_bits(e0);
+          eb[z + 1] = bf16_rne_bits(e1);
+        }
       }
+#if defined(__gfx938__) && __clang_major__ >= 22
+      if constexpr (PairedPV) {
+        const unsigned a = packed_prob[0], b = packed_prob[1];
+        const unsigned lo = __builtin_amdgcn_perm(swap16(a), a, probability_selector);
+        const unsigned hi = __builtin_amdgcn_perm(swap16(b), b, probability_selector);
+        // Publish the packed probabilities in the existing PV lane order.
+        const int probability_element = k * 1024 + w * 256 +
+                                        (g & 1) * 64 + r * 4 + (g >> 1) * 2;
+        const unsigned address = (unsigned)(size_t)(sm + probability_element);
+        asm volatile("ds_write2_b32 %0, %1, %2 offset0:0 offset1:64"
+                     :: "v"(address), "v"(lo), "v"(hi) : "memory");
+        continue;
+      }
+#endif
       unsigned a = unsigned(eb[0]) | (unsigned(eb[1]) << 16);
       unsigned b = unsigned(eb[2]) | (unsigned(eb[3]) << 16);
       unsigned ap = swap16(a), bp = swap16(b);
@@ -3026,7 +3840,7 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
           (g & 1) ? (ap >> 16) | (a & 0xffff0000u) : (a & 0xffffu) | (ap << 16);
       unsigned hi =
           (g & 1) ? (bp >> 16) | (b & 0xffff0000u) : (b & 0xffffu) | (bp << 16);
-      unsigned other = __shfl_xor((g & 2) ? lo : hi, 32);
+      unsigned other = swap32((g & 2) ? lo : hi);
       if (g & 2)
         lo = other;
       else
@@ -3035,9 +3849,124 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
       ((unsigned *)&pa[k].x[0])[1] = hi;
     }
     sum += swap16(sum);
-    sum += __shfl_xor(sum, 32);
+    sum += swap32(sum);
     l = l * corr + sum;
     m = nm;
+#if defined(__gfx938__) && __clang_major__ >= 22
+  if constexpr (PairedPV) {
+      // Each 128-column PV wave reads all four head groups for one key group.
+      const auto* probabilities = reinterpret_cast<const unsigned long long*>(sm);
+      auto* corrections = reinterpret_cast<float*>(sm + 8192 + 2048);
+      if (g == 0) {
+        // This branch only contains lanes 0 through 15.
+        unsigned correction_lane;
+        asm volatile("v_mbcnt_lo_u32_b32 %0, -1, 0" : "=v"(correction_lane));
+        corrections[w * 16 + correction_lane] = corr;
+      }
+      bar();
+
+      unsigned value_offset[4];
+      const unsigned lane_column_bytes = (w * 128 + lane % 4 * 8) * 2u;
+#pragma unroll
+      for (int key_group = 0; key_group < 4; ++key_group) {
+        const unsigned value_key = __shfl(tile_key, key_group * 16 + lane / 4);
+        // The descriptor has a 2 GiB bound. The invalid base stays out of
+        // bounds after adding any of the four nonnegative column immediates.
+        const unsigned byte_offset = value_key * (D * 2u) + lane_column_bytes;
+        value_offset[key_group] = value_key < (unsigned)S ? byte_offset : 0x80000000u;
+      }
+      auto fetch_value = [&](int step) {
+        const unsigned destination = (unsigned)(size_t)(sm + 4096 + (step % 2) * 2048 + w * 512);
+        const unsigned offset = value_offset[step / 4];
+        // gfx938 adds the instruction offset to the destination as well.
+        const unsigned column_bytes = (step % 4) * 64u;
+        asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\t"
+                     "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
+                     :: "v"(offset), "s"(destination - column_bytes), "s"(kd), "n"(column_bytes)
+                     : "m0", "memory");
+      };
+      fetch_value(0);
+      fetch_value(1);
+      float head_corr[4];
+#pragma unroll
+      for (int head_group = 0; head_group < 4; ++head_group)
+        head_corr[head_group] = corrections[head_group * 16 + r];
+#pragma unroll
+      for (int head_group = 0; head_group < 4; ++head_group) {
+#pragma unroll
+        for (int fragment = 0; fragment < 8; ++fragment) {
+          auto& output = acc[head_group * 8 + fragment];
+#pragma unroll
+          for (int element = 0; element < 4; element += 2) {
+            const float2 pair = {output.x[element], output.x[element + 1]};
+            const float2 correction = {head_corr[head_group], head_corr[head_group]};
+            float2 product;
+            asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(product) : "v"(pair), "v"(correction));
+            output.x[element] = product.x;
+            output.x[element + 1] = product.y;
+          }
+        }
+      }
+#pragma unroll
+      for (int key_group = 0; key_group < 4; ++key_group) {
+        AF head_probability[4];
+#pragma unroll
+        for (int head_group = 0; head_group < 4; ++head_group) {
+          const auto bits = probabilities[key_group * 256 + head_group * 64 + lane];
+          __builtin_memcpy(head_probability[head_group].x, &bits, sizeof(bits));
+        }
+        const auto value_address = [&](int step) {
+          return (unsigned)(size_t)(sm + 4096 + (step % 2) * 2048 + w * 512 + lane * 8);
+        };
+        QVec words;
+        asm volatile("s_waitcnt vmcnt(1)\n\t"
+                     "ds_read_m32x16_b16_alt %0, %1"
+                     : "=v"(words) : "v"(value_address(0)) : "memory");
+#pragma unroll
+        for (int column = 0; column < 4; ++column) {
+          const int step = key_group * 4 + column;
+          asm volatile("s_waitcnt lgkmcnt(0)" : "+v"(words) :: "memory");
+          if (step + 2 < 16) fetch_value(step + 2);
+
+          using Half = unsigned int __attribute__((ext_vector_type(2)));
+          BR first;
+          Half second_words;
+          __builtin_memcpy(first.x, &words, sizeof(second_words));
+          __builtin_memcpy(&second_words, reinterpret_cast<const char*>(&words) + sizeof(second_words),
+                           sizeof(second_words));
+#pragma unroll
+          for (int head_group = 0; head_group < 4; ++head_group) {
+            auto& left = acc[head_group * 8 + column * 2];
+            du_mma_sync(left, head_probability[head_group], first, left);
+          }
+          if (column + 1 < 4) {
+            // Read the next matrix fragment after the left MMACs. The right
+            // MMACs can issue while its LDS read is outstanding.
+            QVec next;
+            asm volatile("s_waitcnt vmcnt(%3)\n\t"
+                         "ds_read_m32x16_b16_alt %0, %2"
+                         : "=&v"(next), "+v"(second_words)
+                         : "v"(value_address(step + 1)), "n"(step + 2 < 16 ? 1 : 0),
+                           "v"(acc[column * 2].x[0]), "v"(acc[8 + column * 2].x[0]),
+                           "v"(acc[16 + column * 2].x[0]), "v"(acc[24 + column * 2].x[0])
+                         : "memory");
+            words = next;
+          }
+          BR second;
+          __builtin_memcpy(second.x, &second_words, sizeof(second_words));
+#pragma unroll
+          for (int head_group = 0; head_group < 4; ++head_group) {
+            auto& right = acc[head_group * 8 + column * 2 + 1];
+            du_mma_sync(right, head_probability[head_group], second, right);
+          }
+          asm volatile("" :: "v"(acc[column * 2 + 1].x[0]), "v"(acc[8 + column * 2 + 1].x[0]),
+                             "v"(acc[16 + column * 2 + 1].x[0]), "v"(acc[24 + column * 2 + 1].x[0])
+                       : "memory");
+        }
+      }
+  } else
+#endif
+  {
 #if !defined(__gfx938__)
 #pragma unroll
     // Packed FP32 multiplies preserve independent per-element rounding.
@@ -3105,12 +4034,32 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
       // Keep V address lifetimes within this pipeline stage.
       int vl = lane;
       asm volatile("" : "+v"(vl));
+#if defined(__gfx938__) && __clang_major__ >= 22
+      constexpr int value_batch_size = 2;
+      QVec staged_values[value_batch_size];
+      const unsigned value_address = (unsigned)(size_t)(sm + vl * 8);
+#endif
 #pragma unroll
-      for (int dc = 0; dc < 4; dc++) {
+      for (int dc = 0; dc < 4; ++dc) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+        if (dc % value_batch_size == 0) {
+#pragma unroll
+          for (int k = 0; k < value_batch_size; ++k) {
+            asm volatile("ds_read_m32x16_b16_alt %0, %1 offset:%2"
+                         : "=v"(staged_values[k])
+                         : "v"(value_address), "n"(((j % 4) * 2048 + (dc + k) * 512) * 2)
+                         : "memory");
+          }
+        }
+        QVec v = staged_values[dc % value_batch_size];
+        asm volatile("s_waitcnt lgkmcnt(%1)" : "+v"(v)
+                     : "n"(value_batch_size - 1 - dc % value_batch_size) : "memory");
+#else
         auto vp =
             (__attribute__((address_space(3))) __fp16 *)(sm + (j % 4) * 2048 +
                                                          dc * 512 + vl * 8);
         auto v = __builtin_amdgcn_ds_read_m32x16f16_alt(vp, 0);
+#endif
         BR b0, b1;
         *(unsigned long long *)&b0.x[0] = ((unsigned long long *)&v)[0];
         *(unsigned long long *)&b1.x[0] = ((unsigned long long *)&v)[1];
@@ -3121,14 +4070,73 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
       }
       }
     }
+  }
     bar();
   }
+#if defined(__gfx938__) && __clang_major__ >= 22
+  if constexpr (PairedPV) {
+    // Compute softmax normalization in the original head owners and share it
+    // with the four disjoint output-column owners.
+    const float sk = sink ? sink[h] : -INFINITY;
+    float factor = 0.f;
+    if (isnan(sk) || isnan(l)) {
+      factor = NAN;
+    } else if (!(isinf(sk) && sk > 0) && l > 0) {
+      const float mm = fmaxf(m, sk);
+      const float c = hip_dsa_numeric::softmax_exp(m - mm);
+      factor = c / (l * c + ((sk > -INFINITY) ? hip_dsa_numeric::softmax_exp(sk - mm) : 0.f) + 1e-30f);
+    }
+    // The correction slot stays outside the four drained 4 KiB wave slices.
+    auto* factors = reinterpret_cast<float*>(sm + 8192 + 2048);
+    if (g == 0) factors[w * 16 + r] = factor;
+    bar();
+    using Store = unsigned __attribute__((ext_vector_type(4)));
+    using Pair = unsigned __attribute__((ext_vector_type(2)));
+    const unsigned wave_address = (unsigned)(size_t)sm + w * 4096;
+#pragma unroll
+    for (int head_group = 0; head_group < 4; ++head_group) {
+      const int head = head_group * 16 + r;
+      const float output_factor = factors[head];
+#pragma unroll
+      for (int column = 0; column < 4; ++column) {
+        const int fragment = head_group * 8 + 2 * column;
+        Store values;
+#pragma unroll
+        for (int z = 0; z < 4; ++z)
+          values[z] = hip_dsa_numeric::bf16_pair(acc[fragment].x[z] * output_factor,
+                                                 acc[fragment + 1].x[z] * output_factor);
+        const unsigned address = wave_address + column * 1024 + lane * 16;
+        asm volatile("ds_write_b128 %0, %1" :: "v"(address), "v"(values) : "memory");
+      }
+      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+      for (int column = 0; column < 4; ++column) {
+        Pair low, high;
+        const unsigned address = wave_address + column * 1024 + r * 16 + g * 4;
+        asm volatile("ds_read2_b32 %0, %2 offset0:0 offset1:64\n\t"
+                     "ds_read2_b32 %1, %2 offset0:128 offset1:192\n\t"
+                     "s_waitcnt lgkmcnt(0)"
+                     : "=&v"(low), "=v"(high) : "v"(address) : "memory");
+        const Store packed = {low[0], low[1], high[0], high[1]};
+        __builtin_nontemporal_store(packed, (Store*)(out + ((size_t)t * H + head) * 512
+                                                   + w * 128 + column * 32 + g * 8));
+      }
+    }
+  } else
+#endif
+  {
   const bool receiver=PV_COPY && duplicate && w==3;
   if(!receiver) {
     float sk = sink ? sink[h] : -INFINITY, factor = 0;
+#if defined(__gfx936__)
+    if (isnan(sk) || isnan(l) || sk == INFINITY)
+      factor = K > 0 ? NAN : 0.f;
+    else if (l > 0) {
+#else
     if (isnan(sk) || isnan(l))
       factor = NAN;
     else if (!(isinf(sk) && sk > 0) && l > 0) {
+#endif
       float mm = fmaxf(m, sk), c = hip_dsa_numeric::softmax_exp(m - mm);
       factor = c / (l * c + ((sk > -INFINITY) ? hip_dsa_numeric::softmax_exp(sk - mm) : 0.f) + 1e-30f);
     }
@@ -3171,22 +4179,23 @@ __global__ __launch_bounds__(256,1) void h64_duplicate576(
       }
     }
   }
+  }
   unsigned long long head_nan=row_nan_lanes|(row_nan_lanes>>16);
   head_nan|=head_nan>>32;
   if(g==0)lse[(size_t)t*H+h]=((head_nan>>r)&1)?NAN:(m==INFINITY?INFINITY:(isnan(l)?NAN:(l>0?m+logf(l):-INFINITY)));
 }
+#undef DSA_BOUNDED_EXP_PAIR
 
 #else
 __global__ void forward_check_finite_flags(const uint16_t*, int*, int, float) {}
-template<bool QK_ZERO, bool PV_COPY>
+template<bool QK_ZERO, bool PV_COPY, bool PairedPV = false>
 __global__ void h64_duplicate576(const bf*, const bf*, const float*, const int*, const int*, bf*, float*,
                                 int, int, int, float, int*) {}
-template<int TOPK, int STRIDE = TOPK>
+template<int TOPK, int STRIDE = TOPK, bool HoistAddress = false, bool LdsOutputTranspose = false>
 __global__ static void h64_short_two_pass(const bf*, const bf*, const float*, const int*, const int*, bf*, float*,
                                           float*, int, int, float) {}
 
-template<int D, bool MASK16 = false, bool PARTIAL_HEADS = false, int NT = 256, bool BUFFER_Q = false,
-         bool FULL_TILE_SCORES = false, bool REUSE_TAIL = false, bool CoherentK = false, bool PairedV = false, bool GroupedVAndShortQk = false, bool RetainExtraK = false, bool KeepBoundedExp = false>
+template <int D, bool MASK16=false, bool PARTIAL_HEADS=false, int NT=256, bool FLASH_FAST=false, bool KEEP_BOUNDED_EXP=false, bool FULL_TILE_SCORES=false, bool REUSE_TAIL=false, bool CoherentK = false, bool PairedV = false, int FwdSchedule = 0, bool SmallHeadTail = false, bool KCacheSwizzle = true, bool LegacyPartial = false>
 __global__ void h64(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*, float*, int,
                     int, int, int, int, float) {}
 __global__ static void h64_tail160(const bf*, const bf*, const float*, const int*, const int*, bf*, float*, float*,
@@ -3835,7 +4844,18 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
                        (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length, \
                        (hip_dsa_mla64::bf*)out, max_logits, lse, H, T_kv, softmax_scale)
         if constexpr (TOPK == 128) {
-            SHORT_TWO_PASS(128);
+#if __clang_major__ >= 22
+            if (T == 4096 && T_kv == 4096 && H == 64 &&
+                ftrain::sparse_attn_fwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx938"})) {
+                hipLaunchKernelGGL((hip_dsa_mla64::h64_short_two_pass<128, 128, true, true>), dim3(T, 1), 256, 0,
+                                   stream, (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink,
+                                   topk_idxs, topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse,
+                                   H, T_kv, softmax_scale);
+            } else
+#endif
+            {
+                SHORT_TWO_PASS(128);
+            }
         } else {
             SHORT_TWO_PASS(160);
         }
@@ -3858,12 +4878,44 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
                            (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk, indexer_topk,
                            softmax_scale);
     } else if constexpr ((Implementation::kMlaPartial2)) {
-        // Two waves cover the live heads; each also loads half of the
-        // otherwise missing K/V tile, without doing padding MMAC.
-        hipLaunchKernelGGL((hip_dsa_mla64::h64<ND * 16, false, true, 128>), dim3(T, 1), 128, 0, stream,
-                           (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
-                           (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk, indexer_topk,
-                           softmax_scale);
+        const bool dual_arch = ftrain::sparse_attn_fwd::isDeviceArch(
+            ftrain::getCurrentDeviceId(), {"gfx936", "gfx938"});
+        const bool short_keys = topk == 128 || topk == 160 || topk == 640;
+        if constexpr (ND == 32) {
+            if (dual_arch && short_keys) {
+                hipLaunchKernelGGL((hip_dsa_mla64::h64<512, false, true, 128, false, false, false, false,
+                                                           false, false, 0, false, true, true>),
+                                   dim3(T, 1), 128, 0, stream, (const hip_dsa_mla64::bf*)q,
+                                   (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
+                                   (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk,
+                                   indexer_topk, softmax_scale);
+            } else if (dual_arch && H <= 16 && T == 8192 && T_kv == 8192) {
+                hipLaunchKernelGGL((hip_dsa_mla64::h64<512, false, true, 128, false, false, false, false,
+                                                           false, false, 0, true>),
+                                   dim3(T, 1), 128, 0, stream, (const hip_dsa_mla64::bf*)q,
+                                   (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
+                                   (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk,
+                                   indexer_topk, softmax_scale);
+            } else {
+                hipLaunchKernelGGL((hip_dsa_mla64::h64<512, false, true, 128>),
+                                   dim3(T, 1), 128, 0, stream, (const hip_dsa_mla64::bf*)q,
+                                   (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
+                                   (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk,
+                                   indexer_topk, softmax_scale);
+            }
+        } else if (H == 16 && T == 8192 && T_kv == 8192 && topk == 2048 &&
+                   ftrain::sparse_attn_fwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx938"})) {
+            hipLaunchKernelGGL((hip_dsa_mla64::h64<576, false, true, 128, false, false, false, false,
+                                                       false, false, 0, false, false>),
+                               dim3(T, 1), 128, 0, stream, (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv,
+                               attn_sink, topk_idxs, topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse,
+                               lse_indexer, T, H, T_kv, topk, indexer_topk, softmax_scale);
+        } else {
+            hipLaunchKernelGGL((hip_dsa_mla64::h64<576, false, true, 128>), dim3(T, 1), 128, 0, stream,
+                               (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs,
+                               topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv,
+                               topk, indexer_topk, softmax_scale);
+        }
     } else if constexpr ((Implementation::kMlaPartial4)) {
         // Cooperative K/V loads still use four waves; mask only the
         // final head tile instead of allocating external padding.
@@ -3877,30 +4929,53 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
         } else if constexpr ((Implementation::kMlaTail256)) {
             MLA64_TAIL256_RUN();
         } else if constexpr ((Implementation::kMlaMasked)) {
-            int device = 0;
-            hipDeviceProp_t_v2 props{};
-            const bool plain_h64 = H == 64 && topk == 2051 && T == 8192 &&
-                T_kv == 8192 && !lse_indexer;
-            const bool csa4_shape = H == 64 && topk == 1152 && !lse_indexer;
-            const bool gfx938 = (plain_h64 || csa4_shape) &&
-                hipGetDevice(&device) == hipSuccess &&
-                hipGetDeviceProperties_v2(&props, device) == hipSuccess &&
-                std::strncmp(props.gcnArchName, "gfx938", 6) == 0;
-            const bool csa4 = csa4_shape &&
-                (gfx938 || ftrain::sparse_attn_fwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936", "gfx938"}));
-            if (plain_h64 && gfx938) {
-                hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, true, true, false, true, true, true>), dim3(T, 1), 256, 0, stream,
-                                   (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs,
-                                   topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv,
+            const bool gfx938 = ftrain::sparse_attn_fwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx938"});
+            const bool kpool_width = topk == 2048 || topk == 2051;
+            const bool long_kpool = (T == 8192 && T_kv == 8192 && (kpool_width || topk == 2560)) ||
+                                    (T == 8193 && (T_kv == 8192 || T_kv == 8193) && kpool_width);
+            const bool glm_flash_2051 = topk == 2051 && T == 4096 && T_kv == 4096;
+            if (H == 64 && gfx938 && glm_flash_2051 && !lse_indexer) {
+                // Reuse retained K stripes for PV while limiting live V fragments.
+#if __clang_major__ >= 22
+                constexpr int Schedule = 20;
+#else
+                constexpr int Schedule = 13;
+#endif
+                hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, false, true, true,
+                                                           false, true, Schedule, false, false>),
+                                   dim3(T, 1), 256, 0, stream, (const hip_dsa_mla64::bf*)q,
+                                   (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
+                                   (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv,
                                    topk, indexer_topk, softmax_scale);
-            } else if (csa4) {
-                hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, false, false, false, false,
-                                                        false, false, true>), dim3(T, 1), 256, 0, stream,
-                                   (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs,
-                                   topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv,
-                                   topk, indexer_topk, softmax_scale);
-            } else if (H == 64 && (topk == 2048 || topk == 2051 ||
-                            (topk == 640 && indexer_topk == 512))) {
+            } else if (H == 64 && gfx938 && long_kpool && !lse_indexer) {
+                const auto launch_retained = [&](auto schedule) {
+                    constexpr int Schedule = decltype(schedule)::value;
+                    hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, false, true, true,
+                                                               false, true, Schedule, false, false>),
+                                       dim3(T, 1), 256, 0, stream, (const hip_dsa_mla64::bf*)q,
+                                       (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
+                                       (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk,
+                                       indexer_topk, softmax_scale);
+                };
+#if __clang_major__ >= 22
+                if (T == 8192 && T_kv == 8192 && topk == 2051) launch_retained(std::integral_constant<int, 19>{});
+                else
+#endif
+                    launch_retained(std::integral_constant<int, 9>{});
+            } else if (H == 64 && gfx938 && topk == 1152 && !lse_indexer && T == 4096 && T_kv == 5120) {
+                hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, true, true, true,
+                                                           false, true, 12, false, false>),
+                                   dim3(T, 1), 256, 0, stream, (const hip_dsa_mla64::bf*)q,
+                                   (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
+                                   (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk,
+                                   indexer_topk, softmax_scale);
+            } else if (H == 64 && gfx938 && topk == 1152 && !lse_indexer) {
+                hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, true>),
+                                   dim3(T, 1), 256, 0, stream, (const hip_dsa_mla64::bf*)q,
+                                   (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
+                                   (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk,
+                                   indexer_topk, softmax_scale);
+            } else if (H == 64 && kpool_width) {
                 hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true>), dim3(T, 1), 256, 0, stream,
                                    (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs,
                                    topk_length, (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv,
@@ -3915,15 +4990,57 @@ static bool launch_sparse_attn_mla64(hipStream_t stream, const void* q, const vo
             const bool gfx938 = csa2 && hipGetDevice(&device) == hipSuccess &&
                 hipGetDeviceProperties_v2(&props, device) == hipSuccess &&
                 std::strncmp(props.gcnArchName, "gfx938", 6) == 0;
-            if (csa2 && (gfx938 || ftrain::sparse_attn_fwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936", "gfx938"}))) {
+            const bool retained_csa = csa2 && gfx938 &&
+                ((T == 4096 && T_kv == 5120) || (T == 16384 && T_kv == 82048) || (T == 16385 && T_kv == 82116));
+            if (retained_csa) {
+                const auto launch_retained = [&](auto bounded) {
+                    constexpr bool Bounded = decltype(bounded)::value;
+                    constexpr int Schedule = Bounded ? 19 : 12;
+                    hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, Bounded, true, true,
+                                                               false, true, Schedule, false, Bounded>),
+                                       dim3(T, 1), 256, 0, stream, (const hip_dsa_mla64::bf*)q,
+                                       (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
+                                       (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk,
+                                       indexer_topk, softmax_scale);
+                };
+#if __clang_major__ >= 22
+                if (T == 4096 && T_kv == 5120 && !lse_indexer) {
+                    launch_retained(std::true_type{});
+                } else
+#endif
+                {
+                    launch_retained(std::false_type{});
+                }
+            } else if (csa2 && (gfx938 ||
+                               ftrain::sparse_attn_fwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936"}))) {
                 const auto launch_csa2 = [&](auto coherence) {
                     constexpr bool Coherent = decltype(coherence)::value;
-                    hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, false, false, Coherent>), dim3(T, 1), 256, 0, stream,
+                    hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, false, false, false, Coherent>), dim3(T, 1), 256, 0, stream,
                     (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv, attn_sink, topk_idxs, topk_length,
                     (hip_dsa_mla64::bf*)out, max_logits, lse, lse_indexer, T, H, T_kv, topk, indexer_topk, softmax_scale);
                 };
-                if (gfx938 && !lse_indexer && T == 4096 && T_kv == 36992) launch_csa2(std::true_type{});
-                else launch_csa2(std::false_type{});
+                if (gfx938 && !lse_indexer && T == 4096 && (T_kv == 6144 || T_kv == 8192)) {
+                    // D512 shares the K and V tensor. Retain the final K stripes for the PV stage.
+                    const auto launch_retained = [&](auto schedule) {
+                        constexpr int Schedule = decltype(schedule)::value;
+                        hipLaunchKernelGGL((hip_dsa_mla64::h64<512, true, false, 256, true, true, true,
+                                                              true, false, true, Schedule>),
+                                           dim3(T, 1), 256, 0, stream,
+                                           (const hip_dsa_mla64::bf*)q, (const hip_dsa_mla64::bf*)kv,
+                                           attn_sink, topk_idxs, topk_length, (hip_dsa_mla64::bf*)out,
+                                           max_logits, lse, lse_indexer, T, H, T_kv, topk, indexer_topk,
+                                           softmax_scale);
+                    };
+#if __clang_major__ >= 22
+                    launch_retained(std::integral_constant<int, 19>{});
+#else
+                    launch_retained(std::integral_constant<int, 9>{});
+#endif
+                } else if (gfx938 && !lse_indexer && T == 4096 && T_kv == 36992) {
+                    launch_csa2(std::true_type{});
+                } else {
+                    launch_csa2(std::false_type{});
+                }
             } else {
                 MLA64_RUN(512, false);
             }
@@ -3955,9 +5072,20 @@ bool launchBf16SparseAttnFwdDuplicate576(FTrainStream stream, const void* q, con
                                     hipGetErrorString(status));
         }
     }
-    hipLaunchKernelGGL((hip_dsa_mla64::h64_duplicate576<true, true>), dim3(tokens, 1), dim3(256), 0, stream,
-        static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv), sink, indices, lengths,
-        static_cast<hip_dsa_mla64::bf*>(out), lse, tokens, kv_tokens, width, scale, flags);
+#if __clang_major__ >= 22
+    if (tokens == 4096 && kv_tokens == 4096 && width == 2048 && lengths &&
+        sparse_attn_fwd::isDeviceArch(getCurrentDeviceId(), {"gfx938"})) {
+        hipLaunchKernelGGL((hip_dsa_mla64::h64_duplicate576<true, true, true>),
+            dim3(tokens, 1), dim3(256), 0, stream,
+            static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv), sink, indices,
+            lengths, static_cast<hip_dsa_mla64::bf*>(out), lse, tokens, kv_tokens, width, scale, flags);
+    } else
+#endif
+    {
+        hipLaunchKernelGGL((hip_dsa_mla64::h64_duplicate576<true, true>), dim3(tokens, 1), dim3(256), 0, stream,
+            static_cast<const hip_dsa_mla64::bf*>(q), static_cast<const hip_dsa_mla64::bf*>(kv), sink, indices, lengths,
+            static_cast<hip_dsa_mla64::bf*>(out), lse, tokens, kv_tokens, width, scale, flags);
+    }
     {
         const hipError_t status = hipGetLastError();
         if (status != hipSuccess) {
@@ -3970,33 +5098,6 @@ bool launchBf16SparseAttnFwdDuplicate576(FTrainStream stream, const void* q, con
 }  // namespace ftrain
 
 namespace ftrain {
-
-bool launchBf16SparseAttnMlaPrefix(FTrainStream stream, const void* q, const void* kv, const float* sink,
-                                const int* indices, const int* lengths, void* out, float* maximum, float* lse,
-                                float* prefix_lse, int prefix, int T, int H, int D, int S, int K, float scale,
-                                bool four_waves) {
-    if (four_waves) {
-        return launch_sparse_attn_mla64<Bf16SparseAttnFwdMlaPartial4, 36, 0>(
-            stream, q, kv, sink, indices, lengths, out, maximum, lse, prefix_lse, prefix, T, H, D, S, K, scale);
-    }
-    if (H <= 32) {
-        if (D == 512)
-            return launch_sparse_attn_mla64<Bf16SparseAttnFwdMlaPartial2, 32, 0>(
-                stream, q, kv, sink, indices, lengths, out, maximum, lse, prefix_lse, prefix, T, H, D, S, K, scale);
-        return launch_sparse_attn_mla64<Bf16SparseAttnFwdMlaPartial2, 36, 0>(
-            stream, q, kv, sink, indices, lengths, out, maximum, lse, prefix_lse, prefix, T, H, D, S, K, scale);
-    }
-    if (H == 64 && D == 512 && K == 640 && prefix == 512) {
-        return launch_sparse_attn_mla64<Bf16SparseAttnFwdMla64, 32, 0>(
-            stream, q, kv, sink, indices, lengths, out, maximum, lse, prefix_lse, prefix, T, H, D, S, K, scale);
-    }
-    if (D == 576) {
-        return launch_sparse_attn_mla64<Bf16SparseAttnFwdMla64, 36, 0>(
-            stream, q, kv, sink, indices, lengths, out, maximum, lse, prefix_lse, prefix, T, H, D, S, K, scale);
-    }
-    return launch_sparse_attn_mla64<Bf16SparseAttnFwdMlaMasked, 32, 0>(
-        stream, q, kv, sink, indices, lengths, out, maximum, lse, prefix_lse, prefix, T, H, D, S, K, scale);
-}
 
 template<class Implementation, int ND, int TOPK>
 bool launchBf16SparseAttnFwd(FTrainStream stream, const void* q, const void* kv, const float* attn_sink,

@@ -58,6 +58,8 @@ void launchBf16SparseAttnBwdOrdered(
     const int*, const int*, void*, void*, float*, void*, int, int, int, int, int, int, float,
     const Bf16SparseAttnBwdOrderedWorkspace&);
 
+bool bf16SparseAttnBwdUseCp16Wave936(bool low_memory) noexcept;
+
 bool bf16SparseAttnBwdLaunchFits(int width, int columns, int heads, bool fused);
 
 bool bf16SparseAttnBwdSparseAttnFusedSupported();
@@ -70,6 +72,18 @@ void bf16SparseAttnBwdZeroWorkspace(FTrainStream stream, void* memory, std::uint
 using Bf16SparseAttnBwdLaunch = bool (*)(FTrainStream, const void*, const void*, const void*, const void*, const float*,
                                          const float*, const int*, const int*, void*, float*, float*, void*, int*,
                                          void*, int, int, int, int, int, int, float);
+bool launchBf16SparseAttnBwdCsaLowMemory(
+    FTrainStream, const void*, const void*, const void*, const void*, const float*, const float*,
+    const int*, const int*, void*, float*, float*, void*, int*, void*, int, int, int, int, int, int, float);
+
+template<bool LowMemory, bool Gfx938 = false>
+bool launchBf16SparseAttnBwdGlmFlash(FTrainStream, const void*, const void*, const void*, const void*,
+                                       const float*, const float*, const int*, const int*, void*, float*,
+                                       float*, void*, int*, void*, int, int, int, int, int, int, float);
+template<bool LowMemory>
+bool launchBf16SparseAttnBwdGlmFlashH8(FTrainStream, const void*, const void*, const void*, const void*,
+                                     const float*, const float*, const int*, const int*, void*, float*,
+                                     float*, void*, int*, void*, int, int, int, int, int, int, float);
 bool bf16SparseAttnBwdUseGlmTp(int tokens, int heads, int width, int value_width, int keys, int topk, bool has_lengths);
 
 // Fixed launch implementations are defined and instantiated in the HIP translation unit.

@@ -20,6 +20,32 @@ bool supportsArchitecture(const char* name) noexcept;
 bool isDeviceArch(FTrainDeviceId device, std::initializer_list<std::string_view> targets) noexcept;
 }  // namespace sparse_attn_bwd
 
+inline bool sparseAttnBwdCsaLowMemoryShape(std::uint64_t tokens, std::uint64_t heads,
+                                          std::uint64_t head_dim, std::uint64_t value_dim,
+                                          std::uint64_t kv_tokens, std::uint64_t topk) noexcept {
+    return (tokens == 4096 || tokens == 4097 || tokens == 8193) && heads == 64 && head_dim == 512 && value_dim == 512 &&
+           topk == 640 && kv_tokens >= topk && kv_tokens <= (1ULL << 21);
+}
+
+inline bool sparseAttnBwdGlmFlashTpShape(std::uint64_t tokens, std::uint64_t heads,
+                                        std::uint64_t head_dim, std::uint64_t value_dim,
+                                        std::uint64_t kv_tokens, std::uint64_t topk, bool has_lengths) noexcept {
+    return has_lengths && head_dim == 512 && value_dim == 512 && topk == 2051 &&
+           (heads == 8 || heads == 16 || heads == 32) &&
+           (tokens == 4096 || tokens == 8192) && kv_tokens == tokens;
+}
+
+inline bool sparseAttnBwdGlmFlashH8Shape(std::uint64_t tokens, std::uint64_t heads,
+                                        std::uint64_t head_dim, std::uint64_t value_dim,
+                                        std::uint64_t kv_tokens, std::uint64_t topk, bool has_lengths,
+                                        bool low_memory) noexcept {
+    const bool long_shape = tokens == 8192 && kv_tokens == 8192;
+    const bool short_shape = low_memory && (tokens == 4096 || tokens == 4097) &&
+        (kv_tokens == 4096 || kv_tokens == tokens);
+    return has_lengths && heads == 8 && head_dim == 512 && value_dim == 512 && topk == 2051 &&
+           (long_shape || short_shape);
+}
+
 // The wide NoPE schedule uses a 12-bit one-based slot and a 20-bit key tag.
 // Switch before the dense int32 inverse grows beyond two GiB.
 inline bool sparseAttnBwdLongOrderedShape(std::uint64_t tokens, std::uint64_t heads,
@@ -153,6 +179,20 @@ class SparseAttnBwdProblem final {
     bool ordered_backward_ = false;
     bool cached_backward_      = true;
 };
+
+// The gfx938 low-workspace plan can reuse the native inverse owner.
+inline bool sparseAttnBwdCachedGlmFlashTp(const SparseAttnBwdProblem& problem, FTrainDeviceId device) noexcept {
+    if (!problem.usesCachedBackward()) return false;
+    const auto t = problem.getTokens(), h = problem.getHeads(), s = problem.getKvTokens();
+    const auto d = problem.getHeadDim(), v = problem.getValueDim(), k = problem.getSelectionWidth();
+    const bool lengths = problem.getTopkLengthAddress() != nullptr;
+    if (sparseAttnBwdGlmFlashTpShape(t, h, d, v, s, k, lengths) &&
+        sparse_attn_bwd::isDeviceArch(device, {"gfx936"}))
+        return true;
+    return problem.usesLowMemoryWorkspace() && (h == 16 || h == 32) && d == 512 && v == 512 &&
+           s == t && k == 2051 && lengths && (t == 4096 || t == 4097 || t == 8192 || t == 8193) &&
+           sparse_attn_bwd::isDeviceArch(device, {"gfx938"});
+}
 
 }  // namespace ftrain
 

@@ -39,6 +39,14 @@ foreach(route_suffix IN ITEMS "" "_32k")
   list(APPEND ftrain_moe_assembly_sources "${destination_file}")
 endforeach()
 
+# Standalone AMDGPU objects need a device link. AICC's driver adds
+# --hip-link for object inputs, which selects a host link.
+if(CMAKE_HIP_COMPILER_LINKER_ID STREQUAL "LLD")
+  set(ftrain_moe_device_link "${CMAKE_HIP_COMPILER_LINKER}" -shared)
+else()
+  set(ftrain_moe_device_link "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa)
+endif()
+
 set(ftrain_moe_code_objects)
 foreach(assembly_source IN LISTS ftrain_moe_assembly_sources)
   get_filename_component(kernel_name "${assembly_source}" NAME_WE)
@@ -49,7 +57,7 @@ foreach(assembly_source IN LISTS ftrain_moe_assembly_sources)
     BYPRODUCTS "${assembly_object}"
     COMMAND "${CMAKE_HIP_COMPILER}" -x assembler -target amdgcn-amd-amdhsa
             -mcode-object-version=4 -mcpu=gfx936 -c "${assembly_source}" -o "${assembly_object}"
-    COMMAND "${CMAKE_HIP_COMPILER}" -target amdgcn-amd-amdhsa "${assembly_object}" -o "${code_object}"
+    COMMAND ${ftrain_moe_device_link} "${assembly_object}" -o "${code_object}"
     DEPENDS "${assembly_source}"
     VERBATIM)
   list(APPEND ftrain_moe_code_objects "${code_object}")

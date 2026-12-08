@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include "flash_train/error.hpp"
+#include "flash_train/family/indexer_topk_thd/problem.hpp"
 #include "flash_train/primitive/hygon/indexer_topk/fp32_indexer_topk.hpp"
 #include "flash_train/primitive/hygon/indexer_topk_thd/fp32_indexer_topk_thd.hpp"
 
@@ -594,7 +595,15 @@ static __global__ __launch_bounds__(256) void indexer_topk_wide_radix_kernel(
         // guarded load so independent loads can remain in flight together.
         keys[v]       = itk_twiddle(values[v]);
     }
-    __shared__ unsigned hist[4][256];
+    constexpr bool SplitHistogram = VPT == 8 && EMIT_GROUP == 8 && !ORDER_VALUES && !THD;
+    constexpr int Copies = SplitHistogram ? 8 : 4;
+    const int lane_group = SplitHistogram ? tx / 64 * 2 + (tx & 1) : tx / 64;
+    const auto address = [](int copy, unsigned digit) {
+        // Neighboring lanes update different banks when their radix bytes agree.
+        return SplitHistogram ? digit ^ ((copy & 1) << 4) : digit;
+    };
+    __shared__ unsigned hist[Copies][256];
+    __shared__ unsigned wave_totals[4];
     __shared__ unsigned prefix;
     __shared__ int remaining, count;
     __shared__ int bucket_complete;
@@ -616,13 +625,13 @@ static __global__ __launch_bounds__(256) void indexer_topk_wide_radix_kernel(
     unsigned prefix_mask = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
 #pragma unroll
-        for (int w = 0; w < 4; ++w) hist[w][tx] = 0;
+        for (int copy = 0; copy < Copies; ++copy) hist[copy][tx] = 0;
         __syncthreads();
         const unsigned wanted = prefix;
 #pragma unroll
         for (int v = 0; v < VPT; ++v) {
             if (v * 256 + tx < effective_len && (keys[v] & prefix_mask) == wanted)
-                atomicAdd(&hist[tx / 64][(keys[v] >> shift) & 255], 1u);
+                atomicAdd(&hist[lane_group][address(lane_group, (keys[v] >> shift) & 255)], 1u);
         }
         __syncthreads();
         unsigned sum, above;
@@ -641,10 +650,11 @@ static __global__ __launch_bounds__(256) void indexer_topk_wide_radix_kernel(
             }
             above = tx < 255 ? hist[0][tx + 1] : 0;
         } else {
-            const unsigned own = hist[0][tx] + hist[1][tx] + hist[2][tx] + hist[3][tx];
+            unsigned own = 0;
+#pragma unroll
+            for (int copy = 0; copy < Copies; ++copy) own += hist[copy][address(copy, tx)];
             // Exact integer suffix scan: six wave shuffles and four wave totals.
-            // Retire all histogram readers before reusing its first four slots.
-            __syncthreads();
+            if constexpr (!SplitHistogram) __syncthreads();
             sum            = own;
             const int lane = tx & 63, wave = tx >> 6;
 #pragma unroll
@@ -652,11 +662,14 @@ static __global__ __launch_bounds__(256) void indexer_topk_wide_radix_kernel(
                 const unsigned other = __shfl_down(sum, delta, 64);
                 if (lane + delta < 64) sum += other;
             }
-            if (lane == 0) hist[0][wave] = sum;
+            if (lane == 0) {
+                if constexpr (SplitHistogram) wave_totals[wave] = sum;
+                else hist[0][wave] = sum;
+            }
             __syncthreads();
 #pragma unroll
             for (int w = 0; w < 4; w++)
-                if (w > wave) sum += hist[0][w];
+                if (w > wave) sum += SplitHistogram ? wave_totals[w] : hist[0][w];
             above = sum - own;
         }
         const int rank = remaining;
@@ -772,7 +785,7 @@ static __global__ __launch_bounds__(256) void indexer_topk_wide_radix_kernel(
 // Sort the shared value keys and retain original indices so NaN payloads are
 // copied from the input rather than reconstructed from the canonical NaN key.
 #if defined(__HIP_DEVICE_COMPILE__)
-template<int ITEMS, bool MaskNonfinite = false>
+template<int ITEMS, bool MaskNonfinite = false, bool WarpStriped = false, bool BlockedIndices = false>
 __device__ __forceinline__ void topk_ordered_uint_row(const float* input, int* output_indices, float* output_values,
                                                       int row, int n_cols, int effective_len, int top_k, int k_eff,
                                                       char* storage) {
@@ -781,8 +794,9 @@ __device__ __forceinline__ void topk_ordered_uint_row(const float* input, int* o
     int ids[ITEMS];
 #    pragma unroll
     for (int u = 0; u < ITEMS; u++) {
-        const int col       = threadIdx.x * ITEMS + u;
-        const bool valid    = col < effective_len;
+        const int col = WarpStriped ? (threadIdx.x / 64) * 64 * ITEMS + u * 64 + threadIdx.x % 64
+                                   : threadIdx.x * ITEMS + u;
+        const bool valid = col < effective_len;
         if constexpr (MaskNonfinite) {
             keys[u] = valid ? streaming_topk_key(input[(size_t)row * n_cols + col]) : 0u;
         } else {
@@ -790,7 +804,41 @@ __device__ __forceinline__ void topk_ordered_uint_row(const float* input, int* o
         }
         ids[u]              = valid ? col : -1;
     }
-    Sort(*reinterpret_cast<typename Sort::TempStorage*>(storage)).SortDescendingBlockedToStriped(keys, ids);
+    if constexpr (BlockedIndices) {
+        static_assert(!MaskNonfinite && !WarpStriped);
+        constexpr int output_width = 512;
+        Sort(*reinterpret_cast<typename Sort::TempStorage*>(storage)).SortDescending(keys, ids);
+        // Each thread already owns adjacent sorted positions. Write their
+        // indices directly to skip the final LDS transpose.
+        using IndexVector = int __attribute__((ext_vector_type(ITEMS)));
+        const int first = threadIdx.x * ITEMS;
+        auto* const row_indices = output_indices + static_cast<size_t>(row) * output_width;
+        if (first < output_width) {
+            IndexVector packed;
+#pragma unroll
+            for (int u = 0; u < ITEMS; ++u) {
+                packed[u] = first + u < k_eff ? ids[u] : -1;
+            }
+            *reinterpret_cast<IndexVector*>(row_indices + first) = packed;
+        }
+        for (int pos = threadIdx.x + 256 * ITEMS; pos < output_width; pos += 256) {
+            row_indices[pos] = -1;
+        }
+        return;
+    }
+#if __has_include(<rocprim/block/config.hpp>)
+    if constexpr (WarpStriped) {
+        using StripedSort = rocprim::block_radix_sort<unsigned int, 256, ITEMS, int>;
+        static_assert(sizeof(typename StripedSort::storage_type) == sizeof(typename Sort::TempStorage));
+        // The wave-striped input enumerates the same ascending columns
+        // while skipping rocPRIM's initial blocked-to-striped LDS exchange.
+        StripedSort().sort_desc_warp_striped_to_striped(
+            keys, ids, *reinterpret_cast<typename StripedSort::storage_type*>(storage));
+    } else
+#endif
+    {
+        Sort(*reinterpret_cast<typename Sort::TempStorage*>(storage)).SortDescendingBlockedToStriped(keys, ids);
+    }
 #    pragma unroll
     for (int u = 0; u < ITEMS; u++) {
         const int pos = u * 256 + threadIdx.x;
@@ -1093,19 +1141,24 @@ static __global__ __launch_bounds__(256) void indexer_topk_4096_aligned(
     }
 }
 
-static bool topk_4096_vector_input_supported(const float* input) {
-    if ((reinterpret_cast<uintptr_t>(input) & 15u) != 0) return false;
+template<char ArchitectureDigit>
+static bool topk_gfx_supported() {
     static thread_local int cached_device = -1;
-    static thread_local bool gfx938 = false;
+    static thread_local bool supported = false;
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) return false;
     if (device != cached_device) {
         hipDeviceProp_t properties{};
         if (hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
-        gfx938 = strncmp(properties.gcnArchName, "gfx938", 6) == 0;
+        supported = strncmp(properties.gcnArchName, "gfx93", 5) == 0 &&
+                    properties.gcnArchName[5] == ArchitectureDigit;
         cached_device = device;
     }
-    return gfx938;
+    return supported;
+}
+
+static bool topk_4096_vector_input_supported(const float* input) {
+    return (reinterpret_cast<uintptr_t>(input) & 15u) == 0 && topk_gfx_supported<'8'>();
 }
 
 static bool topk_4096_aligned_supported(const float* input, const int* indices) {
@@ -1157,9 +1210,22 @@ static void launch_indexer_topk(hipStream_t stream, const float* input_values, c
         if constexpr (ORDER)
             launch_topk_wide<true, false, CAPACITY>(stream, input_values, seq_lens, nullptr, nullptr, out_indices,
                                                     out_values, n_rows, n_cols, top_k, batch_size, next_n);
-        else
+        else {
+            if constexpr (CAPACITY == 8) {
+                if (!deterministic && !order_values && n_rows == 4096 && top_k == 512 && next_n == 1 &&
+                    (n_cols == 1024 || n_cols == 2048)) {
+                    hipLaunchKernelGGL((indexer_topk_wide_radix_kernel<8, false, false, 8>), dim3(n_rows), 256, 0,
+                                       stream, input_values, seq_lens, nullptr, nullptr, out_indices, out_values,
+                                       n_cols, top_k, batch_size, next_n, 512);
+                    const auto status = hipGetLastError();
+                    if (status != hipSuccess)
+                        throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR, "grouped top-K: %s", hipGetErrorString(status));
+                    return;
+                }
+            }
             launch_topk_wide<false, false, CAPACITY>(stream, input_values, seq_lens, nullptr, nullptr, out_indices,
                                                      out_values, n_rows, n_cols, top_k, batch_size, next_n);
+        }
         return;
     }
     // ---- Bitonic fast path: padded sort length <= 1024 --------------------
@@ -1271,7 +1337,11 @@ __device__ __forceinline__ int ordered_row_exclusive_scan(int value, int* wave_s
     return inclusive - value;
 }
 
-template<int Items, bool MaskNonfinite, int SortItems>
+template<int Items, bool MaskNonfinite, int SortItems
+#if __clang_major__ >= 22
+         , bool SwizzleHistogram = false
+#endif
+         >
 __device__ __forceinline__ void ordered_row_select(const float* input, int* indices, float* values, int length,
                                                    int k, char* storage) {
     const int tid = threadIdx.x;
@@ -1300,13 +1370,29 @@ __device__ __forceinline__ void ordered_row_select(const float* input, int* indi
         __syncthreads();
 #    pragma unroll
         for (int item = 0; item < Items; ++item) {
-            if ((keys[item] & mask) == prefix)
-                atomicAdd(&histogram[2 * wave + (tid & 1)][(keys[item] >> shift) & 255], 1u);
+            if ((keys[item] & mask) == prefix) {
+                const unsigned bin = (keys[item] >> shift) & 255;
+#if __clang_major__ >= 22
+                if constexpr (SwizzleHistogram) {
+                    // Give adjacent lanes different shards and shift every shard's banks.
+                    const unsigned shard = (tid + 2 * wave) & 7;
+                    atomicAdd(&histogram[shard][(bin + 4 * shard) & 255], 1u);
+                } else
+#endif
+                    atomicAdd(&histogram[2 * wave + (tid & 1)][bin], 1u);
+            }
         }
         __syncthreads();
         unsigned bin = 0;
 #    pragma unroll
-        for (int shard = 0; shard < kStreamingHistogramCopies; ++shard) bin += histogram[shard][tid];
+        for (int shard = 0; shard < kStreamingHistogramCopies; ++shard) {
+#if __clang_major__ >= 22
+            if constexpr (SwizzleHistogram)
+                bin += histogram[shard][(tid + 4 * shard) & 255];
+            else
+#endif
+                bin += histogram[shard][tid];
+        }
         unsigned inclusive = bin;
 #    pragma unroll
         for (int delta = 1; delta < 64; delta *= 2) {
@@ -1401,10 +1487,18 @@ __device__ __forceinline__ void ordered_row_select(const float* input, int* indi
 }
 #endif
 
-template<int Items, bool MaskNonfinite, int SortItems, typename Lengths>
+template<int Items, bool MaskNonfinite, int SortItems, typename Lengths, bool WarpStriped = false,
+         bool BlockedIndices = false
+#if __clang_major__ >= 22
+         , bool SwizzleHistogram = false
+#endif
+         >
 __global__ __launch_bounds__(kStreamingThreads) void indexer_topk_ordered_rows(
     const float* input, Lengths lengths, int* indices, float* values, int cols, int k, int batches, int next_n) {
 #if HIP_DSA_SUPPORTED_DEVICE
+#if __clang_major__ >= 22 && defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx936__)
+    if constexpr (SwizzleHistogram) return;
+#endif
     const int row = blockIdx.x;
     const int length = lengths(row, cols, batches, next_n);
     if (length == 0) {
@@ -1417,19 +1511,158 @@ __global__ __launch_bounds__(kStreamingThreads) void indexer_topk_ordered_rows(
     extern __shared__ __align__(16) char storage[];
     const int selected = min(k, length);
     if (length <= 256)
-        topk_ordered_uint_row<1, MaskNonfinite>(input, indices, values, row, cols, length, k, selected, storage);
+        topk_ordered_uint_row<1, MaskNonfinite, false, BlockedIndices>(input, indices, values, row, cols, length, k, selected, storage);
     else if (length <= 512)
-        topk_ordered_uint_row<2, MaskNonfinite>(input, indices, values, row, cols, length, k, selected, storage);
+        topk_ordered_uint_row<2, MaskNonfinite, WarpStriped, BlockedIndices>(input, indices, values, row, cols, length, k, selected, storage);
     else if (length <= 1024)
-        topk_ordered_uint_row<4, MaskNonfinite>(input, indices, values, row, cols, length, k, selected, storage);
+        topk_ordered_uint_row<4, MaskNonfinite, WarpStriped, BlockedIndices>(input, indices, values, row, cols, length, k, selected, storage);
     else if constexpr (Items > 4) {
         if (length <= 2048)
-            topk_ordered_uint_row<8, MaskNonfinite>(input, indices, values, row, cols, length, k, selected, storage);
+            topk_ordered_uint_row<8, MaskNonfinite, WarpStriped, BlockedIndices>(input, indices, values, row, cols, length, k, selected, storage);
         else if constexpr (Items > 8)
-            ordered_row_select<Items, MaskNonfinite, SortItems>(input + static_cast<size_t>(row) * cols,
+            ordered_row_select<Items, MaskNonfinite, SortItems
+#if __clang_major__ >= 22
+                , SwizzleHistogram
+#endif
+                >(input + static_cast<size_t>(row) * cols,
                 indices + static_cast<size_t>(row) * k, values ? values + static_cast<size_t>(row) * k : nullptr,
                 length, k, storage);
     }
+#endif
+}
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
+__device__ __forceinline__ uint64_t topk_thd_exchange(uint64_t value, int lanes) {
+    int low = static_cast<uint32_t>(value);
+    int high = static_cast<uint32_t>(value >> 32);
+    switch (lanes) {
+        case 1:
+            low = __builtin_amdgcn_ds_swizzle(low, 0x041f);
+            high = __builtin_amdgcn_ds_swizzle(high, 0x041f);
+            break;
+        case 2:
+            low = __builtin_amdgcn_ds_swizzle(low, 0x081f);
+            high = __builtin_amdgcn_ds_swizzle(high, 0x081f);
+            break;
+        case 4:
+            low = __builtin_amdgcn_ds_swizzle(low, 0x101f);
+            high = __builtin_amdgcn_ds_swizzle(high, 0x101f);
+            break;
+        case 8:
+            low = __builtin_amdgcn_ds_swizzle(low, 0x201f);
+            high = __builtin_amdgcn_ds_swizzle(high, 0x201f);
+            break;
+        case 16:
+            low = __builtin_amdgcn_ds_swizzle(low, 0x401f);
+            high = __builtin_amdgcn_ds_swizzle(high, 0x401f);
+            break;
+        default:
+            low = __shfl_xor(low, 32);
+            high = __shfl_xor(high, 32);
+            break;
+    }
+    return (static_cast<uint64_t>(static_cast<uint32_t>(high)) << 32) | static_cast<uint32_t>(low);
+}
+
+template<int Items, bool Vectorized>
+__device__ __forceinline__ void topk_thd_wave_sort_row(const float* input, int* indices, float* values,
+                                                       int length, int lane) {
+    using InputVector = float __attribute__((ext_vector_type(Items)));
+    const int first_column = lane * Items;
+    InputVector scores{};
+    if constexpr (Vectorized) {
+        if (first_column < length)
+            scores = reinterpret_cast<const InputVector*>(input)[lane];
+    }
+    uint64_t entries[Items];
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        const int column = first_column + item;
+        entries[item] = 0;
+        if (column < length) {
+            float score;
+            if constexpr (Vectorized)
+                score = scores[item];
+            else
+                score = input[column];
+            entries[item] = (static_cast<uint64_t>(streaming_topk_key(score)) << 32) | unsigned(512 - column);
+        }
+    }
+    // Descending key and inverted column reproduce the stable radix order.
+#pragma unroll
+    for (int span = 2; span <= 64 * Items; span *= 2) {
+#pragma unroll
+        for (int distance = span / 2; distance > 0; distance /= 2) {
+            uint64_t exchanged[Items];
+#pragma unroll
+            for (int item = 0; item < Items; ++item) {
+                const uint64_t other = distance < Items ? entries[item ^ distance]
+                                                        : topk_thd_exchange(entries[item], distance / Items);
+                const int position = lane * Items + item;
+                const bool keep_larger = ((position & span) == 0) == ((position & distance) == 0);
+                exchanged[item] = ((entries[item] > other) == keep_larger) ? entries[item] : other;
+            }
+#pragma unroll
+            for (int item = 0; item < Items; ++item) entries[item] = exchanged[item];
+        }
+    }
+    using IndexVector = int __attribute__((ext_vector_type(Items)));
+    using ValueVector = float __attribute__((ext_vector_type(Items)));
+    IndexVector packed_indices;
+    ValueVector packed_values;
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        const int slot = lane * Items + item;
+        const unsigned bits = ordered_topk_score_bits(static_cast<unsigned>(entries[item] >> 32));
+        const int column = 512 - static_cast<unsigned>(entries[item] & 0xffffffffu);
+        const bool valid = slot < length && (bits & 0x7f800000u) != 0x7f800000u;
+        const int index = valid ? column : -1;
+        const float value = valid ? __uint_as_float(bits) : -INFINITY;
+        if constexpr (Vectorized) {
+            packed_indices[item] = index;
+            packed_values[item] = value;
+        } else {
+            indices[slot] = index;
+            values[slot] = value;
+        }
+    }
+    if constexpr (Vectorized) {
+        reinterpret_cast<IndexVector*>(indices)[lane] = packed_indices;
+        reinterpret_cast<ValueVector*>(values)[lane] = packed_values;
+        if constexpr (Items < 8) {
+            const int4 empty_indices = make_int4(-1, -1, -1, -1);
+            const float4 empty_values = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            for (int slot = 16 * Items + lane; slot < 128; slot += 64) {
+                reinterpret_cast<int4*>(indices)[slot] = empty_indices;
+                reinterpret_cast<float4*>(values)[slot] = empty_values;
+            }
+        }
+    } else {
+        for (int slot = 64 * Items + lane; slot < 512; slot += 64) {
+            indices[slot] = -1;
+            values[slot] = -INFINITY;
+        }
+    }
+}
+#endif
+
+template<bool Vectorized>
+__global__ __launch_bounds__(kStreamingThreads) void indexer_topk_thd_wave_sort(
+    const float* input, PackedTopKLengths lengths, int* indices, float* values, int rows) {
+#if HIP_DSA_SUPPORTED_DEVICE && defined(__gfx936__)
+    const int lane = threadIdx.x % 64;
+    const int row = blockIdx.x * kStreamingWaves + threadIdx.x / 64;
+    if (row >= rows) return;
+    const int length = lengths(row, 512, 2, 4);
+    const size_t offset = static_cast<size_t>(row) * 512;
+    if (length <= 64)
+        topk_thd_wave_sort_row<1, Vectorized>(input + offset, indices + offset, values + offset, length, lane);
+    else if (length <= 128)
+        topk_thd_wave_sort_row<2, Vectorized>(input + offset, indices + offset, values + offset, length, lane);
+    else if (length <= 256)
+        topk_thd_wave_sort_row<4, Vectorized>(input + offset, indices + offset, values + offset, length, lane);
+    else
+        topk_thd_wave_sort_row<8, Vectorized>(input + offset, indices + offset, values + offset, length, lane);
 #endif
 }
 
@@ -1845,6 +2078,30 @@ void launchOrderedIndexerTopKBshd(FTrainStream stream, const float* input, const
             throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered IndexerTopK 4096: %s", hipGetErrorString(status));
         return;
     }
+    if (!values && rows == 4096 && cols == 2048 && k == 512 && next_n == 1 &&
+        (reinterpret_cast<uintptr_t>(indices) & 31u) == 0 && topk_gfx_supported<'6'>()) {
+        using Sort = hipcub::BlockRadixSort<unsigned, kStreamingThreads, 8, int>;
+        hipLaunchKernelGGL((indexer_topk_ordered_rows<8, false, 8, BatchedTopKLengths, false, true>),
+                           dim3(rows), kStreamingThreads, sizeof(typename Sort::TempStorage), stream,
+                           input, BatchedTopKLengths{seq_lens}, indices, values, cols, k, batches, next_n);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess)
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered IndexerTopK blocked: %s", hipGetErrorString(status));
+        return;
+    }
+#if __clang_major__ >= 22
+    if (values && rows == 4096 && cols == 4096 && k == 2048 && next_n == 1 &&
+        topk_gfx_supported<'6'>()) {
+        hipLaunchKernelGGL(
+            (indexer_topk_ordered_rows<16, false, 8, BatchedTopKLengths, false, false, true>),
+            dim3(rows), kStreamingThreads, kOrderedRowSharedBytes, stream,
+            input, BatchedTopKLengths{seq_lens}, indices, values, cols, k, batches, next_n);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess)
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered IndexerTopK histogram: %s", hipGetErrorString(status));
+        return;
+    }
+#endif
     launchOrderedTopKRows<false>(stream, input, BatchedTopKLengths{seq_lens}, indices, values,
                                  rows, cols, k, batches, next_n);
 }
@@ -1852,7 +2109,50 @@ void launchOrderedIndexerTopKBshd(FTrainStream stream, const float* input, const
 void launchOrderedIndexerTopKThd(FTrainStream stream, const float* input, const int* cu_seqlens_q,
                                  const int* cu_seqlens_kv, const int* q_causal_offsets, int* indices, float* values,
                                  int rows, int cols, int k, int sequences, int ratio) {
-    launchOrderedTopKRows<true>(stream, input, PackedTopKLengths{cu_seqlens_q, cu_seqlens_kv, q_causal_offsets},
+    const PackedTopKLengths lengths{cu_seqlens_q, cu_seqlens_kv, q_causal_offsets};
+    if (values && rows == 4096 && cols == 512 && k == 512 &&
+        sequences == 2 && ratio == 4 && topk_gfx_supported<'6'>()) {
+        const auto addresses = reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(indices) |
+                               reinterpret_cast<uintptr_t>(values);
+        const dim3 blocks((rows + kStreamingWaves - 1) / kStreamingWaves);
+        if ((addresses & 31u) == 0)
+            hipLaunchKernelGGL((indexer_topk_thd_wave_sort<true>), blocks, kStreamingThreads, 0, stream,
+                               input, lengths, indices, values, rows);
+        else
+            hipLaunchKernelGGL((indexer_topk_thd_wave_sort<false>), blocks, kStreamingThreads, 0, stream,
+                               input, lengths, indices, values, rows);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess)
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "wave IndexerTopK THD K512: %s", hipGetErrorString(status));
+        return;
+    }
+#if __has_include(<rocprim/block/config.hpp>)
+    const bool csa_cp2 = rows == 2048 && cols == 1024 && sequences == 1 && ratio == 4 && q_causal_offsets;
+    const bool csa_thd = rows == 4096 && sequences == 2 &&
+                         ((cols == 512 && ratio == 4) || (cols == 1024 && ratio == 2));
+    if (values && k == 512 && (csa_cp2 || csa_thd) && topk_gfx_supported<'8'>()) {
+        using Sort = hipcub::BlockRadixSort<unsigned, kStreamingThreads, 4, int>;
+        hipLaunchKernelGGL((indexer_topk_ordered_rows<4, true, 8, PackedTopKLengths, true>), dim3(rows),
+                           kStreamingThreads, sizeof(typename Sort::TempStorage), stream,
+                           input, lengths, indices, values, cols, k, sequences, ratio);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess)
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered IndexerTopK THD K512: %s", hipGetErrorString(status));
+        return;
+    }
+    if (values && cols == 2048 && k == 2048 && topk_gfx_supported<'8'>()) {
+        using Sort = hipcub::BlockRadixSort<unsigned int, kStreamingThreads, 8, int>;
+        hipLaunchKernelGGL((indexer_topk_ordered_rows<8, true, 8, PackedTopKLengths, true>), dim3(rows),
+                           kStreamingThreads, sizeof(typename Sort::TempStorage), stream,
+                           input, lengths, indices, values, cols, k, sequences, ratio);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess)
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered IndexerTopK THD 2048: %s",
+                            hipGetErrorString(status));
+        return;
+    }
+#endif
+    launchOrderedTopKRows<true>(stream, input, lengths,
                                 indices, values, rows, cols, k, sequences, ratio);
 }
 
@@ -1861,6 +2161,16 @@ void launchStreamingIndexerTopKThd(FTrainStream stream, const float* input, cons
                                     float* values, int rows, int cols, int k, int sequences, int ratio,
                                     int* stripe_candidates) {
     const PackedTopKLengths lengths{cu_seqlens_q, cu_seqlens_kv, q_causal_offsets};
+    if (values && !stripe_candidates && rows == 4096 && cols == 2048 && k == 2048 &&
+        sequences == 2 && ratio == 1) {
+        int device = 0;
+        if (hipGetDevice(&device) == hipSuccess && indexer_topk_thd::isDeviceArch(device, {"gfx936"})) {
+            // Every eligible column fits in K. Sort its key and source column
+            // directly, preserving stable ties and masked nonfinite positions.
+            launchOrderedTopKRows<true>(stream, input, lengths, indices, values, rows, cols, k, sequences, ratio);
+            return;
+        }
+    }
     const auto launch = [&](auto items, auto cache, auto stripes) {
         launchStreamingTopK<decltype(items)::value, decltype(cache)::value, decltype(stripes)::value>(
             stream, input, lengths, indices, values, rows, cols, k, sequences, ratio, true, stripe_candidates);

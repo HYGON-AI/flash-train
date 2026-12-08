@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <type_traits>
 
 #include <hip/hip_runtime_api.h>
 
@@ -187,6 +188,19 @@ bool isDsaSupportedDevice(FTrainDeviceId device) {
     return sparse_attn_bwd::supportsArchitecture(props.gcnArchName);
 }
 
+bool supportsGlmTpBatched(const SparseAttnBwdProblem& problem, FTrainDeviceId device) {
+    const auto tokens = problem.getTokens();
+    const auto heads = problem.getHeads();
+    return problem.usesCachedBackward() && problem.usesLowMemoryWorkspace() &&
+        (tokens == 4096 || tokens == 4097) &&
+        problem.getHeadDim() == 576 && problem.getValueDim() == 512 &&
+        problem.getKvTokens() == 4096 && problem.getSelectionWidth() == 2048 &&
+        problem.getTopkLengthAddress() != nullptr &&
+        ((heads == 8 && sparse_attn_bwd::isDeviceArch(device, {"gfx938"})) ||
+         ((heads == 16 || heads == 32) &&
+          sparse_attn_bwd::isDeviceArch(device, {"gfx936", "gfx938"})));
+}
+
 bool hasInt32Indexing(const SparseAttnBwdProblem& problem) noexcept {
     for (const auto* dims : {&problem.getQDims(), &problem.getKvDims(), &problem.getOutDims(), &problem.getDoutDims(),
                              &problem.getLseDims(), &problem.getAttnSinkDims(), &problem.getTopkIndicesDims(),
@@ -221,8 +235,10 @@ bool bf16SparseAttnBwdUseGlmTp(int tokens, int heads, int width, int value_width
         width != 576 || value_width != 512 || keys != 4096 || topk != 2048) return false;
     int device = 0;
     hipDeviceProp_t_v2 properties{};
-    return hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties_v2(&properties, device) == hipSuccess &&
-           std::strncmp(properties.gcnArchName, "gfx938", 6) == 0;
+    if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties_v2(&properties, device) != hipSuccess)
+        return false;
+    return std::strncmp(properties.gcnArchName, "gfx938", 6) == 0 ||
+           (heads >= 16 && std::strncmp(properties.gcnArchName, "gfx936", 6) == 0);
 }
 
 Bf16SparseAttnBwdOrderedWorkspace getBf16SparseAttnBwdOrderedWorkspace(
@@ -284,28 +300,47 @@ Bf16SparseAttnBwdOrderedWorkspace getBf16SparseAttnBwdOrderedWorkspace(
         bf16SparseAttnBwdUseGlmTp(tokens, heads, head_dim, value_dim, kv_tokens, topk, has_lengths);
     const bool short_stats = !low_memory && glm_tp && value_dim == 512 && topk == 2051 &&
         tokens >= 4096 && (heads == 16 || heads == 32) && sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"});
+    // Use the native 64-key owner for low-memory GLM Flash TP without
+    // adding the full-workload operand snapshot.
+    const bool bounded_glm_flash = low_memory && has_lengths && value_dim == 512 && head_dim == 512 &&
+        (heads == 16 || heads == 32) && topk == 2051 &&
+        (tokens == 4096 || tokens == 8192) && tokens == kv_tokens &&
+        sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"});
     const bool c4_portable = !low_memory && has_lengths && value_dim == 512 && heads == 64 &&
         head_dim == 512 && tokens == 4096 && kv_tokens == 5120 && topk == 1152 &&
         sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"});
     const bool short_bitmap = !low_memory && value_dim == 512 && head_dim == 512 && heads == 64 &&
         topk == 128 && tokens == 8193 && kv_tokens == 8321 &&
         !gfx938 && sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"});
-    const bool native_dkv = glm52_tp || short_stats || c4_portable || short_bitmap ||
+    // A short ordered owner covers 128 queries, with one activity entry
+    // and one coarse bitmap per key tile. Match the source grouping when the
+    // partials fit the existing short-path workspace budget.
+    constexpr std::uint64_t short_partial_budget = 1536ULL << 20;
+    const auto short_groups = (std::uint64_t(tokens) + 127) / 128;
+    const bool long_window_inverse = topk == 128 && tokens >= 8192 && kv_tokens - tokens <= 128;
+    const bool short_grouped = heads == 64 && head_dim == 512 && value_dim == 512 &&
+        (topk == 128 || topk == 160) && tokens > 0 && kv_tokens > 0 &&
+        !long_window_inverse && short_groups <= short_partial_budget / row_bytes &&
+        sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"});
+    const bool native_dkv = glm52_tp || short_stats || bounded_glm_flash || c4_portable || short_bitmap || short_grouped ||
         (gfx938 && (glm_tp || deepseek_v4 || csa2 || short_window));
     plan.wide_key_tiles = native_dkv || (wide_shape && (glm_wide || (wide_k1024 && gfx938)));
     if (native_dkv && short_heads) group_rows = 32;
-    if ((gfx938 && (csa2 || short_window)) || short_bitmap) {
-        constexpr std::uint64_t partial_budget = 1536ULL << 20;
-        const auto allowed_groups = std::max<std::uint64_t>(1, partial_budget / row_bytes);
+    if (short_grouped) {
+        group_rows = 128;
+        plan.bitmap_rows_per_group = group_rows;
+    } else if ((gfx938 && (csa2 || short_window)) || short_bitmap) {
+        const auto allowed_groups = std::max<std::uint64_t>(1, short_partial_budget / row_bytes);
         const auto min_rows = (tokens + allowed_groups - 1) / allowed_groups;
         group_rows = static_cast<int>(std::max<std::uint64_t>(128, (min_rows + 31) & ~31ULL));
         plan.bitmap_rows_per_group = group_rows;
     }
     const auto query_groups = (std::uint64_t(tokens) + group_rows - 1) / group_rows;
-    const auto budget = (low_memory && plan.wide_key_tiles ? 64ULL : 256ULL) << 20;
+    const auto budget = (low_memory && plan.wide_key_tiles && !bounded_glm_flash ? 64ULL : 256ULL) << 20;
     const auto group_budget = std::max<std::uint64_t>(1, budget / row_bytes);
     const auto native_group_limit = (2ULL << 30) / row_bytes;
-    plan.groups = static_cast<int>(plan.wide_key_tiles && !low_memory && query_groups <= native_group_limit
+    plan.groups = static_cast<int>((short_grouped ||
+        (plan.wide_key_tiles && !low_memory && query_groups <= native_group_limit))
         ? query_groups : std::min((std::uint64_t(tokens) + 31) / 32, group_budget));
     const std::uint64_t edges = std::uint64_t(tokens) * topk;
     plan.stats = add(edges * heads * sizeof(std::uint32_t));
@@ -333,13 +368,32 @@ Bf16SparseAttnBwdOrderedWorkspace getBf16SparseAttnBwdOrderedWorkspace(
                               ((std::uint64_t(tokens) + 31) / 32) * sizeof(unsigned));
         }
     }
+    const bool short_h32 = tokens == 4096 && heads == 32 &&
+        ((topk == 128 && kv_tokens == 4096) || (topk == 160 && kv_tokens == 4128));
+    const bool csa_h32 = tokens == 4096 && heads == 32 && topk == 640 &&
+        (kv_tokens == 5120 || kv_tokens == 6144 || kv_tokens == 8192);
+    const bool cp16_wave = tokens == 4096 && kv_tokens == 36992 && bf16SparseAttnBwdUseCp16Wave936(low_memory);
+    const bool csa_h64 = heads == 64 && topk == 640 &&
+        (cp16_wave || (tokens == 4096 && (kv_tokens == 5120 || kv_tokens == 6144)) ||
+         (tokens == 4097 && kv_tokens == 5121) || (tokens == 8193 && kv_tokens == 10241));
+    if (!plan.wide_key_tiles && head_dim == 512 && value_dim == 512 &&
+        ((short_h32 &&
+          sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"})) ||
+         ((csa_h32 || csa_h64) && sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936"})))) {
+        plan.bitmap = add(((std::uint64_t(kv_tokens) + 31) / 32) *
+                          ((std::uint64_t(tokens) + 31) / 32) * sizeof(unsigned));
+    }
     const bool wide_snapshot = !low_memory && glm_wide_938 && glm_wide && tokens >= 4096 &&
         tokens <= 8193 && kv_tokens <= 8192 && !gfx938 && sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"});
-    if (short_stats || wide_snapshot || short_bitmap || (c4_portable && !gfx938)) {
+    const bool glm_rope_snapshot = glm52_tp && heads >= 16 &&
+        (sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936"}) ||
+         (heads == 32 && sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx938"})));
+    if (short_stats || wide_snapshot || short_bitmap || (c4_portable && !gfx938) || glm_rope_snapshot) {
         const auto query_elements = std::uint64_t(tokens) * heads;
         const auto kv_elements = std::uint64_t(kv_tokens) * head_dim;
-        const auto stats_bytes = (3 * query_elements * head_dim + kv_elements) * sizeof(std::uint16_t) +
-                                 query_elements * sizeof(float);
+        const auto stats_bytes =
+            (query_elements * (head_dim + 2 * value_dim) + kv_elements) * sizeof(std::uint16_t) +
+            query_elements * sizeof(float);
         plan.stats_snapshot = add(stats_bytes);
     }
     return plan;
@@ -398,6 +452,13 @@ Result Bf16SparseAttnBwdBase<Implementation>::isApplicable(const SparseAttnBwdPr
                         S == 4096 && (K == 2048 || K == 2051);
     const bool glm_local = D == 576 && V == 512 && H == 64 && T >= 2048 && K >= 1024 &&
                            K <= 8192 && S >= K && T * K <= 2147483647ULL;
+    const bool glm_flash_tp = std::is_same_v<Implementation, Bf16SparseAttnBwdCached> &&
+        sparseAttnBwdCachedGlmFlashTp(problem, constraints.getDeviceId());
+    const bool glm_flash_h8 = std::is_same_v<Implementation, Bf16SparseAttnBwdCached> &&
+        problem.usesCachedBackward() &&
+        sparseAttnBwdGlmFlashH8Shape(T, H, D, V, S, K, problem.getTopkLengthAddress() != nullptr,
+                                    problem.usesLowMemoryWorkspace()) &&
+        sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx938"});
     bool supported = false;
     if constexpr (Implementation::kLongOrdered) {
         supported = sparseAttnBwdLongOrderedShape(T, H, D, V, S, K) && sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
@@ -413,8 +474,12 @@ Result Bf16SparseAttnBwdBase<Implementation>::isApplicable(const SparseAttnBwdPr
     } else if constexpr (Implementation::kPacked) {
         supported = (D == 512 || D == 576) && V == D && (!Implementation::kSplit || split);
     } else if constexpr (Implementation::kCached || Implementation::kCachedLowMemory) {
-        supported = cached && (Implementation::kGlobalIndices || K <= 8192);
-        if constexpr (Implementation::kPadded) supported = supported && padded;
+        supported = (cached || glm_flash_tp || glm_flash_h8) && (Implementation::kGlobalIndices || K <= 8192);
+        if constexpr (Implementation::kCachedLowMemory) {
+            supported = (supported && padded) || supportsGlmTpBatched(problem, constraints.getDeviceId());
+        } else if constexpr (Implementation::kPadded) {
+            supported = supported && padded;
+        }
         if constexpr (Implementation::kGlmPair) supported = supported && glm_pair;
         if constexpr (Implementation::kGlmLocal) supported = supported && glm_local;
         if constexpr (Implementation::kCompact) supported = supported && grouped && problem.getTopkLengthAddress();
@@ -556,7 +621,31 @@ void Bf16SparseAttnBwdBase<Implementation>::configure(const SparseAttnBwdProblem
         workspace_bytes_ = ordered_workspace_.bytes;
         return;
     } else {
-    launch_ = bindBf16SparseAttnBwd<Implementation>(heads_, head_dim_, backward_width_, kv_tokens_, selection_width_);
+    const bool glm_flash_tp = std::is_same_v<Implementation, Bf16SparseAttnBwdCached> &&
+        sparseAttnBwdCachedGlmFlashTp(problem, getCurrentDeviceId());
+    const bool glm_flash_h8 = std::is_same_v<Implementation, Bf16SparseAttnBwdCached> &&
+        sparseAttnBwdGlmFlashH8Shape(tokens_, heads_, head_dim_, backward_width_, kv_tokens_, selection_width_,
+                                    topk_length_ != nullptr, problem.usesLowMemoryWorkspace()) &&
+        sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx938"});
+    const bool csa_low_memory = std::is_same_v<Implementation, Bf16SparseAttnBwdCached> &&
+        problem.usesLowMemoryWorkspace() &&
+        sparseAttnBwdCsaLowMemoryShape(tokens_, heads_, head_dim_, backward_width_, kv_tokens_, selection_width_) &&
+        sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"});
+    if (csa_low_memory) {
+        launch_ = launchBf16SparseAttnBwdCsaLowMemory;
+    } else if (glm_flash_h8) {
+        launch_ = problem.usesLowMemoryWorkspace() ? launchBf16SparseAttnBwdGlmFlashH8<true>
+                                                  : launchBf16SparseAttnBwdGlmFlashH8<false>;
+    } else if (glm_flash_tp) {
+        if (sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx938"}))
+            launch_ = launchBf16SparseAttnBwdGlmFlash<true, true>;
+        else
+            launch_ = problem.usesLowMemoryWorkspace() ? launchBf16SparseAttnBwdGlmFlash<true>
+                                                      : launchBf16SparseAttnBwdGlmFlash<false>;
+    } else {
+        launch_ = bindBf16SparseAttnBwd<Implementation>(heads_, head_dim_, backward_width_,
+                                                         kv_tokens_, selection_width_);
+    }
 
     // Preserve the cache-line alignment of the original standalone packed-stat allocation.
     workspace_bytes_   = 0;
@@ -569,10 +658,29 @@ void Bf16SparseAttnBwdBase<Implementation>::configure(const SparseAttnBwdProblem
     if constexpr (!Implementation::kFused && !Implementation::kRegisterFused) {
         workspace_bytes_              = (workspace_bytes_ + 255) & ~std::uint64_t{255};
         packed_stats_offset_          = workspace_bytes_;
-        const std::uint64_t rows = Implementation::kCachedLowMemory ? (tokens_ + 1) / 2 : tokens_;
+        const std::uint64_t rows =
+            Implementation::kCachedLowMemory || csa_low_memory || ((glm_flash_tp || glm_flash_h8) && problem.usesLowMemoryWorkspace())
+            ? (tokens_ + 1) / 2 : tokens_;
         const std::uint64_t columns = static_cast<std::uint64_t>(selection_width_) * heads_ +
                                       (Implementation::kPadded ? kv_tokens_ + 36ULL * 4 * 64 * 4 : 0);
-        workspace_bytes_             += rows * columns * sizeof(std::int32_t);
+        if constexpr (Implementation::kCachedLowMemory) {
+            if (supportsGlmTpBatched(problem, getCurrentDeviceId())) {
+                const auto packed_heads = std::max(16, heads_);
+                const auto packed_columns = std::uint64_t(selection_width_) * heads_ + kv_tokens_ +
+                    std::uint64_t(head_dim_) * packed_heads;
+                const auto snapshot_values = rows * heads_ * (head_dim_ + 2 * backward_width_) +
+                    std::uint64_t(kv_tokens_) * head_dim_;
+                workspace_bytes_ += rows * packed_columns * sizeof(std::uint32_t) +
+                    snapshot_values * sizeof(std::uint16_t) + rows * heads_ * sizeof(float);
+                return;
+            }
+        }
+        workspace_bytes_ += rows * columns * sizeof(std::int32_t);
+        if (glm_flash_tp || glm_flash_h8) {
+            const int packed_heads = std::max(16, heads_);
+            const auto inverse = (rows * kv_tokens_ + 3) & ~std::uint64_t{3};
+            workspace_bytes_ += (inverse + rows * head_dim_ * packed_heads) * sizeof(std::int32_t);
+        }
         if constexpr (Implementation::kCompactValues && !Implementation::kPadded) {
             if (bf16SparseAttnBwdUseGlmTp(tokens_, heads_, head_dim_, backward_width_, kv_tokens_, selection_width_, topk_length_ != nullptr))
                 workspace_bytes_ += rows * (kv_tokens_ + head_dim_ * ((heads_ + 15) / 16 * 16)) * sizeof(std::int32_t);

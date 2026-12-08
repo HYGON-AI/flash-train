@@ -64,6 +64,22 @@ struct HAggregateBwdSession final : OpSession {
         checkHip(hipMalloc(&dgrad_h_pre_, grad_h_pre_bytes), "malloc grad_h_pre");
         checkHip(hipMemcpy(dgrad_h_pre_, host_.data(), grad_h_pre_bytes, hipMemcpyHostToDevice), "fill grad_h_pre");
         view_grad_h_pre_ = dense(dgrad_h_pre_, grad_h_pre_dims_);
+        FTrainPattern pattern = nullptr;
+        FTrainOps ops         = nullptr;
+        FTrainArgs args       = nullptr;
+        FTrainPlan plan       = nullptr;
+        checkFtrain(ftrainPatternCreate(&pattern), "workspace pattern");
+        buildPattern(pattern);
+        checkFtrain(ftrainOpsCreate(&ops, pattern), "workspace ops");
+        checkFtrain(ftrainArgsCreate(&args, ops), "workspace args");
+        bindArgs(args);
+        checkFtrain(ftrainPlanCreate(&plan, args), "workspace plan");
+        checkFtrain(ftrainPlanGetPrimitiveRequiredWorkspaceBytes(plan, 0, &workspace_bytes_), "workspace size");
+        if (workspace_bytes_) { checkHip(hipMalloc(&workspace_, workspace_bytes_), "workspace allocation"); }
+        ftrainPlanDestroy(plan);
+        ftrainArgsDestroy(args);
+        ftrainOpsDestroy(ops);
+        ftrainPatternDestroy(pattern);
     }
     ~HAggregateBwdSession() override {
         hipFree(dgrad_aggregated_);
@@ -71,10 +87,11 @@ struct HAggregateBwdSession final : OpSession {
         hipFree(dh_pre_);
         hipFree(dgrad_x_);
         hipFree(dgrad_h_pre_);
+        hipFree(workspace_);
     }
     void runConvenience(hipStream_t stream) override {
         checkFtrain(ftrainHAggregateBwd(view_grad_aggregated_, view_x_, view_h_pre_, view_grad_x_, view_grad_h_pre_,
-                                        compute_, nullptr, 0, stream),
+                                        compute_, workspace_, workspace_bytes_, stream),
                     "ftrainHAggregateBwd");
     }
     void buildPattern(FTrainPattern pattern) override {
@@ -113,6 +130,8 @@ struct HAggregateBwdSession final : OpSession {
         std::memcpy(dst, &v, sizeof(v));
     }
     FTrainNumericType compute_;
+    void* workspace_ = nullptr;
+    std::uint64_t workspace_bytes_ = 0;
     std::vector<std::int64_t> grad_aggregated_dims_;
     void* dgrad_aggregated_ = nullptr;
     std::vector<std::int64_t> x_dims_;

@@ -56,6 +56,11 @@ __device__ __forceinline__ __half dsa_from_float<__half>(float value) {
 template<typename Compute>
 struct DsaMmacTraits {
     static constexpr int k               = sizeof(Compute) == 4 ? 8 : 16;
+#if defined(__gfx92a__) || defined(__gfx946__) || defined(__gfx948__)
+    static constexpr int device_k = sizeof(Compute) == sizeof(float) ? 4 : k;
+#else
+    static constexpr int device_k = k;
+#endif
     static constexpr int vector_elements = 16 / sizeof(Compute);
     static constexpr int dense_dchunk    = sizeof(Compute) == 4 ? 64 : 128;
     static constexpr int sparse_chunk    = sizeof(Compute) == 4 ? 16 : 32;
@@ -208,7 +213,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
                                       const int* __restrict__ cu_kv, const int* __restrict__ q_causal_offsets, int rows,
                                       int Sq, int Sk, int Hq, int D, int n_seqs, int ratio, float scale,
                                       int score_stride) {
-    constexpr int KFRAG  = DsaMmacTraits<KernelStorage>::k;
+    constexpr int KFRAG  = DsaMmacTraits<KernelStorage>::device_k;
     constexpr int DCHUNK = DsaMmacTraits<KernelStorage>::dense_dchunk;
     constexpr int VEC    = DsaMmacTraits<KernelStorage>::vector_elements;
     constexpr int PAD    = sizeof(KernelStorage) == 4 ? 10 : 2;

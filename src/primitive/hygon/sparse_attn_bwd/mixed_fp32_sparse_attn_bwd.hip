@@ -58,6 +58,12 @@ __device__ __forceinline__ __half dsa_from_float<__half>(float value) {
 template<typename Compute>
 struct DsaMmacTraits {
     static constexpr int k               = sizeof(Compute) == 4 ? 8 : 16;
+#if defined(__gfx92a__) || defined(__gfx946__) || defined(__gfx948__)
+    // The launched tile dimensions use k on every architecture.
+    static constexpr int device_k = sizeof(Compute) == sizeof(float) ? 4 : k;
+#else
+    static constexpr int device_k = k;
+#endif
     static constexpr int vector_elements = 16 / sizeof(Compute);
     static constexpr int dense_dchunk    = sizeof(Compute) == 4 ? 64 : 128;
     static constexpr int sparse_chunk    = sizeof(Compute) == 4 ? 16 : 32;
@@ -164,6 +170,14 @@ using saf_floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 
 __device__ __forceinline__ static void saf_atomic_add_mmac_row(float* row16, int g, float x0, float x1, float x2,
                                                                float x3) {
+#if defined(__gfx92a__)
+    // Each accumulator lane owns four columns spaced four elements apart.
+    float* dst = row16 + g;
+    atomicAdd(dst, x0);
+    atomicAdd(dst + 4, x1);
+    atomicAdd(dst + 8, x2);
+    atomicAdd(dst + 12, x3);
+#else
     const float p0 = __shfl_xor(x0, 16, 64);
     const float p1 = __shfl_xor(x1, 16, 64);
     const float p2 = __shfl_xor(x2, 16, 64);
@@ -181,11 +195,15 @@ __device__ __forceinline__ static void saf_atomic_add_mmac_row(float* row16, int
     v[1] = (g & 2) ? q3 : y1;
     v[2] = (g & 2) ? y2 : q0;
     v[3] = (g & 2) ? y3 : q1;
-#        if defined(__gfx938__)
+#        if defined(__gfx938__) && __clang_major__ >= 22
+    // Keep the hardware x4 add. The older HCU builtin lowers to CAS in AICC 22.
+    asm volatile("global_atomic_add_f32_x4 %0, %1, off" :: "v"(row16 + 4 * g), "v"(v) : "memory");
+#        elif defined(__gfx938__)
     __builtin_hcu_global_atomic_fadd_f32_x4(row16 + 4 * g, v);
 #        else
     __builtin_amdgcn_global_atomic_fadd_v4f32((saf_floatx4*)(row16 + 4 * g), v);
 #        endif
+#endif
 }
 
 #endif  // supported gfx archs
@@ -201,9 +219,9 @@ static __global__ void __launch_bounds__(SAF_THREADS, 1)
                                  float* __restrict__ dsink, void* __restrict__ dq, void* __restrict__ dkv,
                                  int* __restrict__ done_count, int T, int H, int D_rt, int T_kv, int topk,
                                  float softmax_scale) {
-    constexpr int KFRAG      = DsaMmacTraits<C>::k;
-    constexpr int FRAG_ELEMS = sizeof(C) == 4 ? 2 : 4;
-    constexpr int D          = NK * KFRAG;
+    constexpr int KFRAG      = DsaMmacTraits<C>::device_k;
+    constexpr int FRAG_ELEMS = KFRAG / 4;
+    constexpr int D          = NK * DsaMmacTraits<C>::k;
     constexpr int VALUE_DIM  = COMPACT_VALUES ? 512 : D;
     constexpr int NOUT       = D / 16;
     constexpr int VEC        = DsaMmacTraits<C>::vector_elements;
@@ -228,7 +246,9 @@ static __global__ void __launch_bounds__(SAF_THREADS, 1)
     C* pt_lds    = reinterpret_cast<C*>(idx_lds + topk);  // [16][64]
     C* dlt_lds   = pt_lds + 16 * SAF_HBLK;                // [16][64]
     C* dl_lds    = dlt_lds + 16 * SAF_HBLK;               // [4][16][16]
-    C* qd_lds    = dl_lds + 4 * 256;                      // [4][2][16][16]
+    constexpr int qd_tile_elements = 8 * 16;
+    static_assert(KFRAG * 16 <= qd_tile_elements, "invalid Q/dO fragment geometry");
+    C* qd_lds = dl_lds + 4 * 256;
 
     for (int i = threadIdx.x; i < topk; i += SAF_THREADS) idx_lds[i] = idxs[(size_t)t * topk + i];
     __syncthreads();
@@ -288,7 +308,7 @@ static __global__ void __launch_bounds__(SAF_THREADS, 1)
         du_fill_fragment(sacc, 0.0f);
         du_fill_fragment(dacc, 0.0f);
 #    pragma unroll
-        for (int kk = 0; kk < NK; ++kk) {
+        for (int kk = 0; kk < D / KFRAG; ++kk) {
             DUFragment<matrix_a, 16, 16, KFRAG, C, row_major> qfr, dfr;
 #    pragma unroll
             for (int e = 0; e < FRAG_ELEMS; ++e) {
@@ -356,8 +376,8 @@ static __global__ void __launch_bounds__(SAF_THREADS, 1)
             DUFragment<accumulator, 16, 16, KFRAG, float> kacc;
             du_fill_fragment(kacc, 0.0f);
             for (int hg = 0; hg < SAF_HBLK; hg += KFRAG) {
-                C* qtile = qd_lds + (size_t)warp * 2 * 256;
-                C* dtile = qtile + 256;
+                C* qtile = qd_lds + (size_t)warp * 2 * qd_tile_elements;
+                C* dtile = qtile + qd_tile_elements;
                 for (int u = lane; u < KFRAG * 16; u += 64) {
                     const int hr  = u / 16;
                     const int col = u % 16;
@@ -456,7 +476,7 @@ static bool launch_sparse_attn_bwd_dtype(hipStream_t stream, const void* q, cons
     constexpr int kfrag = DsaMmacTraits<C>::k;
     constexpr int pad   = sizeof(C) == 4 ? 10 : 8;
     const int kld       = D + pad;
-    const size_t shm    = (size_t)(16 * kld + 5 * 1024) * sizeof(C) + (size_t)topk * sizeof(int);
+    const size_t shm    = (size_t)(16 * kld + 4 * 1024) * sizeof(C) + (size_t)topk * sizeof(int);
     dim3 grid(T, CEIL_DIV(H, SAF_HBLK));
     hipLaunchKernelGGL((saf_zero_f32), dim3(256), 256, 0, stream, dkv_float, (long long)T_kv * D);
     {

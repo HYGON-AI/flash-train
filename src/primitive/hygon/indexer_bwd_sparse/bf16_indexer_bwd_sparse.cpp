@@ -394,7 +394,8 @@ void Bf16IndexerBwdSparseBase<Implementation>::configure(const IndexerBwdSparseP
                                      8 * 4 * 64 * sizeof(std::uint64_t) + sizeof(int));
         workspace_bytes_ = done_count_offset_ + (rows * (key_length_ + selection_width_ + 2) + 1) * sizeof(int) +
                            std::uint64_t(groups) * batch_ * key_length_ * head_dim_ * sizeof(float);
-        if (bf16IndexerBwdSparseUsesQueryTiles(batch_, query_length_, key_length_, selection_width_)) {
+        if (bf16IndexerBwdSparseUsesQueryTiles(batch_, query_length_, key_length_, selection_width_) ||
+            bf16IndexerBwdSparseUsesGfx936QueryTiles(batch_, query_length_, key_length_, selection_width_)) {
             const auto words = (rows + 31) / 32;
             workspace_bytes_ += (1 + rows * (key_length_ == 4096 ? 2 : 1) + (key_length_ / 64) * words) * sizeof(int);
         }
@@ -534,7 +535,15 @@ void IndexerBwdSparseOrderedBase::configure(const IndexerBwdSparseProblem& p) {
     constexpr std::uint64_t group_budget = 32u << 20;
     layout_.groups = std::min<std::uint64_t>((std::uint64_t(args_.rows) + 127) / 128,
                                              std::max<std::uint64_t>(1, group_budget / (key_elements * sizeof(float))));
+    layout_.compact_partial = useCompactSparseIndexerWorkspace(args_, compute_, layout_);
+    if (layout_.compact_partial) {
+        // The compact producer writes BF16 dS followed by the packed BF16 Q.
+        const auto ds_elements = layout_.slots * args_.heads;
+        const auto q_elements = std::uint64_t(args_.rows) * args_.heads * args_.dim;
+        layout_.partial_elements = (ds_elements + q_elements) * sizeof(std::uint16_t) / sizeof(float);
+    }
     bytes_ = (layout_.partial_elements + (layout_.groups > 1 ? layout_.groups * key_elements : 0)) * sizeof(float);
+    if (layout_.compact_partial) bytes_ += SparseIndexerHashWorkspace::compact_alignment - 1;
     if (sorted_) {
         bytes_ += (4 * layout_.slots + args_.keys + 1) * sizeof(unsigned) + layout_.sort_bytes + 255;
     } else {

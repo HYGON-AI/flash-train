@@ -1016,6 +1016,158 @@ static __global__ __launch_bounds__(NT, 1) void dense_score(const bf* q, const b
 
 #endif
 }
+
+template<int TileWidth>
+static __global__ __launch_bounds__(256, 1)
+void dense_score_paired_queries(const bf* q, const bf* kv, const float* ls, float* out,
+                                float* denom, int S, float scale, const int* selected) {
+#if defined(__gfx938__) && __clang_major__ >= 22
+    if (*selected) return;
+
+    constexpr int Heads = 64;
+    constexpr int Queries = 2;
+    constexpr int StripesPerBatch = 2;
+    constexpr int Stages = 2 * StripesPerBatch;
+    constexpr int Stripes = TileWidth / 32;
+    static_assert(Stripes % Stages == StripesPerBatch);
+    static_assert(Queries * 256 * sizeof(float) <= 2048 * sizeof(bf));
+    const int query = blockIdx.x * Queries;
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int row = lane & 15;
+    const int group = lane >> 4;
+    const int head = wave * 16 + row;
+    const int valid[Queries] = {min(query + 1, S), min(query + 2, S)};
+    __shared__ __align__(16) bf sm[Stages * 2048];
+    // The final pair and the next tile's initial loads use slots 0-1.
+    // Slot 2 is available until the next tile's initial waitn barrier.
+    float* sums = reinterpret_cast<float*>(sm + StripesPerBatch * 2048);
+
+    AF qf[Queries][TileWidth / 16];
+    float lse[Queries];
+    float totals[Queries] = {0.f, 0.f};
+    using QVec = unsigned int __attribute__((ext_vector_type(4)));
+#pragma unroll
+    for (int qi = 0; qi < Queries; ++qi) {
+        const size_t qhead = static_cast<size_t>(query + qi) * Heads + head;
+        lse[qi] = ls[qhead];
+#pragma unroll
+        for (int stripe = 0; stripe < TileWidth / 32; ++stripe) {
+            auto vector = *reinterpret_cast<const QVec*>(
+                q + qhead * TileWidth + stripe * 32 + group * 8);
+            asm volatile("" : "+v"(vector) :: "memory");
+            const auto* words = reinterpret_cast<const unsigned long long*>(&vector);
+            *reinterpret_cast<unsigned long long*>(&qf[qi][2 * stripe].x[0]) = words[0];
+            *reinterpret_cast<unsigned long long*>(&qf[qi][2 * stripe + 1].x[0]) = words[1];
+        }
+    }
+
+    const int flat = lane * 8;
+    const int unswizzled = flat ^ ((flat >> 6 & 7) << 3);
+    const int read_row = wave * 16 + unswizzled / 32;
+    const int column = unswizzled % 32;
+    int frag[4];
+#pragma unroll
+    for (int key_group = 0; key_group < 4; ++key_group) {
+        int address = (key_group * 16 + row) * 32 + group * 8;
+        frag[key_group] = address ^ ((address >> 6 & 7) << 3);
+    }
+    const unsigned long long ka = reinterpret_cast<unsigned long long>(kv);
+    const Desc descriptor = {int(ka), int((ka >> 32) | 0x40000000u), int(0x80000000u), 0x00020000};
+    for (int base = 0; base < valid[Queries - 1]; base += 64) {
+        const int key_row = base + read_row;
+        const int key = key_row < valid[Queries - 1] ? key_row : -1;
+        CF scores[Queries][4];
+#pragma unroll
+        for (int qi = 0; qi < Queries; ++qi)
+#pragma unroll
+            for (int key_group = 0; key_group < 4; ++key_group)
+                du_fill_fragment(scores[qi][key_group], 0.f);
+
+        auto fetch = [&](int stripe) {
+            const int off = key >= 0 ? (key * TileWidth + stripe * 32 + column) * 2 : -1;
+            ld(descriptor, off, sm + (stripe % Stages) * 2048 + wave * 512);
+        };
+#pragma unroll
+        for (int part = 0; part < StripesPerBatch; ++part) fetch(part);
+        waitn(0);
+#pragma unroll
+        for (int batch = 0; batch < Stripes; batch += StripesPerBatch) {
+            if (batch + StripesPerBatch < Stripes) {
+#pragma unroll
+                for (int part = 0; part < StripesPerBatch; ++part) fetch(batch + StripesPerBatch + part);
+            }
+#pragma unroll
+            for (int part = 0; part < StripesPerBatch; ++part) {
+                const int stripe = batch + part;
+#pragma unroll
+                for (int key_group = 0; key_group < 4; ++key_group) {
+                    const auto words = *reinterpret_cast<const QVec*>(sm + (stripe % Stages) * 2048 + frag[key_group]);
+                    BC first, second;
+                    const auto* packed = reinterpret_cast<const unsigned long long*>(&words);
+                    *reinterpret_cast<unsigned long long*>(&first.x[0]) = packed[0];
+                    *reinterpret_cast<unsigned long long*>(&second.x[0]) = packed[1];
+#pragma unroll
+                    for (int qi = 0; qi < Queries; ++qi) {
+                        auto& score = scores[qi][key_group];
+                        du_mma_sync(score, qf[qi][stripe * 2], first, score);
+                        du_mma_sync(score, qf[qi][stripe * 2 + 1], second, score);
+                    }
+                }
+            }
+            // The barrier publishes the next pair and retires the current pair.
+            if (batch + StripesPerBatch < Stripes) waitn(0);
+        }
+
+#pragma unroll
+        for (int qi = 0; qi < Queries; ++qi) {
+#pragma unroll
+            for (int key_group = 0; key_group < 4; ++key_group) {
+#pragma unroll
+                for (int z = 0; z < 4; z += 2) {
+                    const int slot = key_group * 16 + group + 4 * z;
+                    const auto& score = scores[qi][key_group];
+                    const saf_f2 shifted = {fmaf(score.x[z], scale, -lse[qi]), fmaf(score.x[z + 1], scale, -lse[qi])};
+                    const saf_f2 ex = saf_exp_pair(shifted);
+                    saf_f2 v = {base + slot < valid[qi] ? 0.f + ex[0] : 0.f,
+                                base + slot + 4 < valid[qi] ? 0.f + ex[1] : 0.f};
+                    v = sum_head_row(v);
+                    if (row == 15) {
+                        sums[qi * 256 + wave * 64 + slot] = v[0];
+                        sums[qi * 256 + wave * 64 + slot + 4] = v[1];
+                    }
+                }
+            }
+        }
+        bar();
+        if (wave == 0) {
+            const int pos = base + lane;
+#pragma unroll
+            for (int qi = 0; qi < Queries; ++qi) {
+                if (pos < valid[qi]) {
+                    const auto* values = sums + qi * 256 + lane;
+                    const float value = values[0] + values[64] + values[128] + values[192];
+                    out[static_cast<size_t>(query + qi) * S + pos] = value;
+                    totals[qi] += value;
+                }
+            }
+        }
+    }
+    if (wave == 0) {
+#pragma unroll
+        for (int qi = 0; qi < Queries; ++qi) {
+            float total = totals[qi];
+#pragma unroll
+            for (int offset = 32; offset; offset >>= 1) total += __shfl_xor(total, offset);
+            if (lane == 0) denom[query + qi] = total;
+        }
+    }
+#pragma unroll
+    for (int qi = 0; qi < Queries; ++qi)
+        for (int key = valid[qi] + threadIdx.x; key < S; key += 256)
+            out[static_cast<size_t>(query + qi) * S + key] = -INFINITY;
+#endif
+}
 }  // namespace hip_dsa_dense_padding_full_ns
 #include <cmath>
 #include <climits>
@@ -1841,6 +1993,15 @@ bool launchBf16DenseAttnScorePadding(FTrainStream stream, const void* q, const v
     DENSE_ATTN_SCORE_CHECKED_LAUNCH(
         (hip_dsa_dense_padding_compact_ns::dense_score<32, 576>), dim3((queries + 1) / 2, batch), dim3(256), 0, stream,
         static_cast<const bf*>(q), static_cast<const bf*>(k), lse, out, denom, queries, keys, 1, scale, flags + groups);
+#if __clang_major__ >= 22
+    if (batch == 1 && queries == 4096 && keys == 4096 &&
+        dense_attn_score::isDeviceArch(getCurrentDeviceId(), {"gfx938"})) {
+        DENSE_ATTN_SCORE_CHECKED_LAUNCH((hip_dsa_dense_padding_full_ns::dense_score_paired_queries<576>),
+                                       dim3(queries / 2), dim3(256), 0, stream, static_cast<const bf*>(q),
+                                       static_cast<const bf*>(k), lse, out, denom, keys, scale, flags + groups);
+        return true;
+    }
+#endif
     DENSE_ATTN_SCORE_CHECKED_LAUNCH((hip_dsa_dense_padding_full_ns::dense_score<64, 576, 256, false>),
                                     dim3(batch * queries), dim3(256), 0, stream, static_cast<const bf*>(q),
                                     static_cast<const bf*>(k), lse, out, denom, queries, keys, 1, scale, nullptr,

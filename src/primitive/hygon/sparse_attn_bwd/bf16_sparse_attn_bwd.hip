@@ -8898,6 +8898,9 @@ void saf_ordered_dkv_wide(
     }
 #if defined(__gfx938__)
     constexpr bool prefetch_inverse = D == 512 && HC == 64 && (K == 2048 || K == 2051) && !QueryBitmap;
+#elif defined(__gfx936__) && __clang_major__ >= 22
+    constexpr bool prefetch_inverse = K == 2051 && D == 512 && HC == 64 && KB == 6 &&
+                                      UseFragmentMask && InvLayout == 0 && !NativePd && !QueryBitmap;
 #else
     constexpr bool prefetch_inverse = false;
 #endif
@@ -9068,7 +9071,12 @@ void saf_ordered_dkv_wide(
                 const int pos = positions[j];
                 if constexpr (buffer_pd) {
                     const unsigned offset = ((unsigned(pos) - 1) * HC + head) * sizeof(uint32_t);
-                    const saf_intx4 value = saf_raw_buffer_load_i32x4(pd_resource, offset, 0, (prefetch_inverse && K == 2051) ? 3 : 0);
+#if defined(__gfx938__)
+                    constexpr int pd_cache = (prefetch_inverse && K == 2051) ? 3 : 0;
+#else
+                    constexpr int pd_cache = 0;
+#endif
+                    const saf_intx4 value = saf_raw_buffer_load_i32x4(pd_resource, offset, 0, pd_cache);
                     staged_pd[j] = {(unsigned)value[0], (unsigned)value[1], (unsigned)value[2], (unsigned)value[3]};
                 } else if (pos && head < InputHeads) {
                     staged_pd[j] = *(const saf_u4e*)(pd + ((size_t)t * K + pos - 1) * InputHeads + head);
@@ -12112,12 +12120,8 @@ void launchBf16SparseAttnBwdOrdered(
     const bool portable_duplicate_chain = H == 64 && plan.stats_snapshot &&
         (K == 2048 || K == 2051) && std::isfinite(scale);
     const bool short_window = H == 64 && D == 512 && V == 512 && (K == 128 || K == 160);
-    constexpr int ShortQueryGroup = 128;
-    const bool long_window_inverse = K == 128 && T >= 8192 && S - T <= 128;
-    const bool short_grouped = short_window && !long_window_inverse &&
-        plan.bitmap_rows_per_group == ShortQueryGroup &&
-        plan.groups == (T - 1) / ShortQueryGroup + 1;
-    if (short_grouped) {
+    if (plan.short_grouped) {
+        const int query_rows = plan.bitmap_rows_per_group;
         const auto launch_short = [&](auto width, auto tile) {
             constexpr int TopK = decltype(width)::value;
             constexpr int KeyRows = decltype(tile)::value;
@@ -12137,12 +12141,12 @@ void launchBf16SparseAttnBwdOrdered(
             hipLaunchKernelGGL((saf_ordered_dkv_wide<TopK, 512, 64, KeyRows / 16,
                                                      false, false, 0, 64, false, true>),
                                dim3(tiles, plan.groups), KeyRows * 8, KeyRows * 68 * sizeof(float), stream,
-                               pd, inverse, operands, guard, partials, activity, T, S, ShortQueryGroup,
+                               pd, inverse, operands, guard, partials, activity, T, S, query_rows,
                                nullptr, bitmap);
             const int fallback_blocks = std::min(256, ((S + 31) / 32) * 3 * plan.groups);
             hipLaunchKernelGGL((saf_deterministic_dkv_vector<512, 256, 2, 3, 64>),
                                dim3(fallback_blocks), 256, 32 * 68 * sizeof(float), stream,
-                               operands, pd, inverse, next, partials, T, H, K, S, ShortQueryGroup,
+                               operands, pd, inverse, next, partials, T, H, K, S, query_rows,
                                plan.groups, guard);
             const dim3 reduce_grid(tiles, KeyRows * 512 / 1024);
             hipLaunchKernelGGL((saf_reduce_active_groups_native<512, KeyRows>), reduce_grid,
@@ -12372,7 +12376,8 @@ void launchBf16SparseAttnBwdOrdered(
     // Reuse the bounded dKV partial allocation for per-call inputs during
     // stats and dQ. Both phases finish before any native dKV owner uses it.
     const bool private_glm_flash_938 = native_dkv && !plan.stats_snapshot && lengths &&
-        (T == 4096 || T == 8192) && S == T && (H == 16 || H == 32) &&
+        (T == 4096 || T == 8192 || (T == 8193 && H == 32)) &&
+        S == T && (H == 16 || H == 32) &&
         K == 2051 && D == 512 && V == 512 && sparseAttnBwdOnGfx938();
     const size_t partial_capacity = size_t(plan.groups) * S * D * sizeof(float);
     const size_t kv_snapshot_bytes = size_t(S) * D * sizeof(bf16);

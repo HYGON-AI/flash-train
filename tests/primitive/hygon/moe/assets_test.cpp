@@ -44,11 +44,14 @@ class MoeAssetsTest : public ::testing::Test {
                std::string_view(properties.gcnArchName).substr(0, 6) == "gfx936";
     }
 
+    bool hasAssemblerOutputs() const { return std::filesystem::is_directory(FTRAIN_MOE_TEST_CODE_OBJECT_DIR); }
+
     std::optional<std::string> previous_directory;
     std::filesystem::path temporary_directory;
 };
 
 TEST_F(MoeAssetsTest, EmbeddedObjectsExactlyMatchAssemblerOutputs) {
+    if (!hasAssemblerOutputs()) { GTEST_SKIP() << "Requires the assembler outputs of the build tree"; }
     size_t count = 0;
     for (const auto& entry : std::filesystem::directory_iterator(FTRAIN_MOE_TEST_CODE_OBJECT_DIR)) {
         if (entry.path().extension() != ".co") { continue; }
@@ -111,6 +114,7 @@ TEST_F(MoeAssetsTest, MissingEmbeddedObjectsAndNullModulesAreRejected) {
 
 TEST_F(MoeAssetsTest, LoadsEveryEmbeddedObjectAndFindsItsKernel) {
     if (!hasGfx936()) { GTEST_SKIP() << "Embedded MoE kernels require gfx936"; }
+    if (!hasAssemblerOutputs()) { GTEST_SKIP() << "Requires the assembler outputs of the build tree"; }
     size_t count = 0;
     for (const auto& entry : std::filesystem::directory_iterator(FTRAIN_MOE_TEST_CODE_OBJECT_DIR)) {
         if (entry.path().extension() != ".co") { continue; }
@@ -129,6 +133,7 @@ TEST_F(MoeAssetsTest, LoadsEveryEmbeddedObjectAndFindsItsKernel) {
 
 TEST_F(MoeAssetsTest, ExplicitOverrideLoadsFromFileAndMissingFilesDoNotFallBack) {
     if (!hasGfx936()) { GTEST_SKIP() << "Embedded MoE kernels require gfx936"; }
+    if (!hasAssemblerOutputs()) { GTEST_SKIP() << "Requires the assembler outputs of the build tree"; }
     setenv("FTRAIN_MOE_ASM_DIR", temporary_directory.c_str(), 1);
     const auto path = assets::resolveCodeObject("ftrain_moe_rs_nn.co");
     hipModule_t module = nullptr;

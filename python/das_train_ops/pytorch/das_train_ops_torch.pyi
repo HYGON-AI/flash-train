@@ -20,12 +20,13 @@ class AGDispatchGroupGemm:
     ENK weights [E_local,N,K]."""
 
     def __init__(self, *, process_group: distributed.ProcessGroup | None = ..., capacity_m: int,
-                 num_experts: int, topk: int, k_dim: int, n_dim: int, weight_layout: TensorLayout,
-                 num_local_experts: int | None = ..., first_local_expert: int = ...) -> None:
+                 etp_size: int | None = ..., num_experts: int, topk: int, k_dim: int, n_dim: int,
+                 weight_layout: TensorLayout) -> None:
         """Collective on every rank: allocates the buffer on the current device.
 
-        capacity_m bounds the token count of the whole group and grows when a call exceeds it. This rank
-        computes num_local_experts experts starting at first_local_expert, all of them by default.
+        capacity_m bounds the token count of the whole group and grows when a call exceeds it. Group ranks
+        r // etp_size form a position and share the num_experts // (world_size // etp_size) experts starting
+        at that position's index; omitted, all ranks form one position and hold all num_experts experts.
         """
 
     @property
@@ -61,12 +62,13 @@ class GroupGemmCombineRS:
     ENK [E_local,N,K_local]."""
 
     def __init__(self, *, process_group: distributed.ProcessGroup | None = ..., capacity_m: int,
-                 num_experts: int, topk: int, k_dim: int, n_dim: int, weight_layout: TensorLayout,
-                 num_local_experts: int | None = ..., first_local_expert: int = ...) -> None:
+                 etp_size: int | None = ..., num_experts: int, topk: int, k_dim: int, n_dim: int,
+                 weight_layout: TensorLayout) -> None:
         """Collective on every rank: allocates the buffer on the current device.
 
-        capacity_m bounds the token count of the whole group and grows when a call exceeds it. This rank
-        computes num_local_experts experts starting at first_local_expert, all of them by default.
+        capacity_m bounds the token count of the whole group and grows when a call exceeds it. Group ranks
+        r // etp_size form a position and share the num_experts // (world_size // etp_size) experts starting
+        at that position's index; omitted, all ranks form one position and hold all num_experts experts.
         """
 
     @property
@@ -102,21 +104,32 @@ class A2ADispatchGroupGemm:
 
     def __init__(self, *, process_group: distributed.ProcessGroup | None = ..., capacity_m: int,
                  etp_size: int, num_experts: int, topk: int, k_dim: int, n_dim: int,
-                 weight_layout: TensorLayout) -> None: ...
+                 weight_layout: TensorLayout) -> None:
+        """capacity_m bounds the token count of the whole group and grows when a call exceeds it; a padded
+        call returns capacity_m*topk rows.
+        """
 
     @property
     def capacity_m(self) -> int: ...
 
     def forward(self, input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor, *,
-                out: torch.Tensor | None = ..., stream: torch.cuda.Stream | None = ...) -> torch.Tensor:
+                padded: bool = ..., out: torch.Tensor | None = ..., stream: torch.cuda.Stream | None = ...
+                ) -> torch.Tensor:
         """Not implemented yet. Collective on every rank: input is this rank's tokens [rows,K] and routing
-        is its [rows,topk] expert ids. Returns the received rows [rows,N], a count that depends on routing.
+        is its [rows,topk] expert ids. Returns the received rows [rows,N], a count that depends on routing
+        and is read back from the device once. padded=True returns [capacity_m*topk,N] instead, with 0 in the
+        rows no expert received, and reads nothing back, so the call can be captured in a CUDA graph; out is
+        only valid with padded=True.
         """
 
     def __call__(self, input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor, *,
-                 out: torch.Tensor | None = ..., stream: torch.cuda.Stream | None = ...) -> torch.Tensor:
+                 padded: bool = ..., out: torch.Tensor | None = ..., stream: torch.cuda.Stream | None = ...
+                 ) -> torch.Tensor:
         """Not implemented yet. Collective on every rank: input is this rank's tokens [rows,K] and routing
-        is its [rows,topk] expert ids. Returns the received rows [rows,N], a count that depends on routing.
+        is its [rows,topk] expert ids. Returns the received rows [rows,N], a count that depends on routing
+        and is read back from the device once. padded=True returns [capacity_m*topk,N] instead, with 0 in the
+        rows no expert received, and reads nothing back, so the call can be captured in a CUDA graph; out is
+        only valid with padded=True.
         """
 
 
@@ -126,17 +139,24 @@ class GroupGemmCombineRSA2A:
 
     def __init__(self, *, process_group: distributed.ProcessGroup | None = ..., capacity_m: int,
                  etp_size: int, num_experts: int, topk: int, k_dim: int, n_dim: int,
-                 weight_layout: TensorLayout) -> None: ...
+                 weight_layout: TensorLayout) -> None:
+        """capacity_m bounds the token count of the whole group and grows when a call exceeds it; a padded
+        call returns capacity_m*topk rows.
+        """
 
     @property
     def capacity_m(self) -> int: ...
 
     def forward(self, input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor,
-                expert_weight: torch.Tensor, *, out: torch.Tensor | None = ...,
+                expert_weight: torch.Tensor, *, padded: bool = ..., out: torch.Tensor | None = ...,
                 stream: torch.cuda.Stream | None = ...) -> torch.Tensor:
-        """Not implemented yet. Collective on every rank: returns this rank's [rows,N]."""
+        """Not implemented yet. Collective on every rank: returns this rank's [rows,N]. padded=True takes the
+        [capacity_m*topk,K] rows A2ADispatchGroupGemm returns with padded=True and reads nothing back.
+        """
 
     def __call__(self, input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor,
-                 expert_weight: torch.Tensor, *, out: torch.Tensor | None = ...,
+                 expert_weight: torch.Tensor, *, padded: bool = ..., out: torch.Tensor | None = ...,
                  stream: torch.cuda.Stream | None = ...) -> torch.Tensor:
-        """Not implemented yet. Collective on every rank: returns this rank's [rows,N]."""
+        """Not implemented yet. Collective on every rank: returns this rank's [rows,N]. padded=True takes the
+        [capacity_m*topk,K] rows A2ADispatchGroupGemm returns with padded=True and reads nothing back.
+        """

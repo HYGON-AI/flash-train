@@ -62,8 +62,26 @@ extern "C" FTrainStatus ftrainProjRmsFwd(FTrainStorageView x, FTrainStorageView 
     if (status == FTRAIN_STATUS_SUCCESS) { status = ftrainArgsSetTensor(args, entry.eps, eps); }
     if (status == FTRAIN_STATUS_SUCCESS) { status = ftrainArgsSetProjRmsFwd(args, entry.proj_rms_fwd, compute_type); }
     if (status == FTRAIN_STATUS_SUCCESS) { status = ftrainPlanCreate(&plan, args); }
+    uint64_t primitive = 0;
+    uint64_t required_workspace_bytes = 0;
+    const uint64_t budget = workspace != nullptr ? workspace_bytes : 0;
     if (status == FTRAIN_STATUS_SUCCESS) {
-        status = ftrainPlanExecutePrimitive(plan, 0, workspace, workspace_bytes, stream);
+        status = ftrainPlanGetPrimitiveRequiredWorkspaceBytes(plan, primitive, &required_workspace_bytes);
+    }
+    if (status == FTRAIN_STATUS_SUCCESS && required_workspace_bytes > budget) {
+        // Keep the Finder order and skip candidates that exceed the caller's workspace budget.
+        uint64_t count = 0;
+        status = ftrainPlanGetNumPrimitives(plan, &count);
+        for (uint64_t i = 1; status == FTRAIN_STATUS_SUCCESS && i < count; ++i) {
+            status = ftrainPlanGetPrimitiveRequiredWorkspaceBytes(plan, i, &required_workspace_bytes);
+            if (status == FTRAIN_STATUS_SUCCESS && required_workspace_bytes <= budget) {
+                primitive = i;
+                break;
+            }
+        }
+    }
+    if (status == FTRAIN_STATUS_SUCCESS) {
+        status = ftrainPlanExecutePrimitive(plan, primitive, workspace, workspace_bytes, stream);
     }
     const ftrain::Result failure = status != FTRAIN_STATUS_SUCCESS ? ftrain::getLastResult() : ftrain::Result{};
     if (plan != nullptr) { ftrainPlanDestroy(plan); }

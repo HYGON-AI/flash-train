@@ -41,6 +41,12 @@ __device__ __forceinline__ __hip_bfloat16 dsa_from_float<__hip_bfloat16>(float v
 template<typename Compute>
 struct DsaMmacTraits {
     static constexpr int k               = sizeof(Compute) == 4 ? 8 : 16;
+#if defined(__gfx92a__) || defined(__gfx946__) || defined(__gfx948__)
+    // The launched tile dimensions use k on every architecture.
+    static constexpr int device_k = sizeof(Compute) == sizeof(float) ? 4 : k;
+#else
+    static constexpr int device_k = k;
+#endif
     static constexpr int vector_elements = 16 / sizeof(Compute);
     static constexpr int dense_dchunk    = sizeof(Compute) == 4 ? 64 : 128;
     static constexpr int sparse_chunk    = sizeof(Compute) == 4 ? 16 : 32;
@@ -100,9 +106,9 @@ static __global__ void __launch_bounds__(SAF_THREADS, 1)
                                  const int* __restrict__ topk_length, void* __restrict__ out, float* __restrict__ lse,
                                  float* __restrict__ max_logits, float* __restrict__ lse_indexer, int indexer_topk,
                                  int T, int H, int D_rt, int D_v, int T_kv, int topk, float softmax_scale) {
-    constexpr int KFRAG      = DsaMmacTraits<C>::k;
-    constexpr int FRAG_ELEMS = sizeof(C) == 4 ? 2 : 4;
-    constexpr int D          = NK * KFRAG;
+    constexpr int KFRAG      = DsaMmacTraits<C>::device_k;
+    constexpr int FRAG_ELEMS = KFRAG / 4;
+    constexpr int D          = NK * DsaMmacTraits<C>::k;
     constexpr int NOUT       = D / 16;
     constexpr int VEC        = DsaMmacTraits<C>::vector_elements;
     constexpr int PAD        = sizeof(C) == 4 ? 10 : 8;
@@ -133,10 +139,10 @@ static __global__ void __launch_bounds__(SAF_THREADS, 1)
         if (n < n_valid) n_valid = n > 0 ? n : 0;
     }
 
-    C qreg[NK][4];
+    C qreg[D / KFRAG][4];
     const int qh = lane_ok ? h : (H - 1);
 #    pragma unroll
-    for (int kk = 0; kk < NK; ++kk) {
+    for (int kk = 0; kk < D / KFRAG; ++kk) {
 #    pragma unroll
         for (int e = 0; e < FRAG_ELEMS; ++e) {
             qreg[kk][e] = lane_ok ? dsa_load_as<C>(q, ((size_t)t * H + qh) * D + kk * KFRAG + g * FRAG_ELEMS + e)
@@ -182,7 +188,7 @@ static __global__ void __launch_bounds__(SAF_THREADS, 1)
         DUFragment<accumulator, 16, 16, KFRAG, float> sacc;
         du_fill_fragment(sacc, 0.0f);
 #    pragma unroll
-        for (int kk = 0; kk < NK; ++kk) {
+        for (int kk = 0; kk < D / KFRAG; ++kk) {
             DUFragment<matrix_a, 16, 16, KFRAG, C, row_major> afr;
 #    pragma unroll
             for (int e = 0; e < FRAG_ELEMS; ++e) afr.x[e] = qreg[kk][e];

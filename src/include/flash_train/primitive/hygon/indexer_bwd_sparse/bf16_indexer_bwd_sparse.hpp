@@ -28,6 +28,9 @@ bool bf16IndexerBwdSparseAlgorithmFits(int heads, int width, int columns);
 
 bool bf16IndexerBwdSparseDenseMmacSupported();
 constexpr int kIndexerBwdSparseOrderedQueryChunk = 128;
+inline constexpr bool bf16IndexerBwdSparseUsesGfx936QueryTiles(int batch, int rows, int keys, int topk) {
+    return batch == 1 && rows == 4096 && keys == 1024 && topk == 512;
+}
 inline constexpr bool bf16IndexerBwdSparseUsesQueryTiles(int batch, int rows, int keys, int topk) {
     return batch == 1 && ((rows >= 2048 && keys == 1024 && topk == 1024) ||
                           (rows == 4096 && keys == 4096 && topk == 2048));
@@ -214,6 +217,7 @@ void launchFp16IndexerBwdSparseOrderedSlots(FTrainStream, const SparseIndexerHas
 void launchFp32IndexerBwdSparseOrderedSlots(FTrainStream, const SparseIndexerHashArgs&, float*, std::size_t);
 
 struct SparseIndexerHashWorkspace {
+    static constexpr std::uint64_t compact_alignment = 16;
     std::uint64_t partial_elements = 0;
     std::uint64_t hash_elements = 0;
     std::uint64_t bitmap_elements = 0;
@@ -223,9 +227,12 @@ struct SparseIndexerHashWorkspace {
     std::size_t shared_bytes = 0;
     std::size_t sort_bytes = 0;
     bool sorted = false;
+    bool compact_partial = false;
 };
 
 std::size_t sparseIndexerSortWorkspace(int slots, int keys);
+bool useCompactSparseIndexerWorkspace(const SparseIndexerHashArgs&, FTrainNumericType,
+                                      const SparseIndexerHashWorkspace&);
 
 void launchSparseIndexerOrderedHash(FTrainStream, const SparseIndexerHashArgs&, FTrainNumericType,
                                     const SparseIndexerHashWorkspace&, void*);

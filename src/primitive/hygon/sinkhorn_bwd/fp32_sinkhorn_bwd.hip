@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <string_view>
 #include <algorithm>
 #include <cstddef>
 
@@ -118,8 +119,16 @@ __device__ __forceinline__ float sk_wave_backward(float v, float g, float eps) {
     return soft * (g - sk_row_sum<HC>(g * soft));
 }
 
+constexpr bool kAiccCompiler = std::string_view(__clang_version__).find("/dcu-aicc/") != std::string_view::npos;
+
 template<typename T, int HC, int IT>
-__global__ void sinkhorn_wave_bwd(const T* go, const float* init, T* gi, int N, float eps) {
+__global__
+#if defined(__gfx938__)
+__launch_bounds__((kAiccCompiler ? 256 : 1024), 1)
+#elif defined(__gfx936__)
+__launch_bounds__((HC == 4 && IT == 20 && kAiccCompiler ? 256 : 1024), 1)
+#endif
+void sinkhorn_wave_bwd(const T* go, const float* init, T* gi, int N, float eps) {
     constexpr int NE = HC * HC;
     const int64_t pos = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t b = pos / NE;

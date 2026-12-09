@@ -41,6 +41,15 @@ struct SparseAttnFwdRegistrationOrderFinder final {
                 sparse_attn_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx938"})) {
                 return std::string("Duplicate576");
             }
+            if ((heads == 8 || heads == 16 || heads == 32) && width == 512 &&
+                problem.getTokens() == 4096 && (keys == 128 || keys == 160 || keys == 640) &&
+                sparse_attn_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"})) {
+                return std::string("MlaPartial2");
+            }
+            if (heads == 64 && width == 512 && keys == 2560 && problem.getTokens() == 8192 &&
+                problem.getKvTokens() == 8192 && sparse_attn_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx938"})) {
+                return std::string("MlaMasked");
+            }
             if ((heads == 8 || heads == 16 || heads == 32) && (width == 512 || width == 576) && keys == 2051) {
                 return std::string("MlaPartial2");
             }

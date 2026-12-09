@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <hip/hip_runtime.h>
 #include "flash_train/error.hpp"
 #include <hip/hip_bf16.h>
@@ -34,6 +35,15 @@ __device__ __forceinline__ uint32_t bf16_pair(float lo, float hi) {
 
 namespace {
 typedef uint16_t csc_bf16;
+
+__device__ __forceinline__ void csc_add_ape_grad(float* address, float value) {
+#if (defined(__gfx936__) || defined(__gfx938__)) && __clang_major__ >= 18
+    asm volatile("global_atomic_add_f32 %0, %1, off" :: "v"(address), "v"(value) : "memory");
+#else
+    atomicAdd(address, value);
+#endif
+}
+
 
 __device__ __forceinline__ float csc_bf16_to_float(uint16_t v) {
     union {
@@ -221,7 +231,7 @@ __global__ void __launch_bounds__(256)
         gs[w.off]         = (csc_bf16)csc_float_to_bf16_rne(ds);
         const int col     = (coff2 && k < ratio) ? j : (coff2 ? (d + j) : j);
         const int ape_row = (k >= ratio) ? (k - ratio) : k;
-        atomicAdd(&gape[ape_row * W + col], ds);
+        csc_add_ape_grad(&gape[ape_row * W + col], ds);
     }
 }
 
@@ -316,7 +326,7 @@ __global__ void __launch_bounds__(128)
                 gkv[off]         = csc_float_to_bf16_rne(g * p[k]);
                 gs[off]          = csc_float_to_bf16_rne(ds);
                 if constexpr (PrivateApe) gape[((size_t)bb * ratio + row) * W + col] = ds;
-                else atomicAdd(gape + (size_t)row * W + col, ds);
+                else csc_add_ape_grad(gape + (size_t)row * W + col, ds);
             }
         }
     } else {
@@ -440,7 +450,7 @@ __global__ void __launch_bounds__(256)
                     const float ds   = csc_ffma_rn(p[z], -sum, csc_fmul_rn(dp, p[z]));
                     gkv[off]         = csc_float_to_bf16_rne(g * p[z]);
                     gs[off]          = csc_float_to_bf16_rne(ds);
-                    atomicAdd(gape + (size_t)row * W + col, ds);
+                    csc_add_ape_grad(gape + (size_t)row * W + col, ds);
                 }
             }
         }
@@ -569,7 +579,7 @@ __global__ void __launch_bounds__(256)
                 gs[v.off]      = csc_float_to_bf16_rne(ds);
                 const int col  = Overlap && k >= ratio ? d + j : j;
                 const int row  = Overlap && k >= ratio ? (int)(k - ratio) : (int)k;
-                atomicAdd(gape + (size_t)row * W + col, ds);
+                csc_add_ape_grad(gape + (size_t)row * W + col, ds);
             }
     }
 }
@@ -613,11 +623,40 @@ __global__ void __launch_bounds__(256)
     const int tok0 = (int)tok;
     __shared__ float maxima[256], denoms[256], sums[256];
     float p[Items], mx = -INFINITY;
+#if defined(__gfx936__)
+    constexpr bool batch_scores = Backward && Dim == 16 && !Overlap;
+#else
+    constexpr bool batch_scores = false;
+#endif
+    if (batch_scores && active) {
+        const int first_row = group * Items;
+        const int score_base = (tok0 + first_row) * W + j;
+        const int ape_base = first_row * W + j;
 #pragma unroll
-    for (int z = 0; z < Items; ++z) {
-        const int k = group * Items + z;
-        p[z]        = active ? csc_window_elem(kv, score, ape, tok0, Ratio, d, W, j, k, bis, Overlap).s : -INFINITY;
-        mx          = fmaxf(mx, p[z]);
+        for (int first = 0; first < Items; first += 4) {
+            unsigned raw_score[4];
+            float bias[4];
+#pragma unroll
+            for (int item = 0; item < 4; ++item) {
+                const int offset = (first + item) * W;
+                raw_score[item] = score[score_base + offset];
+                bias[item] = ape[ape_base + offset];
+            }
+            asm volatile("" :: "v"(raw_score[0]), "v"(raw_score[1]), "v"(raw_score[2]), "v"(raw_score[3]),
+                                "v"(bias[0]), "v"(bias[1]), "v"(bias[2]), "v"(bias[3]));
+#pragma unroll
+            for (int item = 0; item < 4; ++item) {
+                p[first + item] = csc_bf16_to_float(raw_score[item]) + bias[item];
+                mx = fmaxf(mx, p[first + item]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int z = 0; z < Items; ++z) {
+            const int k = group * Items + z;
+            p[z]        = active ? csc_window_elem(kv, score, ape, tok0, Ratio, d, W, j, k, bis, Overlap).s : -INFINITY;
+            mx          = fmaxf(mx, p[z]);
+        }
     }
     maxima[threadIdx.x] = mx;
     __syncthreads();
@@ -638,13 +677,20 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int q = 0; q < Groups; ++q) den += denoms[q * Dim + lane];
     const float g = Backward && active ? csc_bf16_to_float(go[(size_t)bb * d + j]) : 0.f;
-    float sum     = 0.f;
+#if defined(__gfx936__) || defined(__gfx938__)
+    constexpr bool retain_values = Backward && Dim == 16 && !Overlap;
+#else
+    constexpr bool retain_values = false;
+#endif
+    float values[retain_values ? Items : 1];
+    float sum = 0.f;
 #pragma unroll
     for (int z = 0; z < Items; ++z) {
         const int k    = group * Items + z;
         p[z]          /= den;
         const float u  = active ? csc_window_elem(kv, score, ape, tok0, Ratio, d, W, j, k, bis, Overlap).u : 0.f;
-        sum           += csc_fmul_rn(Backward ? csc_fmul_rn(g, u) : u, p[z]);
+        if constexpr (retain_values) values[z] = u;
+        sum += csc_fmul_rn(Backward ? csc_fmul_rn(g, u) : u, p[z]);
     }
     sums[threadIdx.x] = sum;
     __syncthreads();
@@ -658,13 +704,13 @@ __global__ void __launch_bounds__(256)
                 const int k = group * Items + z;
                 if (!(Overlap && k < Ratio && bis == 0)) {
                     const CscWin v = csc_window_elem(kv, score, ape, tok0, Ratio, d, W, j, k, bis, Overlap);
-                    const float dp = csc_fmul_rn(g, v.u);
+                    const float dp = csc_fmul_rn(g, retain_values ? values[z] : v.u);
                     const float ds = csc_ffma_rn(p[z], -sum, csc_fmul_rn(dp, p[z]));
                     gkv[v.off]     = csc_float_to_bf16_rne(g * p[z]);
                     gs[v.off]      = csc_float_to_bf16_rne(ds);
                     const int col  = Overlap && k >= Ratio ? d + j : j;
                     if constexpr (PrivateApe) gape[((size_t)bb * Ratio + k % Ratio) * W + col] = ds;
-                    else atomicAdd(gape + (size_t)(k % Ratio) * W + col, ds);
+                    else csc_add_ape_grad(gape + (size_t)(k % Ratio) * W + col, ds);
                 }
             }
         }
@@ -764,17 +810,197 @@ __global__ void __launch_bounds__(128)
     for (int k = 0; k < Win; ++k) {
         const int col = Overlap && k >= Ratio ? d + j : j;
         if constexpr (PrivateApe) gape[((size_t)blockIdx.x * Ratio + k % Ratio) * W + col] = da[k];
-        else atomicAdd(gape + (size_t)(k % Ratio) * W + col, da[k]);
+        else csc_add_ape_grad(gape + (size_t)(k % Ratio) * W + col, da[k]);
     }
 }
 
+// Adjacent channels share the packed loads. Each channel keeps its FP32 sum order.
+template<int Ratio, bool PrivateApe = true>
+__global__ void __launch_bounds__(128)
+    csa_compressor_bwd_paired(const csc_bf16* __restrict__ kv, const csc_bf16* __restrict__ score,
+                                     const float* __restrict__ ape, const int* __restrict__ cu,
+                                     const int* __restrict__ cuc, const csc_bf16* __restrict__ grad,
+                                     csc_bf16* __restrict__ grad_kv, csc_bf16* __restrict__ grad_score,
+                                     float* __restrict__ grad_ape) {
+    constexpr int Dim = 512;
+    constexpr int Width = 2 * Dim;
+    constexpr int Tokens = 4096;
+    constexpr int Rows = Tokens / Ratio;
+    constexpr int Window = 2 * Ratio;
+    constexpr int Group = 4;
+    const int column = (blockIdx.y * blockDim.x + threadIdx.x) * 2;
+    const int group_row = blockIdx.x * Group;
+    const int compressed_begin = cuc[0];
+    const int compressed_end = cuc[1];
+    const int live_rows = max(0, min(Rows, compressed_end));
+    const int64_t begin = cu[0], end = cu[1];
+    const bool valid_sequence = compressed_begin >= 0 && begin >= 0 && end >= begin &&
+                                end <= Tokens && int64_t(compressed_end) - compressed_begin == (end - begin) / Ratio;
+#if defined(__gfx936__)
+    const bool full_sequence = begin == 0 && end == Tokens && compressed_begin == 0 && compressed_end == Rows;
+#endif
+    float2 bias[Window];
+    float2 ape_grad[Window] = {};
+#pragma unroll
+    for (int k = 0; k < Window; ++k) {
+        const int col = k < Ratio ? column : Dim + column;
+        bias[k] = *reinterpret_cast<const float2*>(ape + (k % Ratio) * Width + col);
+    }
+#pragma unroll 1
+    for (int row = group_row; row < group_row + Group; ++row) {
+#if defined(__gfx936__)
+        if (full_sequence) {
+            // Only the previous-half slots of the final token block lack a consumer.
+            if (row == Rows - 1) {
+#pragma unroll
+                for (int k = 0; k < Ratio; ++k) {
+                    const size_t offset = size_t(Tokens - Ratio + k) * Width + column;
+                    *reinterpret_cast<uint32_t*>(grad_kv + offset) = 0;
+                    *reinterpret_cast<uint32_t*>(grad_score + offset) = 0;
+                }
+            }
+        } else
+#endif
+        {
+            csc_zero_unconsumed(grad_kv, grad_score, cu, cuc, row, Rows, 1, Ratio, Dim, 2, column, Tokens);
+            csc_zero_unconsumed(grad_kv, grad_score, cu, cuc, row, Rows, 1, Ratio, Dim, 2, column + 1, Tokens);
+        }
+        const int64_t relative_row = int64_t(row) - compressed_begin;
+        const int64_t token = begin + relative_row * Ratio;
+        if (!valid_sequence || row >= live_rows || token < begin || token + Ratio > end) continue;
+
+        float probability[2][Window], values[2][Window];
+        float maximum[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int k = 0; k < Window; ++k) {
+            const int col = k < Ratio ? column : Dim + column;
+            float2 logits{-INFINITY, -INFINITY};
+            uint32_t packed_values = 0;
+            if (k >= Ratio || relative_row > 0) {
+                const size_t offset = size_t(token + k - Ratio) * Width + col;
+                const uint32_t packed_score = *reinterpret_cast<const uint32_t*>(score + offset);
+                logits = {csc_bf16_to_float(packed_score) + bias[k].x,
+                          csc_bf16_to_float(packed_score >> 16) + bias[k].y};
+                packed_values = *reinterpret_cast<const uint32_t*>(kv + offset);
+            }
+            probability[0][k] = logits.x;
+            probability[1][k] = logits.y;
+            maximum[0] = fmaxf(maximum[0], logits.x);
+            maximum[1] = fmaxf(maximum[1], logits.y);
+            values[0][k] = csc_bf16_to_float(packed_values);
+            values[1][k] = csc_bf16_to_float(packed_values >> 16);
+        }
+        const uint32_t packed_grad = *reinterpret_cast<const uint32_t*>(grad + size_t(row) * Dim + column);
+        const float dy[2] = {csc_bf16_to_float(packed_grad), csc_bf16_to_float(packed_grad >> 16)};
+        float sum[2] = {};
+#pragma unroll
+        for (int channel = 0; channel < 2; ++channel) {
+            float denominator = 0.f;
+#pragma unroll
+            for (int k = 0; k < Window; ++k) {
+                probability[channel][k] = expf(probability[channel][k] - maximum[channel]);
+                denominator += probability[channel][k];
+            }
+#if defined(__gfx936__)
+            // Match the short-window forward's bounded reciprocal and quotient
+            // refinement. Full division handles exceptional probabilities.
+            bool bounded = denominator >= 1.f && denominator <= Window;
+#pragma unroll
+            for (int k = 0; k < Window; ++k) {
+                const float p = probability[channel][k];
+                bounded &= p >= 0x1p-118f || p == 0.f;
+            }
+            if (bounded && (Ratio == 2 || __clang_major__ >= 18)) {
+                float reciprocal;
+                asm volatile("v_rcp_f32 %0, %1" : "=v"(reciprocal) : "v"(denominator));
+                const float error = csc_ffma_rn(-denominator, reciprocal, 1.f);
+                const float inverse = csc_ffma_rn(error, reciprocal, reciprocal);
+#pragma unroll
+                for (int k = 0; k < Window; ++k) {
+                    const float p = probability[channel][k];
+                    const float quotient = csc_fmul_rn(p, inverse);
+                    const float residual = csc_ffma_rn(-quotient, denominator, p);
+                    const float fraction = csc_ffma_rn(residual, inverse, quotient);
+                    probability[channel][k] = fraction;
+                    sum[channel] += csc_fmul_rn(csc_fmul_rn(dy[channel], values[channel][k]), fraction);
+                }
+                continue;
+            }
+#endif
+#pragma unroll
+            for (int k = 0; k < Window; ++k) {
+                probability[channel][k] /= denominator;
+                sum[channel] += csc_fmul_rn(csc_fmul_rn(dy[channel], values[channel][k]), probability[channel][k]);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < Window; ++k) {
+            if (k < Ratio && relative_row == 0) continue;
+            const int col = k < Ratio ? column : Dim + column;
+            const size_t offset = size_t(token + k - Ratio) * Width + col;
+            const float ds0 = csc_ffma_rn(probability[0][k], -sum[0],
+                                         csc_fmul_rn(csc_fmul_rn(dy[0], values[0][k]), probability[0][k]));
+            const float ds1 = csc_ffma_rn(probability[1][k], -sum[1],
+                                         csc_fmul_rn(csc_fmul_rn(dy[1], values[1][k]), probability[1][k]));
+            *reinterpret_cast<uint32_t*>(grad_kv + offset) =
+                uint32_t(csc_float_to_bf16_rne(dy[0] * probability[0][k])) |
+                (uint32_t(csc_float_to_bf16_rne(dy[1] * probability[1][k])) << 16);
+            *reinterpret_cast<uint32_t*>(grad_score + offset) =
+                uint32_t(csc_float_to_bf16_rne(ds0)) | (uint32_t(csc_float_to_bf16_rne(ds1)) << 16);
+            ape_grad[k].x += ds0;
+            ape_grad[k].y += ds1;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < Window; ++k) {
+        const int col = k < Ratio ? column : Dim + column;
+        if constexpr (PrivateApe) {
+            *reinterpret_cast<float2*>(grad_ape + (size_t(blockIdx.x) * Ratio + k % Ratio) * Width + col) = ape_grad[k];
+        } else {
+            const size_t offset = size_t(k % Ratio) * Width + col;
+            csc_add_ape_grad(grad_ape + offset, ape_grad[k].x);
+            csc_add_ape_grad(grad_ape + offset + 1, ape_grad[k].y);
+        }
+    }
+}
+
+static bool csc_supports_bwd_pairs(const void* kv, const void* score, const void* ape, const void* grad,
+                                           const void* grad_kv, const void* grad_score, const void* partial) {
+    const uintptr_t pointers = reinterpret_cast<uintptr_t>(kv) | reinterpret_cast<uintptr_t>(score) |
+                               reinterpret_cast<uintptr_t>(ape) | reinterpret_cast<uintptr_t>(grad) |
+                               reinterpret_cast<uintptr_t>(grad_kv) | reinterpret_cast<uintptr_t>(grad_score) |
+                               reinterpret_cast<uintptr_t>(partial);
+    if ((pointers & 7) != 0) return false;
+    int device = 0;
+    hipDeviceProp_t props{};
+    return hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&props, device) == hipSuccess &&
+           strncmp(props.gcnArchName, "gfx936", 6) == 0;
+}
+
 // Each dAPE element is reduced across disjoint CTA partials in fixed order.
+template<bool ShortWindow>
 __global__ void csc_reduce_ordered_ape(const float* partial, float* output, int rows, int columns) {
     const int lane = threadIdx.x, column = blockIdx.x * 32 + (lane & 31), part = lane >> 5;
     __shared__ float sums[256];
     float sum = 0.0f;
     if (column < columns) {
-        for (int row = part; row < rows; row += 8) sum += partial[size_t(row) * columns + column];
+        int64_t row = part;
+#if defined(__gfx936__)
+        if constexpr (ShortWindow) {
+            // Independent loads overlap while the FP32 additions retain their order.
+            for (; row + 24 < rows; row += 32) {
+                const float p0 = partial[size_t(row) * columns + column];
+                const float p1 = partial[size_t(row + 8) * columns + column];
+                const float p2 = partial[size_t(row + 16) * columns + column];
+                const float p3 = partial[size_t(row + 24) * columns + column];
+                sum += p0;
+                sum += p1;
+                sum += p2;
+                sum += p3;
+            }
+        }
+#endif
+        for (; row < rows; row += 8) sum += partial[size_t(row) * columns + column];
     }
     sums[lane] = sum;
     __syncthreads();
@@ -835,7 +1061,18 @@ bool launchBf16CSACompressorBwdOrdered(FTrainStream stream, const void* kv, cons
     const auto* dy = static_cast<const csc_bf16*>(go);
     auto* dk = static_cast<csc_bf16*>(gkv);
     auto* ds = static_cast<csc_bf16*>(gs);
-    if (group == 4 && ratio == 2) {
+    const bool paired = Overlap && group == 4 && dim == 512 && num_sequences == 1 && total_tokens == 4096 &&
+                        (ratio == 2 || ratio == 4) && rows == 4096 / ratio &&
+                        csc_supports_bwd_pairs(k, s, ape, dy, dk, ds, partial);
+    if (paired) {
+        if (ratio == 2) {
+            hipLaunchKernelGGL(csa_compressor_bwd_paired<2>, dim3(partial_rows, 2), 128, 0, stream,
+                               k, s, ape, cu, cuc, dy, dk, ds, partial);
+        } else {
+            hipLaunchKernelGGL(csa_compressor_bwd_paired<4>, dim3(partial_rows, 2), 128, 0, stream,
+                               k, s, ape, cu, cuc, dy, dk, ds, partial);
+        }
+    } else if (group == 4 && ratio == 2) {
         hipLaunchKernelGGL((csa_compressor_short_bwd_kernel<2, Overlap, 4, true>),
                            dim3(partial_rows, (dim + 127) / 128), 128, 0, stream,
                            k, s, ape, cu, cuc, dy, dk, ds, partial, rows, num_sequences, dim, total_tokens);
@@ -869,8 +1106,13 @@ bool launchBf16CSACompressorBwdOrdered(FTrainStream stream, const void* kv, cons
         }
     }
     if (hipGetLastError() != hipSuccess) return false;
-    hipLaunchKernelGGL(csc_reduce_ordered_ape, dim3((columns + 31u) / 32u), 256, 0, stream,
-                       partial, gape, partial_rows, columns);
+    if (group == 4) {
+        hipLaunchKernelGGL(csc_reduce_ordered_ape<true>, dim3((columns + 31u) / 32u), 256, 0, stream,
+                           partial, gape, partial_rows, columns);
+    } else {
+        hipLaunchKernelGGL(csc_reduce_ordered_ape<false>, dim3((columns + 31u) / 32u), 256, 0, stream,
+                           partial, gape, partial_rows, columns);
+    }
     return hipGetLastError() == hipSuccess;
 }
 
@@ -923,11 +1165,23 @@ hipLaunchKernelGGL(csa_compressor_bwd_kernel, grid, 256, 0, stream, (const csc_b
     }
 }else if constexpr (Implementation::kShortRows4) {
     if constexpr (OVERLAP) {
-        hipLaunchKernelGGL((csa_compressor_short_bwd_kernel<Implementation::kShortRatio, true, 4>),
+        constexpr int Ratio = Implementation::kShortRatio;
+        // The wider CSA4 atomic path is profitable with the native FP32 atomics.
+        if ((Ratio == 2 || __clang_major__ >= 18) &&
+            head_dim == 512 && coff == 2 && total_tokens == 4096 && num_sequences == 1 &&
+            ratio == Ratio && total_comp == 4096 / Ratio &&
+            csc_supports_bwd_pairs(kv, score, ape, grad_compressed, grad_kv, grad_score, grad_ape)) {
+            hipLaunchKernelGGL((csa_compressor_bwd_paired<Ratio, false>), dim3(total_comp / 4, 2), 128, 0, stream,
+                               static_cast<const csc_bf16*>(kv), static_cast<const csc_bf16*>(score),
+                               ape, cu_seqlens, cu_seqlens_comp, static_cast<const csc_bf16*>(grad_compressed),
+                               static_cast<csc_bf16*>(grad_kv), static_cast<csc_bf16*>(grad_score), grad_ape);
+        } else {
+            hipLaunchKernelGGL((csa_compressor_short_bwd_kernel<Ratio, true, 4>),
                            dim3((total_comp + 4 - 1) / 4, (head_dim + 127) / 128), 128, 0, stream, (const csc_bf16*)kv,
                            (const csc_bf16*)score, ape, cu_seqlens, cu_seqlens_comp, (const csc_bf16*)grad_compressed,
                            (csc_bf16*)grad_kv, (csc_bf16*)grad_score, grad_ape, total_comp, num_sequences, head_dim,
                            total_tokens);
+        }
     } else {
         hipLaunchKernelGGL((csa_compressor_short_bwd_kernel<Implementation::kShortRatio, false, 4>),
                            dim3((total_comp + 4 - 1) / 4, (head_dim + 127) / 128), 128, 0, stream, (const csc_bf16*)kv,

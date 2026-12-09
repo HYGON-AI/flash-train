@@ -12,6 +12,10 @@
 
 namespace ftrain {
 
+namespace proj_rms_compute_h_fwd {
+bool isAiccBuild() noexcept;
+}  // namespace proj_rms_compute_h_fwd
+
 // Rank fixed primitives within the input precision chain; isApplicable checks shape and device support.
 // The historical Finder name remains stable for environment controls.
 struct ProjRmsComputeHFwdRegistrationOrderFinder final {
@@ -46,6 +50,12 @@ struct ProjRmsComputeHFwdRegistrationOrderFinder final {
             if (problem.supportsAllOutputSplit() ||
                 (problem.supportsAllOutputSplit(true) &&
                  (proj_rms_compute_h_fwd::isDeviceArch(device, {"gfx938"}) || (offset_inputs && proj_rms_compute_h_fwd::isDeviceArch(device, {"gfx936", "gfx938"}))))) {
+                // The shorter producer tiles improve gfx936 AICC throughput for V4.1 Flash geometry.
+                if (m == 4096 && n == 24 && k == 20480 && !offset_inputs &&
+                    proj_rms_compute_h_fwd::isDeviceArch(device, {"gfx936"}) &&
+                    proj_rms_compute_h_fwd::isAiccBuild()) {
+                    return std::string("AllOutputSplit16");
+                }
                 if (n == 24 && k == 16384 && m >= 8192 && proj_rms_compute_h_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx938"}))
                     return std::string(m >= 16384 ? "AllOutputSplit2" : "AllOutputSplit4");
                 const bool row_tail = k == 8192 && m > 2048 && m <= 2160 && m % 64 != 0;

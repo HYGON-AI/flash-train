@@ -320,6 +320,24 @@ __device__ __forceinline__ static void saf_nt_store_u32(void* p, unsigned int v)
 // contiguous and can use one x4 atomic instead of four scalar atomics.
 using saf_floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 
+__device__ __forceinline__ static void saf_atomic_add4(float* dst, saf_floatx4 value) {
+#if defined(__gfx92a__)
+    #pragma unroll
+    for (int element = 0; element < 4; ++element)
+        atomicAdd(dst + element, value[element]);
+#elif defined(__gfx938__) && __clang_major__ >= 22
+    // AICC lowers the legacy HCU builtin to an unsupported vector CAS.
+    // dKV does not consume the previous contents of the destination.
+    const uint64_t address = reinterpret_cast<uint64_t>(dst);
+    asm volatile("global_atomic_add_f32_x4 %0, %1, off"
+                 :: "v"(address), "v"(value) : "memory");
+#elif defined(__gfx938__)
+    __builtin_hcu_global_atomic_fadd_f32_x4(dst, value);
+#else
+    __builtin_amdgcn_global_atomic_fadd_v4f32(reinterpret_cast<saf_floatx4*>(dst), value);
+#endif
+}
+
 __device__ __forceinline__ static void saf_atomic_add_mmac_row(float* row16, int g, float x0, float x1, float x2,
                                                                float x3) {
     const float p0 = __shfl_xor(x0, 16, 64);
@@ -339,11 +357,7 @@ __device__ __forceinline__ static void saf_atomic_add_mmac_row(float* row16, int
     v[1] = (g & 2) ? q3 : y1;
     v[2] = (g & 2) ? y2 : q0;
     v[3] = (g & 2) ? y3 : q1;
-#        if defined(__gfx938__)
-    __builtin_hcu_global_atomic_fadd_f32_x4(row16 + 4 * g, v);
-#        else
-    __builtin_amdgcn_global_atomic_fadd_v4f32((saf_floatx4*)(row16 + 4 * g), v);
-#        endif
+    saf_atomic_add4(row16 + 4 * g, v);
 }
 
 // The fused2-only variant writes the MMAC's native interleaved four-column
@@ -356,11 +370,7 @@ __device__ __forceinline__ static void saf_atomic_add_mmac_row_swizzled(float* r
     v[1] = x1;
     v[2] = x2;
     v[3] = x3;
-#        if defined(__gfx938__)
-    __builtin_hcu_global_atomic_fadd_f32_x4(row16 + 4 * g, v);
-#        else
-    __builtin_amdgcn_global_atomic_fadd_v4f32((saf_floatx4*)(row16 + 4 * g), v);
-#        endif
+    saf_atomic_add4(row16 + 4 * g, v);
 }
 
 #endif  // supported gfx archs
@@ -904,7 +914,8 @@ __device__ __forceinline__ void saf_bounded_exp_pairs(
 
 template<int ND, int NDS_TEMPLATE, int TOPK = 0, int PHASE = 0, int GDKV = 5, bool SPLIT_ROLES = false, int DQ_WAVES = 4,
          bool DQ_BUFFER = false, bool DQ_KBUFFER = false, int FIXED_H = 0, bool FUSE_DKV = false,
-         int DISPATCH_GUARD = 0, bool ORDERED = false, bool FULL_VALUES = false, bool TRIM_MASKED_SUFFIX = false, bool NativePd = false, bool UseDirectStats = true, bool PackOrderedOperands = false, bool CoherentK = false, bool Csa2NativeStores = false, bool SkipPadded = false>
+         int DISPATCH_GUARD = 0, bool ORDERED = false, bool FULL_VALUES = false, bool TRIM_MASKED_SUFFIX = false, bool NativePd = false, bool UseDirectStats = true, bool PackOrderedOperands = false, bool CoherentK = false, bool Csa2NativeStores = false, bool SkipPadded = false,
+         bool DirectGlmStats = false, bool BatchGlmDqSignal = false, bool WavePackGlmOperands = false>
 __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1) sparse_attn_bwd_fused2_kernel(
     const bf16* __restrict__ q,           // (T, H, D)
     const bf16* __restrict__ kv,          // (T_kv, D)
@@ -1055,6 +1066,16 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 #endif
     const int KLD1 = AlignedScoreK ? D + 8 : PHASE == 1 ? D + 4 : D + 24;
 #if defined(__gfx938__)
+    constexpr bool direct_glm_stats = DirectGlmStats;
+#else
+    constexpr bool direct_glm_stats = false;
+#endif
+    static_assert(!DirectGlmStats || (ND == 36 && NDS == 9 && PHASE == 1 &&
+                  TOPK == 2048 && FIXED_H == 64 && FUSE_DKV && DISPATCH_GUARD == 5 && UseDirectStats));
+    constexpr int glm_main_pitch = 512 + 4, glm_rope_pitch = 64 + 4;
+    constexpr int glm_rope_base = CH * glm_main_pitch;
+    static_assert(!DirectGlmStats || (glm_rope_base + CH * glm_rope_pitch) * 2 <= CH * (D + 24) * 2);
+#if defined(__gfx938__)
     constexpr bool SlimDq = NativePd && PHASE == 4 && ND == 32 && NDS == 16 &&
         TOPK == 2051 && FIXED_H == 64 && DQ_WAVES == 4 && DQ_KBUFFER;
 #else
@@ -1139,8 +1160,17 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 
     // One 16-bit mask per logical key tile replaces repeated global index
     // ballots, including rows whose physical sparse list contains holes.
+#if defined(__gfx936__)
+    constexpr bool GlmFlashTpRegisterStats = PHASE == 1 && ND == 32 && NDS == 8 && TOPK == 2051 &&
+        GDKV == 5 && (FIXED_H == 8 || FIXED_H == 16 || FIXED_H == 32) && !FUSE_DKV &&
+        DISPATCH_GUARD == 6 && !ORDERED && UseDirectStats;
+#else
+    constexpr bool GlmFlashTpRegisterStats = false;
+#endif
+    constexpr bool GlmFlashTpStats = GlmFlashTpRegisterStats && FIXED_H != 8;
     constexpr bool CACHE_TILE_MASK = !SlimDq && ((PHASE == 1 || PHASE == 4) &&
-        ((ND == 32 && TOPK > 0 && (TOPK <= 2048 || (TOPK == 2051 && (FIXED_H == 64 || glm_short_dq)))) ||
+        ((ND == 32 && TOPK > 0 && (TOPK <= 2048 ||
+          (TOPK == 2051 && (FIXED_H == 64 || glm_short_dq || GlmFlashTpStats)))) ||
          (ND == 36 && (TOPK == 2048 || TOPK == 2051))));
     __shared__ uint16_t tile_masks[CACHE_TILE_MASK ? ((TOPK + 63) / 64) * 4 : 1];
     bool all_keys_valid = false;
@@ -1247,7 +1277,14 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 #if defined(__gfx938__)
     constexpr bool DQ_NATIVE_LIT = (Csa2NativeStores && PHASE == 4 && ND == 32 && NDS == 16 && TOPK == 640) || (ND == 32 || wide_dq) && DQ_PAIR_PADDING && !FUSE_DKV;
 #endif
-    constexpr int DQ_READ_GROUP = DQ_PAIR_PADDING ? 2 : 4;
+#if defined(__gfx938__)
+    constexpr bool SmallRopeDq = PHASE == 4 && ND == 36 && NDS == 16 && TOPK == 2048 &&
+        GDKV == 5 && SPLIT_ROLES && DQ_WAVES == 4 && DQ_BUFFER && DQ_KBUFFER &&
+        FIXED_H == 8 && !FUSE_DKV && DISPATCH_GUARD == 0;
+#else
+    constexpr bool SmallRopeDq = false;
+#endif
+    constexpr int DQ_READ_GROUP = (DQ_PAIR_PADDING || SmallRopeDq) ? 2 : 4;
     // NDS8 gathers one key per lane; NDS16 gathers two.
     int dq_future_index[(16 * (SLICE / 8) + THREADS - 1) / THREADS];
     bool dq_future_ready          = false;
@@ -1260,20 +1297,41 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
     // when its P/dS work overlaps another stream.
 #if defined(__gfx938__)
     constexpr int kv_cache_policy = CoherentK ? 1 : 0;
+    // These variants are launched for bounded GLM TP key pools. Stage all K
+    // payloads in registers so concurrent streams avoid direct-to-LDS copies.
+    constexpr bool GroupedTpStats = PHASE == 1 && GDKV == 5 &&
+        !FUSE_DKV && DISPATCH_GUARD == 0 &&
+        ((ND == 32 && TOPK == 2051 && (FIXED_H == 16 || FIXED_H == 32)) ||
+         (ND == 36 && TOPK == 2048 && FIXED_H == 32));
 #else
     constexpr int kv_cache_policy = 0;
+    constexpr bool GroupedTpStats = false;
+#endif
+    constexpr bool register_csa_stats =
+#if defined(__gfx936__)
+        PHASE == 1 && ND == 32 && NDS == 8 && TOPK == 640 && GDKV == 5 &&
+        !FUSE_DKV && DISPATCH_GUARD == 0 &&
+        ((FIXED_H == 64 && !ORDERED) || (FIXED_H == 0 && ORDERED && UseDirectStats));
+#else
+        false;
+#endif
+#if defined(__gfx936__)
+    constexpr bool h64_register_stats = PHASE == 1 && ND == 32 && NDS == 8 && (TOPK == 0 || TOPK == 640) &&
+        GDKV == 5 && FIXED_H == 64 && !FUSE_DKV && !ORDERED && DISPATCH_GUARD == 0;
+#else
+    constexpr bool h64_register_stats = false;
 #endif
     constexpr bool REGISTER_LONG_STATS =
 #if defined(__gfx938__)
-        PHASE == 1 &&
+        GroupedTpStats || (PHASE == 1 &&
         ((ND == 32 && (TOPK == 640 || (ORDERED &&
           (((TOPK == 2048 || TOPK == 2051) && FIXED_H == 64) || (TOPK == 1024 && FIXED_H == 0))))) ||
          (ND == 36 && (TOPK == 2048 || TOPK == 2051) &&
-          ((FIXED_H == 64 && FUSE_DKV) || DISPATCH_GUARD == 16)));
+          ((FIXED_H == 64 && FUSE_DKV) || DISPATCH_GUARD == 16))));
 #elif defined(__gfx936__)
-        PHASE == 1 && (TOPK == 2048 || TOPK == 2051) &&
-        ((FIXED_H == 64 && ((ND == 32 && ORDERED) || (ND == 36 && FUSE_DKV))) ||
-         (ND == 36 && DISPATCH_GUARD == 16));
+        h64_register_stats || register_csa_stats || GlmFlashTpRegisterStats || (PHASE == 1 && (TOPK == 2048 || TOPK == 2051) &&
+            ((FIXED_H == 64 && ((ND == 32 && ORDERED) || (ND == 36 && FUSE_DKV))) ||
+             (ND == 36 && DISPATCH_GUARD == 16)));
 #else
         false;
 #endif
@@ -1281,13 +1339,19 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
     // Issue the four K loads as a group before writing the repaired LDS tile.
     constexpr bool GROUP_D512 = ND == 32 && (TOPK == 640 || TOPK == 1024 || TOPK == 2048);
 #else
-    constexpr bool GROUP_D512 = false;
+    constexpr bool GROUP_D512 = register_csa_stats || h64_register_stats;
 #endif
     #if defined(__gfx938__)
     constexpr bool fixed_c4_stats = PHASE == 1 && ND == 32 && TOPK == 1152 &&
         FIXED_H == 64 && ORDERED && !FUSE_DKV && !UseDirectStats;
 #else
     constexpr bool fixed_c4_stats = false;
+#endif
+#if defined(__gfx938__)
+    constexpr bool FixedStatsSlots = PHASE == 1 && ND == 36 && FIXED_H == 8 &&
+        TOPK == 2048 && !FUSE_DKV && DISPATCH_GUARD == 0;
+#else
+    constexpr bool FixedStatsSlots = false;
 #endif
     const uint64_t c4_kv_address = reinterpret_cast<uint64_t>(kv);
     const saf_intx4 c4_kv_desc = {
@@ -1366,6 +1430,28 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
             }
             return count;
         }
+        if constexpr (FixedStatsSlots) {
+            // Keep each lane's four complete fragments and optional RoPE
+            // fragment in known VGPRs across the gather and LDS write.
+            #pragma unroll
+            for (int slot = 0; slot < PREF1 / 2; ++slot) {
+                const int element = threadIdx.x + slot * THREADS;
+                uint64_t low = 0, high = 0;
+                if (element < ck * d8n) {
+                    const int key = kt * CH + element / d8n;
+                    const int index = load_index(key);
+                    if (key < n_valid_t && index >= 0 && index < T_kv) {
+                        const auto* src = reinterpret_cast<const uint64_t*>(
+                            kv + size_t(index) * D + col0 + (element % d8n) * 8);
+                        low = src[0];
+                        high = src[1];
+                    }
+                }
+                regs[2 * slot] = low;
+                regs[2 * slot + 1] = high;
+            }
+            return PREF1 / 2;
+        }
         int cnt = 0;
         if (all_keys_valid && kt * CH + ck <= n_valid_t) {
             for (int u = threadIdx.x; u < ck * d8n; u += THREADS) {
@@ -1407,9 +1493,12 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
             return;
         }
 #    pragma unroll
-        for (int j = 0; j < (PHASE == 4 && (ND == 32 || ND == 36) ? (16 * (SLICE / 8) + THREADS - 1) / THREADS : cnt);
-             j++) {
+        for (int j = 0; j < (FixedStatsSlots ? PREF1 / 2 : PHASE == 4 && (ND == 32 || ND == 36)
+             ? (16 * (SLICE / 8) + THREADS - 1) / THREADS : cnt); j++) {
             int u  = threadIdx.x + j * THREADS;
+            if constexpr (FixedStatsSlots) {
+                if (cnt == 0 || u >= ck * d8n) continue;
+            }
             int n  = u / d8n;
             int d8 = u - n * d8n;
             // Matrix-read dQ uses contiguous [D/32][16 keys][32 columns] tiles.
@@ -1466,20 +1555,34 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
         constexpr int QD_CACHE = FUSE_DKV ? ND : VALUE_ND;  // dO cached in registers across chunks
         constexpr int QCACHE   = ND;                        // Q cached in registers across chunks
         DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> qf[QCACHE], df[QD_CACHE];
-        constexpr bool GLM_ORDERED_STATS =
-            ORDERED && PHASE == 1 && FIXED_H == 64 &&
-            (TOPK == 2048 || TOPK == 2051);
+        constexpr bool FixedGlmStats = GlmFlashTpStats ||
+            (ORDERED && PHASE == 1 && FIXED_H == 64 && (TOPK == 2048 || TOPK == 2051));
+        constexpr bool GlmH16Stats =
+#if defined(__gfx938__)
+            PHASE == 1 && ND == 36 && NDS == 9 && FIXED_H == 16 && TOPK == 2048;
+#else
+            false;
+#endif
+        constexpr bool GlmRopeTp936 =
+#if defined(__gfx936__)
+            PHASE == 1 && ND == 36 && NDS == 9 && TOPK == 2048 &&
+            (FIXED_H == 16 || FIXED_H == 32);
+#else
+            false;
+#endif
+        // Share the K operand cache mapping with the dQ consumer.
+        constexpr unsigned score_cache_map = GlmH16Stats ? 0u : 0x40000000u;
         auto load_d = [&](int kk, DUFragment<matrix_a, 16, 16, 16, hbf16, row_major>& dfr) {
             const int row_h = lane_ok ? h : (H - 1);
             const hbf16* dp = (const hbf16*)(drow + (size_t)row_h * value_stride + kk * 16);
-            if constexpr (GLM_ORDERED_STATS || (ND == 32 && FIXED_H == 64 && PHASE == 1 && TOPK == 1152 &&
+            if constexpr (FixedGlmStats || (ND == 32 && FIXED_H == 64 && PHASE == 1 && TOPK == 1152 &&
                            (DISPATCH_GUARD == 3 || DISPATCH_GUARD == 4) && !FUSE_DKV) ||
                           (ND == 32 && FIXED_H == 128 && PHASE == 1 && TOPK == 1152 && DISPATCH_GUARD == 0 &&
                            !FUSE_DKV) ||
-                          (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1)) {
+                          (GlmH16Stats || GlmRopeTp936 || (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1))) {
                 const uint64_t address = (uint64_t)drow;
                 const saf_u4e desc     = {(unsigned)address,
-                                          (unsigned)(address >> 32) | ((value_stride * 2) << 16) | 0x40000000u,
+                                          (unsigned)(address >> 32) | ((value_stride * 2) << 16) | score_cache_map,
                                           (unsigned)FIXED_H, 0x00020000u};
                 auto packed = __builtin_amdgcn_buffer_load_dwordx2(desc, row_h, (kk * 16 + g * 4) * 2, false, false);
                 *(uint64_t*)&dfr.x[0] = *(const uint64_t*)&packed;
@@ -1509,13 +1612,13 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                 __builtin_memcpy(qfr.x, &packed, sizeof(packed));
             } else
 #endif
-            if constexpr (GLM_ORDERED_STATS || (ND == 32 && FIXED_H == 64 && PHASE == 1 && TOPK == 1152 &&
+            if constexpr (FixedGlmStats || (ND == 32 && FIXED_H == 64 && PHASE == 1 && TOPK == 1152 &&
                            (DISPATCH_GUARD == 3 || DISPATCH_GUARD == 4) && !FUSE_DKV) ||
                           (ND == 32 && FIXED_H == 128 && PHASE == 1 && TOPK == 1152 && DISPATCH_GUARD == 0 &&
                            !FUSE_DKV) ||
-                          (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1)) {
+                          (GlmH16Stats || GlmRopeTp936 || (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1))) {
                 const uint64_t address = (uint64_t)qrow;
-                const saf_u4e desc     = {(unsigned)address, (unsigned)(address >> 32) | ((D * 2) << 16) | 0x40000000u,
+                const saf_u4e desc     = {(unsigned)address, (unsigned)(address >> 32) | ((D * 2) << 16) | score_cache_map,
                                           (unsigned)FIXED_H, 0x00020000u};
                 auto packed = __builtin_amdgcn_buffer_load_dwordx2(desc, row_h, (kk * 16 + g * 4) * 2, false, false);
                 *(uint64_t*)&qfr.x[0] = *(const uint64_t*)&packed;
@@ -1531,12 +1634,12 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
         // dO has the same re-read pattern as Q (one A-fragment per 16-d tile,
         // re-read every key chunk); cache it once per block so pass-1 touches
         // dO from DRAM a single time instead of once per chunk.
-        if constexpr (GLM_ORDERED_STATS || (REUSE_DOT && ND == 32 &&
+        if constexpr (FixedGlmStats || (REUSE_DOT && ND == 32 &&
                        ((TOPK == 128 || TOPK == 160) ||
                         (TOPK == 1152 && (DISPATCH_GUARD == 3 || DISPATCH_GUARD == 4) && !FUSE_DKV))) ||
-                      (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1)) {
+                      (GlmH16Stats || GlmRopeTp936 || (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1))) {
             // Batch independent prologue loads; retain original FP32 product order.
-            constexpr int DOT_BATCH = TOPK == 1152 || ND == 36 || GLM_ORDERED_STATS ? 4 : 8;
+            constexpr int DOT_BATCH = TOPK == 1152 || ND == 36 || FixedGlmStats ? 4 : 8;
 // Short CSA batching remains unchanged.
 // Issue a small group of independent dO/O loads before consuming
 // them. Preserve ascending kk/element FP32 dot accumulation.
@@ -1547,14 +1650,14 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                 for (int j = 0; j < DOT_BATCH; j++) {
                     load_d(kk + j, df[kk + j]);
                     if (avg_enabled) {
-                        if constexpr (GLM_ORDERED_STATS || (ND == 32 && FIXED_H == 64 && PHASE == 1 && TOPK == 1152 &&
+                        if constexpr (FixedGlmStats || (ND == 32 && FIXED_H == 64 && PHASE == 1 && TOPK == 1152 &&
                                        (DISPATCH_GUARD == 3 || DISPATCH_GUARD == 4) && !FUSE_DKV) ||
                                       (ND == 32 && FIXED_H == 128 && PHASE == 1 && TOPK == 1152 &&
                                        DISPATCH_GUARD == 0 && !FUSE_DKV) ||
-                                      (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1)) {
+                                      (GlmH16Stats || GlmRopeTp936 || (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1))) {
                             const uint64_t address = (uint64_t)orow;
                             const saf_u4e desc = {(unsigned)address,
-                                                  (unsigned)(address >> 32) | ((value_stride * 2) << 16) | 0x40000000u,
+                                                  (unsigned)(address >> 32) | ((value_stride * 2) << 16) | score_cache_map,
                                                   (unsigned)FIXED_H, 0x00020000u};
                             auto packed = __builtin_amdgcn_buffer_load_dwordx2(desc, h, ((kk + j) * 16 + g * 4) * 2,
                                                                                false, false);
@@ -1621,10 +1724,11 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 #else
         constexpr bool RegisterC4 = false;
 #endif
-        constexpr bool DIRECT_STATS = (UseDirectStats || RegisterC4) && PHASE == 1 && (ND == 32 || ND == 36);
+        constexpr bool DIRECT_STATS = (UseDirectStats || RegisterC4 || GroupedTpStats || GlmH16Stats || (GlmRopeTp936 && !ORDERED)) &&
+            PHASE == 1 && (ND == 32 || ND == 36);
         typedef int StatsDescriptor __attribute__((ext_vector_type(4)));
         const uint64_t kv_addr        = (uint64_t)kv;
-        const StatsDescriptor kv_desc = {(int)(uint32_t)kv_addr, (int)((kv_addr >> 32) | 0x40000000u), (int)0x80000000u,
+        const StatsDescriptor kv_desc = {(int)(uint32_t)kv_addr, (int)((kv_addr >> 32) | score_cache_map), (int)0x80000000u,
                                          0x00020000};
         constexpr bool ORDERED_LONG_INDEX_AHEAD =
 #if defined(__gfx938__)
@@ -1632,12 +1736,12 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 #else
             false;
 #endif
-        constexpr bool STATS_INDEX_AHEAD = ORDERED_LONG_INDEX_AHEAD ||
+        constexpr bool STATS_INDEX_AHEAD = GlmFlashTpStats || ORDERED_LONG_INDEX_AHEAD ||
             (PHASE == 1 && ND == 32 && TOPK == 1152 && (DISPATCH_GUARD == 3 || DISPATCH_GUARD == 4) && !FUSE_DKV) ||
-            (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1);
+            (GlmH16Stats || GlmRopeTp936 || (ND == 36 && (FIXED_H == 32 || FIXED_H == 64) && (TOPK == 2048 || TOPK == 2051) && PHASE == 1));
         const uint64_t stats_index_address     = (uint64_t)irow;
         const saf_intx4 stats_index_descriptor = {(int)(uint32_t)stats_index_address,
-                                                  (int)((stats_index_address >> 32) | 0x40000000u), (int)0x80000000u,
+                                                  (int)((stats_index_address >> 32) | score_cache_map), (int)0x80000000u,
                                                   0x00020000};
         const auto publish_score_row = [&](int group, const saf_intx4& data) {
         const int row = warp + group * 4;
@@ -1651,6 +1755,19 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
         } else {
             __builtin_memcpy(dst, &data, sizeof(saf_intx4));
         }
+    };
+    const auto stats_lds_pair_address = [&](int pair) {
+        const int row = lane & 15;
+        const int col = ((lane >> 4) ^ (AlignedScoreK ? row >> 3 : 0)) * 4;
+        if constexpr (direct_glm_stats) {
+            if (pair >= 16) {
+                const int physical_row = (row & 3) * 4 + (row >> 2);
+                return unsigned(size_t(k_lds + glm_rope_base + physical_row * glm_rope_pitch +
+                                       col + (pair - 16) * 32));
+            }
+            return unsigned(size_t(k_lds + row * glm_main_pitch + col + pair * 32));
+        }
+        return unsigned(size_t(k_lds + row * KLD1 + col + pair * 32));
     };
     auto gather_stats                      = [&](int kt, const int* future_keys = nullptr) {
             if constexpr (DIRECT_STATS) {
@@ -1678,7 +1795,50 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                         STATS_INDEX_AHEAD && future_keys ? future_keys[j] : (ki < n_valid_t ? load_index(ki) : -1);
                 }
                 asm volatile("" ::"v"(keys[0]), "v"(keys[1]), "v"(keys[2]), "v"(keys[3]) : "memory");
-                if constexpr (RegisterC4 || (REGISTER_LONG_STATS &&
+                if constexpr (direct_glm_stats) {
+                    const bool full = all_keys_valid && (kt + 1) * CH <= n_valid_t;
+                    const auto copy_tile = [&](auto full_tile) {
+                        constexpr bool Full = decltype(full_tile)::value;
+                        bool valid[4];
+#    pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int row = warp + 4 * j;
+                            const int key = keys[j];
+                            valid[j] = Full || (kt * CH + row < n_valid_t && key >= 0 && key < T_kv);
+                            auto* dest = k_lds + row * glm_main_pitch;
+                            if (valid[j]) {
+                                __builtin_amdgcn_raw_buffer_load_lds(
+                                    kv_desc, (__attribute__((address_space(3))) int*)dest, 16,
+                                    key * (D * 2) + lane * 16, 0, 0, 0);
+                            } else {
+                                auto* zeros = reinterpret_cast<uint64_t*>(dest + lane * 8);
+                                zeros[0] = zeros[1] = 0;
+                            }
+                        }
+                        // A wave copies two adjacent 128-byte RoPE rows per issue.
+                        // Lane 17 lands after the 8-byte row padding.
+                        if (lane < 33 && lane != 16) {
+                            const bool second = lane > 16;
+                            const int tail_byte = (lane - (second ? 17 : 0)) * 8;
+#    pragma unroll
+                            for (int j = 0; j < 4; j += 2) {
+                                const int row = j + int(second);
+                                const int key = keys[row];
+                                auto* dest = k_lds + glm_rope_base + (warp * 4 + j) * glm_rope_pitch;
+                                if (Full || valid[row]) {
+                                    __builtin_amdgcn_raw_buffer_load_lds(
+                                        kv_desc, (__attribute__((address_space(3))) int*)dest, 8,
+                                        key * (D * 2) + 1024 + tail_byte, 0, 0, 0);
+                                } else {
+                                    reinterpret_cast<uint64_t*>(dest)[lane] = 0;
+                                }
+                            }
+                        }
+                    };
+                    if (full) copy_tile(std::true_type{});
+                    else copy_tile(std::false_type{});
+                    return;
+                } else if constexpr (RegisterC4 || (REGISTER_LONG_STATS &&
                               (ND == 36 || (ND == 32 && TOPK == 2051) || GROUP_D512))) {
                     // Issue all four row loads before publishing. The wait has explicit
                     // VGPR operands, so no LDS writer can consume an unfinished load.
@@ -1695,9 +1855,38 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                         row_offsets[j] = valid ? (unsigned)key * (D * 2) : 0x80000000u;
                         values[j] = saf_raw_buffer_load_i32x4(resource, row_offsets[j] + lane * 16, 0, kv_cache_policy);
                     }
-                    asm volatile("s_waitcnt vmcnt(0)"
-                                 : "+v"(values[0]), "+v"(values[1]), "+v"(values[2]), "+v"(values[3]) :: "memory");
-                    if constexpr (ND == 36) {
+                    constexpr bool BatchRopeTail =
+#if defined(__gfx938__)
+                        ND == 36 && FIXED_H == 64;
+#elif defined(__gfx936__)
+                        WavePackGlmOperands ||
+                        (__clang_major__ >= 22 && ND == 36 && TOPK == 2048 && FIXED_H == 64 &&
+                         FUSE_DKV && DISPATCH_GUARD == 5 && !ORDERED);
+#else
+                        false;
+#endif
+                    if constexpr (BatchRopeTail) {
+                        // Half the lanes gather the RoPE columns. Include
+                        // their load in the wait for the four NoPE fragments.
+                        const unsigned n = (lane / 8) & 3;
+                        unsigned base = row_offsets[0];
+                        #pragma unroll
+                        for (int j = 1; j < 4; ++j) base = n == j ? row_offsets[j] : base;
+                        const unsigned offset = lane < 32
+                            ? base + 1024 + (lane % 8) * 16 : 0x80000000u;
+                        auto tail = saf_raw_buffer_load_i32x4(resource, offset, 0, 0);
+                        asm volatile("s_waitcnt vmcnt(0)"
+                                     : "+v"(values[0]), "+v"(values[1]), "+v"(values[2]),
+                                       "+v"(values[3]), "+v"(tail) :: "memory");
+                        if (lane < 32) {
+                            __builtin_memcpy(k_lds + (warp + n * 4) * KLD1 + 512 + (lane % 8) * 8,
+                                             &tail, sizeof(tail));
+                        }
+                    } else {
+                        asm volatile("s_waitcnt vmcnt(0)"
+                                     : "+v"(values[0]), "+v"(values[1]), "+v"(values[2]), "+v"(values[3]) :: "memory");
+                    }
+                    if constexpr (ND == 36 && !BatchRopeTail) {
                         // Thirty-two lanes issue the four RoPE rows together. This avoids
                         // four sub-wave masks and four separately serialized row loads.
                         if (lane < 32) {
@@ -1812,12 +2001,16 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
         // Fetch the next K640 tile during the current QK and dO.V MMACs.
         constexpr bool csa2_stats_pipe = DIRECT_STATS && ND == 32 && NDS == 8 && TOPK == 640 &&
             GDKV == 5 && !FUSE_DKV && (FIXED_H == 64 || PackOrderedOperands) && DISPATCH_GUARD == 0;
-        constexpr bool STATS_PIPE = RegisterC4 || csa2_stats_pipe ||
+        // Reuse the register prefetch for the row-wise GLM Flash H32 producer.
+        constexpr bool glm_flash_h32_stats_pipe =
+            GroupedTpStats && ND == 32 && NDS == 8 && TOPK == 2051 && FIXED_H == 32;
+        constexpr bool STATS_PIPE = RegisterC4 || csa2_stats_pipe || glm_flash_h32_stats_pipe ||
             (DIRECT_STATS && ORDERED && ND == 32 && NDS == 8 && TOPK == 1024 &&
              GDKV == 5 && !FUSE_DKV && FIXED_H == 0 && DISPATCH_GUARD == 0) ||
             (REGISTER_LONG_STATS && ND == 32 && NDS == 8 && TOPK == 2051 && FIXED_H == 64 && FUSE_DKV);
 #else
-        constexpr bool STATS_PIPE = false;
+        // Overlap the next register gather with the current QK and dO·V products.
+        constexpr bool STATS_PIPE = GlmFlashTpStats;
 #endif
 #    pragma unroll 1
         for (int kt = 0; kt < ntiles; kt++) {
@@ -1855,7 +2048,7 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                 for (int j = 0; j < 4; j++) {
                     const int key_pos  = nkt * CH + warp + j * 4;
                     const unsigned off = key_pos < n_valid_t ? key_pos * 4u : 0x80000000u;
-                    if constexpr (ND == 36 || ORDERED_LONG_INDEX_AHEAD)
+                    if constexpr (ND == 36 || ORDERED_LONG_INDEX_AHEAD || GlmFlashTpStats)
                         next_stats_keys[j] = key_pos < n_valid_t ? load_index(key_pos) : -1;
                     else
                         next_stats_keys[j] = saf_raw_buffer_load_i32(stats_index_descriptor, off, 0, 0);
@@ -1896,7 +2089,7 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                     constexpr int Depth = 2, Pairs = ND / 2;
                     Read4 packed[Pairs];
                     const auto issue = [&](int pair) {
-                        const unsigned address = (unsigned)(size_t)(k_lds + (lane & 15) * KLD1 + ((lane >> 4) ^ (AlignedScoreK ? (lane & 15) >> 3 : 0)) * 4 + pair * 32);
+                        const unsigned address = stats_lds_pair_address(pair);
                         asm volatile("ds_read2_b64 %0, %1 offset0:0 offset1:4"
                                      : "=v"(packed[pair]) : "v"(address) : "memory");
                     };
@@ -1941,8 +2134,7 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                         } else {
 #    pragma unroll
                             for (int z = 0; z < 2; ++z) {
-                                unsigned address =
-                                    (unsigned)(size_t)(k_lds + (lane & 15) * KLD1 + ((lane >> 4) ^ (AlignedScoreK ? (lane & 15) >> 3 : 0)) * 4 + z * 32);
+                                const unsigned address = stats_lds_pair_address(z);
                                 asm volatile("ds_read2_b64 %0, %1 offset0:0 offset1:4"
                                              : "=v"(packed[z])
                                              : "v"(address)
@@ -1956,8 +2148,7 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 #    pragma unroll
                             for (int z = 0; z < 2; ++z) {
                                 if (k + 2 + z < ND / 2) {
-                                    unsigned address = (unsigned)(size_t)(k_lds + (lane & 15) * KLD1 + ((lane >> 4) ^ (AlignedScoreK ? (lane & 15) >> 3 : 0)) * 4 +
-                                                                          (k + 2 + z) * 32);
+                                    const unsigned address = stats_lds_pair_address(k + 2 + z);
                                     asm volatile("ds_read2_b64 %0, %1 offset0:0 offset1:4"
                                                  : "=v"(packed[k + 2 + z])
                                                  : "v"(address)
@@ -2124,16 +2315,19 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                                          : 0.0f;
 
                     }
+            uint32_t rounded_ds[4];
             if constexpr (FUSED_TAIL) {
+                        rounded_ds[0] = hip_dsa_numeric::bf16_rne(dl0);
+                        rounded_ds[1] = hip_dsa_numeric::bf16_rne(dl1);
+                        rounded_ds[2] = hip_dsa_numeric::bf16_rne(dl2);
+                        rounded_ds[3] = hip_dsa_numeric::bf16_rne(dl3);
                         // Transpose the four lane groups' BF16 dS registers: the
                         // accumulator uses keys g+4*e, the A operand uses 4*g+e.
-                        uint32_t v[4] = {hip_dsa_numeric::bf16_rne(dl0), hip_dsa_numeric::bf16_rne(dl1),
-                                         hip_dsa_numeric::bf16_rne(dl2), hip_dsa_numeric::bf16_rne(dl3)},
-                                 x[4], y[4];
+                        uint32_t x[4], y[4];
 #    pragma unroll
                         for (int e = 0; e < 4; e++) {
-                            uint32_t peer = __shfl_xor(v[e ^ 1], 16);
-                            x[e]          = ((g ^ e) & 1) ? peer : v[e];
+                            uint32_t peer = __shfl_xor(rounded_ds[e ^ 1], 16);
+                            x[e]          = ((g ^ e) & 1) ? peer : rounded_ds[e];
                         }
 #    pragma unroll
                         for (int e = 0; e < 4; e++) {
@@ -2222,23 +2416,31 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                     } else
 #endif
                     if (lane_ok) {
+                        const auto pack_pd = [&](int slot, float p, float ds) {
+                            if constexpr (FUSED_TAIL && WavePackGlmOperands) {
+                                // The RoPE contraction has already rounded this dS.
+                                return uint32_t(hip_dsa_numeric::bf16_rne(p)) | (rounded_ds[slot] << 16);
+                            } else {
+                                return hip_dsa_numeric::bf16_pair(p, ds);
+                            }
+                        };
                         // Streaming stores: the P/dS workspace is written once here and
                         // streamed by the dKV/dQ passes, so allocating it in L2 can
                         // evicts the KV rows this same kernel re-reads.
                         if (g + 0 < ck) {
-                            const uint32_t packed = ok0 ? hip_dsa_numeric::bf16_pair(p0, dl0) : 0u;
+                            const uint32_t packed = ok0 ? pack_pd(0, p0, dl0) : 0u;
                             saf_nt_store_u32(pdl + 0, NativePd ? saf_pack_pd_quad(packed, h) : packed);
                         }
                         if (g + 4 < ck) {
-                            const uint32_t packed = ok1 ? hip_dsa_numeric::bf16_pair(p1, dl1) : 0u;
+                            const uint32_t packed = ok1 ? pack_pd(1, p1, dl1) : 0u;
                             saf_nt_store_u32(pdl + 4 * (size_t)H, NativePd ? saf_pack_pd_quad(packed, h) : packed);
                         }
                         if (g + 8 < ck) {
-                            const uint32_t packed = ok2 ? hip_dsa_numeric::bf16_pair(p2, dl2) : 0u;
+                            const uint32_t packed = ok2 ? pack_pd(2, p2, dl2) : 0u;
                             saf_nt_store_u32(pdl + 8 * (size_t)H, NativePd ? saf_pack_pd_quad(packed, h) : packed);
                         }
                         if (g + 12 < ck) {
-                            const uint32_t packed = ok3 ? hip_dsa_numeric::bf16_pair(p3, dl3) : 0u;
+                            const uint32_t packed = ok3 ? pack_pd(3, p3, dl3) : 0u;
                             saf_nt_store_u32(pdl + 12 * (size_t)H, NativePd ? saf_pack_pd_quad(packed, h) : packed);
                         }
                     }
@@ -2312,9 +2514,12 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
             (PHASE == 1 && ND == 32 && TOPK == 2051 && GDKV == 11 &&
              FIXED_H == 64 && DQ_KBUFFER && FUSE_DKV && ORDERED);
 #else
-        constexpr bool WavePack = false;
+        constexpr bool WavePack = WavePackGlmOperands;
 #endif
         if constexpr (WavePack) {
+            static_assert(!WavePackGlmOperands ||
+                          (ND == 36 && PHASE == 1 && GDKV == 11 && FIXED_H == 64 && TOPK == 2048 &&
+                           FUSE_DKV && !ORDERED && !NativePd && !PackOrderedOperands));
             // The last score tile's CTA barrier retired all K readers.
             // Each wave only reads its own LDS slot for the rest of the kernel.
             constexpr int Batch = 4;
@@ -2358,21 +2563,26 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                         __builtin_amdgcn_perm(q23[i][1], q23[i][0], select),
                         __builtin_amdgcn_perm(d01[i][1], d01[i][0], select),
                         __builtin_amdgcn_perm(d23[i][1], d23[i][0], select)};
+                    if constexpr (!WavePackGlmOperands) {
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const unsigned word = bits[e];
-                        // A zero missing exponent borrows into its half's sign bit.
-                        // A borrow into the upper half from a zero lower half is harmless:
-                        // the lower half itself already identifies a nonfinite operand.
-                        const unsigned missing = ~word & 0x7f807f80u;
-                        nonfinite |= missing - 0x00010001u;
+                        for (int e = 0; e < 4; ++e) {
+                            const unsigned word = bits[e];
+                            // A zero missing exponent borrows into its half's sign bit.
+                            // A borrow into the upper half from a zero lower half is harmless:
+                            // the lower half itself already identifies a nonfinite operand.
+                            const unsigned missing = ~word & 0x7f807f80u;
+                            nonfinite |= missing - 0x00010001u;
+                        }
                     }
                     __builtin_nontemporal_store(bits, packed + (((size_t)t * ND + dim + i) * 4 + warp) * 64 + lane);
                 }
             }
             // Native K2051 distinguishes duplicates from nonfinite operands
             // so the duplicate MMAC chain can safely evaluate absent-key zeros.
-            if (__any(nonfinite & 0x80008000u) && lane == 0) atomicOr(done_count, PackOrderedOperands ? 1 : 2);
+            if constexpr (!WavePackGlmOperands) {
+                if (__any(nonfinite & 0x80008000u) && lane == 0)
+                    atomicOr(done_count, PackOrderedOperands ? 1 : 2);
+            }
         }
         if constexpr (FUSE_DKV && !WavePack) {
             static_assert(PHASE == 1 && (ND == 32 || ND == 36) && FIXED_H == 64);
@@ -2897,11 +3107,20 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                         // Preserve real atomic return/value registers until completion.
                         // Mask only the atomic, keeping C++ control flow uniform.
                         uint64_t saved_exec;
+#if defined(__gfx92a__)
+                        if ((atomic_mask >> (threadIdx.x & 63)) & 1u) {
+                            auto* dst = reinterpret_cast<float*>(atomic_address + (j*64*KEY_PACK));
+                            #pragma unroll
+                            for (int element = 0; element < 4; ++element)
+                                atomic_values[j%ATOMIC_BATCH][element] = atomicAdd(dst + element, atomic_values[j%ATOMIC_BATCH][element]);
+                        }
+#else
                         asm volatile("s_and_saveexec_b64 %1, %3\n\t"
                              "global_atomic_add_f32_x4 %0, %2, %0, off offset:%4 glc\n\t"
                              "s_mov_b64 exec, %1"
                     : "+v"(atomic_values[j%ATOMIC_BATCH]), "=&s"(saved_exec), "+v"(atomic_address)
                     : "s"(atomic_mask), "n"(j*64*KEY_PACK) : "exec", "memory");
+#endif
                         if constexpr (ND == 36) {
                             if ((j + 1) % ATOMIC_BATCH == 0 || j + 1 == CG) {
                                 asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -3206,7 +3425,33 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 
                     const int ti       = kt * CH + r;
                     const int tile_key = all_keys_valid ? 0 : (ti < n_valid_t ? load_index(ti) : -1);
+#if defined(__gfx938__)
+                    constexpr bool BatchTpSignal = PHASE == 4 && NDS == 16 && GDKV == 5 &&
+                        SPLIT_ROLES && DQ_WAVES == 4 && DQ_BUFFER && DQ_KBUFFER &&
+                        !FUSE_DKV && DISPATCH_GUARD == 0 && !NativePd &&
+                        ((ND == 36 && TOPK == 2048 &&
+                          (FIXED_H == 32 || (FIXED_H == 16 && __clang_major__ >= 22))) ||
+                         (ND == 32 && TOPK == 2051 && (FIXED_H == 16 || FIXED_H == 32)));
+#else
+                    constexpr bool BatchTpSignal = false;
+#endif
+#if defined(__gfx938__) || (defined(__gfx936__) && __clang_major__ >= 22)
+                    constexpr bool BatchRopeSignal = PHASE == 4 && ND == 36 && NDS == 16 &&
+                        TOPK == 2048 && GDKV == 5 && SPLIT_ROLES && DQ_WAVES == 4 &&
+                        DQ_BUFFER && DQ_KBUFFER && (FIXED_H == 16 || FIXED_H == 32) &&
+                        !FUSE_DKV && DISPATCH_GUARD == 6 && !ORDERED && !NativePd;
+#else
+                    constexpr bool BatchRopeSignal = false;
+#endif
+#if defined(__gfx936__) && __clang_major__ >= 22
+                    constexpr bool batch_glm_dq_signal = BatchGlmDqSignal;
+#else
+                    constexpr bool batch_glm_dq_signal = false;
+#endif
+                    static_assert(!BatchGlmDqSignal || (ND == 36 && NDS_TEMPLATE == 8 && PHASE == 4 && TOPK == 2048 &&
+                                  GDKV == 7 && FIXED_H == 64 && DISPATCH_GUARD == 5 && DQ_BUFFER && DQ_KBUFFER));
                     constexpr bool DQ_VALID_FAST =
+                        BatchTpSignal || BatchRopeSignal ||
                         (PHASE == 4 && ND == 32 && TOPK == 1152 && NDS == 16 && DQ_WAVES == 4 && DQ_KBUFFER) ||
                         (PHASE == 4 && ND == 36 && (TOPK == 2048 || TOPK == 2051) && FIXED_H == 64 && NDS == 8 && DQ_WAVES == 4 &&
                          DQ_KBUFFER) || (DQ_PAIR_PADDING && ND == 36);
@@ -3226,6 +3471,49 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 // head=lane%16, key=4*(lane/16)+e. The workspace
 // already has this logical layout. Load the BF16
 // bits directly, without a round-trip through LDS.
+#if defined(__gfx938__) || (defined(__gfx936__) && __clang_major__ >= 22)
+                            constexpr bool BatchCsaSignal = __clang_major__ >= 22 && ND == 32 && NDS == 16 &&
+                                TOPK == 640 && GDKV == 5 && SPLIT_ROLES && DQ_WAVES == 4 && DQ_BUFFER &&
+                                DQ_KBUFFER && FIXED_H == 0 && !FUSE_DKV && DISPATCH_GUARD == 0 &&
+                                !ORDERED && !NativePd && !CoherentK && !Csa2NativeStores;
+                            if constexpr (BatchCsaSignal) {
+                                uint32_t packed[4];
+                                #pragma unroll
+                                for (int e = 0; e < 4; ++e) {
+                                    const int key = kt * CH + 4 * g + e;
+                                    const unsigned offset = lane_ok && key < topk
+                                        ? (unsigned(key) * H + h) * 4u : 0x80000000u;
+                                    packed[e] = saf_raw_buffer_load_i32(dq_pdl_desc, offset, 0, 3);
+                                }
+                                asm volatile("" :: "v"(packed[0]), "v"(packed[1]),
+                                             "v"(packed[2]), "v"(packed[3]) : "memory");
+                                #pragma unroll
+                                for (int e = 0; e < 4; ++e)
+                                    *(uint16_t*)&dlf.x[e] = uint16_t(packed[e] >> 16);
+                            } else
+#endif
+#if defined(__gfx938__) || defined(__gfx936__)
+                            if constexpr (BatchTpSignal || BatchRopeSignal || batch_glm_dq_signal ||
+                                          (__clang_major__ >= 22 && wide_dq && TOPK == 2048 && !NativePd)) {
+                                // Each active wave owns a full head slab.
+                                // The query descriptor zero-fills the K2051 tail.
+                                const unsigned base = ((kt * CH + 4 * g) * FIXED_H + h) * 4u;
+                                uint32_t packed[4];
+                                #pragma unroll
+                                for (int e = 0; e < 4; ++e)
+                                    packed[e] = saf_raw_buffer_load_i32(dq_pdl_desc, base + e * FIXED_H * 4u, 0,
+                                        ND == 32 && TOPK == 2051 && FIXED_H == 16 && !ORDERED ? 3 : 0);
+                                if constexpr (BatchRopeSignal || batch_glm_dq_signal) {
+                                    // Keep the four dS accesses independent until unpacking.
+                                    asm volatile("" :: "v"(packed[0]), "v"(packed[1]),
+                                                 "v"(packed[2]), "v"(packed[3]) : "memory");
+                                }
+                                #pragma unroll
+                                for (int e = 0; e < 4; ++e)
+                                    *(uint16_t*)&dlf.x[e] = uint16_t(packed[e] >> 16);
+                            } else
+#endif
+                            {
 #    pragma unroll
                             for (int e = 0; e < 4; ++e) {
                                 const int key = kt * CH + 4 * g + e;
@@ -3252,6 +3540,7 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                                     *(uint16_t*)&dlf.x[e] = (uint16_t)(packed >> 16);
                                 }
                             }
+                            }
                         } else {
                             du_load_matrix_sync(dlf, pt2_lds + 4 * 256 + warp * 256, 16);
                         }
@@ -3273,7 +3562,7 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                                 mat4 packed[DQ_READ_GROUP];
 #    pragma unroll
                                 for (int z = 0; z < DQ_READ_GROUP; z++) {
-                                    if constexpr (ND % NDS != 0 && !FUSED_TAIL) {
+                                    if constexpr (ND % NDS != 0 && !FUSED_TAIL && !SmallRopeDq) {
                                         if (D0 + (d16 + 2 * z) * 16 >= D) break;
                                     }
                                     const unsigned addr = (unsigned)(size_t)(k2_lds + (d16 / 2 + z) * 512 +
@@ -3291,7 +3580,8 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
                                 // in flight. Reads, MMAC count, order and operands
                                 // are unchanged; only the wait granularity is finer.
                                 // The short D576 tail keeps the original full drain.
-                                constexpr bool overlap_rope = ND == 36 && NDS == 16 && (DISPATCH_GUARD == 16 || wide_dq) && !FUSED_TAIL;
+                                constexpr bool overlap_rope = ND == 36 && NDS == 16 &&
+                                    (DISPATCH_GUARD == 16 || wide_dq || SmallRopeDq) && !FUSED_TAIL;
                                 // Guarded H32 groups contain two matrix reads, including the
                                 // final 64 RoPE columns. Bind the wait to the values
                                 // consumed by the MMACs.
@@ -3315,7 +3605,7 @@ __global__ void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREADS), 1)
 #    pragma unroll
                                 for (int z = 0; z < DQ_READ_GROUP; z++) {
                                     if constexpr (ND % NDS != 0 && !FUSED_TAIL) {
-                                        if (D0 + (d16 + 2 * z) * 16 >= D) break;
+                                        if (!SmallRopeDq && D0 + (d16 + 2 * z) * 16 >= D) break;
                                         if constexpr (overlap_rope) {
                                             if (full_slice) asm volatile("s_waitcnt lgkmcnt(%1)"
                                                 : "+v"(packed[z]) : "n"(DQ_READ_GROUP - 1 - z) : "memory");
@@ -4956,7 +5246,7 @@ __global__ static void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREA
             }
             __syncthreads();
             if constexpr (ORDERED) {
-                static_assert(PHASE == 1 && FIXED_H == 64 && ND == 32 && TOPK == 128);
+                static_assert(PHASE == 1 && FIXED_H == 64 && ND == 32 && (TOPK == 128 || TOPK == 160));
                 auto* packed = reinterpret_cast<saf_u4e*>(ordered_operands);
                 unsigned nonfinite = 0;
                 // Transposed Q and dO use the same BF16 operand layout as the separate packer.
@@ -4981,7 +5271,12 @@ __global__ static void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREA
                 for (int kt = 0; kt < TOPK / 16; ++kt) {
 #    pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        pdl_ws[(size_t(t) * TOPK + kt * 16 + g + 4 * e) * 64 + h] = pd_regs[kt * 4 + e];
+                        uint32_t bits;
+                        if constexpr (TOPK == 160)
+                            bits = kt < 8 ? pd_regs[kt * 4 + e] : pd_tail[(kt - 8) * 4 + e];
+                        else
+                            bits = pd_regs[kt * 4 + e];
+                        pdl_ws[(size_t(t) * TOPK + kt * 16 + g + 4 * e) * 64 + h] = bits;
                     }
                 }
             } else {
@@ -5063,11 +5358,20 @@ __global__ static void __launch_bounds__((PHASE == 4 ? DQ_WAVES * 64 : SAF_THREA
                     // Preserve real atomic return/value registers until completion.
                     // Mask only the atomic, keeping C++ control flow uniform.
                     uint64_t saved_exec;
+#if defined(__gfx92a__)
+                    if ((atomic_mask >> (threadIdx.x & 63)) & 1u) {
+                        auto* dst = reinterpret_cast<float*>(atomic_address + (j*64*KEY_PACK));
+                        #pragma unroll
+                        for (int element = 0; element < 4; ++element)
+                            atomic_values[j][element] = atomicAdd(dst + element, atomic_values[j][element]);
+                    }
+#else
                     asm volatile("s_and_saveexec_b64 %1, %3\n\t"
                              "global_atomic_add_f32_x4 %0, %2, %0, off offset:%4 glc\n\t"
                              "s_mov_b64 exec, %1"
                     : "+v"(atomic_values[j]), "=&s"(saved_exec), "+v"(atomic_address)
                     : "s"(atomic_mask), "n"(j*64*KEY_PACK) : "exec", "memory");
+#endif
                 }
                 asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #    pragma unroll
@@ -5626,12 +5930,21 @@ __global__ static void __launch_bounds__(256, 1)
                 for (int j = 0; j < NC; j++) {
                     values[j] = {acc[j].x[0], acc[j].x[1], acc[j].x[2], acc[j].x[3]};
                     uint64_t saved;
+#if defined(__gfx92a__)
+                    if ((mask >> (threadIdx.x & 63)) & 1u) {
+                        auto* dst = reinterpret_cast<float*>(address + (j * 64));
+                        #pragma unroll
+                        for (int element = 0; element < 4; ++element)
+                            atomicAdd(dst + element, values[j][element]);
+                    }
+#else
                     asm volatile(
                         "s_and_saveexec_b64 %1, %3\n\tglobal_atomic_add_f32_x4 %2, %0, off offset:%4\n\ts_mov_b64 "
                         "exec, %1"
                         : "+v"(values[j]), "=&s"(saved), "+v"(address)
                         : "s"(mask), "n"(j * 64)
                         : "exec", "memory");
+#endif
                 }
                 asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #        pragma unroll
@@ -5695,7 +6008,8 @@ __global__ static void sparse_dkv_cast_no_gridwait_kernel(const float* dkv_float
         dst[out8 + 3]      = b30 | (b31 << 16) | (b32 << 32) | (b33 << 48);
     }
 }
-template<int NT, int KB, int QG = 16, bool PADDED_DISPATCH = false, int HC = 64, int TOPK = 2048>
+template<int NT, int KB, int QG = 16, bool PADDED_DISPATCH = false, int HC = 64, int TOPK = 2048,
+         bool CacheInverse = false>
 __global__ __launch_bounds__(NT, 1) static void sparse_dkv_key_shared(const uint32_t* pd, const int* inv,
                                                                       const int* guard, float* dkvf, int T) {
     if constexpr (PADDED_DISPATCH)
@@ -5714,22 +6028,33 @@ __global__ __launch_bounds__(NT, 1) static void sparse_dkv_key_shared(const uint
                                   QG == 32 && (TOPK == 2048 || TOPK == 2051) && T >= 4096;
     if (pair_query_groups && (blockIdx.y & 1)) return;
     const int queries = pair_query_groups ? 2 * QG : QG;
+    extern __shared__ char raw[];
+    hbf16* pl = reinterpret_cast<hbf16*>(raw);
+    hbf16* dl = pl + PS;
+    auto* cached_positions = reinterpret_cast<uint16_t*>(dl + PS);
+    static_assert(!CacheInverse || (HC == 64 && QG == 32 && TOPK == 2048));
     // Runtime inverse only: if every query/key in this CTA is absent, dKV is exactly zero.
     // This uniform early return precedes all accumulator initialization and loop PHIs.
     __shared__ int group_active;
     if (threadIdx.x == 0) group_active = 0;
     __syncthreads();
     unsigned found = 0;
-    for (int i = threadIdx.x; i < min(queries, T - qbegin) * KR; i += NT)
-        found |= (keybase + i % KR < 4096 && inv[(size_t)(qbegin + i / KR) * 4096 + keybase + i % KR] != 0);
+    for (int i = threadIdx.x; i < min(queries, T - qbegin) * KR; i += NT) {
+        if constexpr (CacheInverse) {
+            const int key = keybase + i % KR;
+            const int position = key < 4096 ? inv[(size_t)(qbegin + i / KR) * 4096 + key] : 0;
+            // The inverse stores 1-based sparse positions bounded by TOPK.
+            cached_positions[i] = static_cast<uint16_t>(position);
+            found |= position != 0;
+        } else {
+            found |= (keybase + i % KR < 4096 && inv[(size_t)(qbegin + i / KR) * 4096 + keybase + i % KR] != 0);
+        }
+    }
     const bool wave_active = __any(found);
     if (lane == 0 && wave_active) atomicOr(&group_active, 1);
     __syncthreads();
     if (!group_active) return;
 
-    extern __shared__ char raw[];
-    hbf16* pl                = (hbf16*)raw;
-    hbf16* dl                = pl + PS;
     const saf_u4e* packed_qd = (const saf_u4e*)(pd + (size_t)T * TOPK * 64 + (size_t)T * 4096);
     DUFragment<accumulator, 16, 16, 16, float> acc[KB][MAXNC];
 #        pragma unroll
@@ -5746,7 +6071,12 @@ __global__ __launch_bounds__(NT, 1) static void sparse_dkv_key_shared(const uint
 #        pragma unroll
         for (int j = 0; j < PD_LOADS; j++) {
             const int i = threadIdx.x + j * NT, row = i / (HC / 4);
-            positions[j] = (i < KR * (HC / 4) && keybase + row < 4096) ? inv[(size_t)t * 4096 + keybase + row] : 0;
+            if constexpr (CacheInverse) {
+                positions[j] = i < KR * (HC / 4) ? cached_positions[(t - qbegin) * KR + row] : 0;
+            } else {
+                positions[j] = (i < KR * (HC / 4) && keybase + row < 4096)
+                                   ? inv[(size_t)t * 4096 + keybase + row] : 0;
+            }
         }
         __builtin_amdgcn_sched_barrier(0);
         saf_u4e staged_pd[PD_LOADS];
@@ -5834,10 +6164,17 @@ __global__ __launch_bounds__(NT, 1) static void sparse_dkv_key_shared(const uint
             for (int j = 0; j < MAXNC; j++)
                 if (j < nc) {
                     vals[j % 3] = {acc[k][j].x[0], acc[k][j].x[1], acc[k][j].x[2], acc[k][j].x[3]};
+#if defined(__gfx92a__)
+                    auto* dst = reinterpret_cast<float*>(addr + (j * 64));
+                    #pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                        vals[j % 3][element] = atomicAdd(dst + element, vals[j % 3][element]);
+#else
                     asm volatile("global_atomic_add_f32_x4 %0, %1, %0, off offset:%2 glc"
                                  : "+v"(vals[j % 3]), "+v"(addr)
                                  : "n"(j * 64)
                                  : "memory");
+#endif
                     if ((j + 1) % 3 == 0 || j + 1 == nc) {
                         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #        pragma unroll
@@ -5857,7 +6194,7 @@ __global__ __launch_bounds__(NT, 1) static void sparse_dkv_key_shared(const uint
 // both head slabs before the FP32 atomic commit. Public output stays BF16.
 // Each wave caches Q/dO for its 16*NC columns across the complete key loop.
 template<int HC = 128, int NC = 4, int D = 512, bool PREFETCH = true, bool IDX_LDS = true, bool GUARDED = false,
-         bool DUP_GUARD = false, int HEAD_MODE = 0, bool PREFETCH_H64 = false>
+         bool DUP_GUARD = false, int HEAD_MODE = 0, bool PREFETCH_H64 = false, bool StreamCast = false>
 __global__ static void __launch_bounds__(256, 1)
     sparse_dkv_cached_kernel(const bf16* q, const bf16* dout, const uint32_t* pdl, const int* idx, const int* lengths,
                              float* dkvf, bf16* dkv, int* done, int T, int H, int K, int Tkv,
@@ -6038,11 +6375,20 @@ __global__ static void __launch_bounds__(256, 1)
                 // Keep C++ control flow uniform: no asynchronous return-value PHI
                 // copies may execute before the final wait. Only the atomic is masked;
                 // LDS fragment reads and MMAC execute with the original full-wave EXEC.
+#if defined(__gfx92a__)
+                if ((atomic_mask >> (threadIdx.x & 63)) & 1u) {
+                    auto* dst = reinterpret_cast<float*>(atomic_address + (j*64));
+                    #pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                        atomic_values[j][element] = atomicAdd(dst + element, atomic_values[j][element]);
+                }
+#else
                 asm volatile("s_and_saveexec_b64 %1, %3\n\t"
                    "global_atomic_add_f32_x4 %0, %2, %0, off offset:%4 glc\n\t"
                    "s_mov_b64 exec, %1"
        : "+v"(atomic_values[j]), "=&s"(saved_exec), "+v"(atomic_address)
        : "s"(atomic_mask), "n"(j*64) : "exec", "memory");
+#endif
             }
             // All native atomic return registers must be complete before reuse.
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -6078,12 +6424,21 @@ __global__ static void __launch_bounds__(256, 1)
                 // Keep C++ control flow uniform: no asynchronous return-value PHI
                 // copies may execute before the final wait. Only the atomic is masked;
                 // LDS fragment reads and MMAC execute with the original full-wave EXEC.
+#if defined(__gfx92a__)
+                if ((atomic_mask >> (threadIdx.x & 63)) & 1u) {
+                    auto* dst = reinterpret_cast<float*>(atomic_addresses[j]);
+                    #pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                        atomic_returns[j][element] = atomicAdd(dst + element, atomic_values[j][element]);
+                }
+#else
                 asm volatile("s_and_saveexec_b64 %1, %4\n\t"
                    "global_atomic_add_f32_x4 %0, %2, %3, off glc\n\t"
                    "s_mov_b64 exec, %1"
        : "=&v"(atomic_returns[j]), "=&s"(saved_exec),
          "+v"(atomic_addresses[j]), "+v"(atomic_values[j])
        : "s"(atomic_mask) : "exec", "memory");
+#endif
             }
             // All native atomic return registers must be complete before reuse.
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -6115,11 +6470,20 @@ __global__ static void __launch_bounds__(256, 1)
                 atomic_values[j]    = {acc[j].x[0], acc[j].x[1], acc[j].x[2], acc[j].x[3]};
                 const uint64_t mask = __ballot(key >= 0 && key < Tkv && (D % (64 * NC) == 0 || (dc0 + j) * 16 < D));
                 uint64_t saved_exec;
+#if defined(__gfx92a__)
+                if ((mask >> (threadIdx.x & 63)) & 1u) {
+                    auto* dst = reinterpret_cast<float*>(atomic_address + (j*64));
+                    #pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                        atomic_values[j][element] = atomicAdd(dst + element, atomic_values[j][element]);
+                }
+#else
                 asm volatile("s_and_saveexec_b64 %1, %3\n\t"
                 "global_atomic_add_f32_x4 %0, %2, %0, off offset:%4 glc\n\t"
                 "s_mov_b64 exec, %1"
     : "+v"(atomic_values[j]), "=&s"(saved_exec), "+v"(atomic_address)
     : "s"(mask), "n"(j*64) : "exec", "memory");
+#endif
             }
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #        pragma unroll
@@ -6127,7 +6491,7 @@ __global__ static void __launch_bounds__(256, 1)
         }
         __syncthreads();
     }
-    if constexpr (HEAD_MODE != 0) return;  // final stream-ordered cast handles both batches
+    if constexpr (HEAD_MODE != 0 || StreamCast) return;
     __threadfence();
     __syncthreads();
     __shared__ int prev;
@@ -6141,7 +6505,7 @@ __global__ static void sparse_dkv_glm_pair(const bf16*, const bf16*, const uint3
                                            bf16*, int*, int, int, int, int) {}
 template<bool PADDED_DISPATCH = false, int HC = 64, int TOPK = 2048>
 __global__ static void stage130_build_inverse(const int*, const int*, int*, int*, int) {}
-template<int NT, int KB, int QG = 16, bool PADDED_DISPATCH = false, int HC = 64, int TOPK = 2048>
+template<int NT, int KB, int QG = 16, bool PADDED_DISPATCH = false, int HC = 64, int TOPK = 2048, bool CacheInverse = false>
 __global__ static void sparse_dkv_key_shared(const uint32_t*, const int*, const int*, float*, int) {}
 __global__ static void sparse_dkv_cast_no_gridwait_kernel(const float*, bf16*, int, int) {}
 
@@ -6157,7 +6521,8 @@ __global__ static void __launch_bounds__(SAF_THREADS, 1)
 
 template<int ND, int NDS, int TOPK = 0, int PHASE = 0, int GDKV = 5, bool SPLIT_ROLES = false, int DQ_WAVES = 4,
          bool DQ_BUFFER = false, bool DQ_KBUFFER = false, int FIXED_H = 0, bool FUSE_DKV = false,
-         int DISPATCH_GUARD = 0, bool ORDERED = false, bool FULL_VALUES = false, bool TRIM_MASKED_SUFFIX = false, bool NativePd = false, bool UseDirectStats = true, bool PackOrderedOperands = false, bool CoherentK = false, bool Csa2NativeStores = false, bool SkipPadded = false>
+         int DISPATCH_GUARD = 0, bool ORDERED = false, bool FULL_VALUES = false, bool TRIM_MASKED_SUFFIX = false, bool NativePd = false, bool UseDirectStats = true, bool PackOrderedOperands = false, bool CoherentK = false, bool Csa2NativeStores = false, bool SkipPadded = false,
+         bool DirectGlmStats = false, bool BatchGlmDqSignal = false, bool WavePackGlmOperands = false>
 __global__ void __launch_bounds__(SAF_THREADS, 1)
     sparse_attn_bwd_fused2_kernel(const bf16* __restrict__ q, const bf16* __restrict__ kv, const bf16* __restrict__ out,
                                   const bf16* __restrict__ dout, const float* __restrict__ lse,
@@ -6181,7 +6546,7 @@ __global__ static void __launch_bounds__(SAF_THREADS, 1)
                                      float softmax_scale, const int* dispatch_guard = nullptr, uint4* ordered_operands = nullptr) {}
 
 template<int HC = 128, int NC = 4, int D = 512, bool PREFETCH = true, bool IDX_LDS = true, bool GUARDED = false,
-         bool DUP_GUARD = false, int HEAD_MODE = 0, bool PREFETCH_H64 = false>
+         bool DUP_GUARD = false, int HEAD_MODE = 0, bool PREFETCH_H64 = false, bool StreamCast = false>
 __global__ static void sparse_dkv_cached_kernel(const bf16*, const bf16*, const uint32_t*, const int*, const int*,
                                                 float*, bf16*, int*, int, int, int, int, const int* = nullptr,
                                                 int = D) {}
@@ -6300,11 +6665,20 @@ __global__ __launch_bounds__(256, 1) static void sparse_dkv_grouped2_compact(con
         for (int dc = 0; dc < 4; dc++) {
             values[dc] = {acc[dc].x[0], acc[dc].x[1], acc[dc].x[2], acc[dc].x[3]};
             uint64_t saved_exec;
+#if defined(__gfx92a__)
+            if ((mask >> (threadIdx.x & 63)) & 1u) {
+                auto* dst = reinterpret_cast<float*>(address + (dc*64));
+                #pragma unroll
+                for (int element = 0; element < 4; ++element)
+                    atomicAdd(dst + element, values[dc][element]);
+            }
+#else
             asm volatile("s_and_saveexec_b64 %1, %3\n\t"
                          "global_atomic_add_f32_x4 %2, %0, off offset:%4\n\t"
                          "s_mov_b64 exec, %1"
                 : "+v"(values[dc]),"=&s"(saved_exec),"+v"(address)
                 : "s"(mask),"n"(dc*64):"exec","memory");
+#endif
         }
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #    pragma unroll
@@ -6492,11 +6866,20 @@ __device__ __forceinline__ static void sparse_dkv_cached_dispatch_body(
                 // Keep C++ control flow uniform: no asynchronous return-value PHI
                 // copies may execute before the final wait. Only the atomic is masked;
                 // LDS fragment reads and MMAC execute with the original full-wave EXEC.
+#if defined(__gfx92a__)
+                if ((atomic_mask >> (threadIdx.x & 63)) & 1u) {
+                    auto* dst = reinterpret_cast<float*>(atomic_address + (j*64));
+                    #pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                        atomic_values[j][element] = atomicAdd(dst + element, atomic_values[j][element]);
+                }
+#else
                 asm volatile("s_and_saveexec_b64 %1, %3\n\t"
                    "global_atomic_add_f32_x4 %0, %2, %0, off offset:%4 glc\n\t"
                    "s_mov_b64 exec, %1"
        : "+v"(atomic_values[j]), "=&s"(saved_exec), "+v"(atomic_address)
        : "s"(atomic_mask), "n"(j*64) : "exec", "memory");
+#endif
             }
             // All native atomic return registers must be complete before reuse.
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -6532,12 +6915,21 @@ __device__ __forceinline__ static void sparse_dkv_cached_dispatch_body(
                 // Keep C++ control flow uniform: no asynchronous return-value PHI
                 // copies may execute before the final wait. Only the atomic is masked;
                 // LDS fragment reads and MMAC execute with the original full-wave EXEC.
+#if defined(__gfx92a__)
+                if ((atomic_mask >> (threadIdx.x & 63)) & 1u) {
+                    auto* dst = reinterpret_cast<float*>(atomic_addresses[j]);
+                    #pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                        atomic_returns[j][element] = atomicAdd(dst + element, atomic_values[j][element]);
+                }
+#else
                 asm volatile("s_and_saveexec_b64 %1, %4\n\t"
                    "global_atomic_add_f32_x4 %0, %2, %3, off glc\n\t"
                    "s_mov_b64 exec, %1"
        : "=&v"(atomic_returns[j]), "=&s"(saved_exec),
          "+v"(atomic_addresses[j]), "+v"(atomic_values[j])
        : "s"(atomic_mask) : "exec", "memory");
+#endif
             }
             // All native atomic return registers must be complete before reuse.
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
@@ -6569,11 +6961,20 @@ __device__ __forceinline__ static void sparse_dkv_cached_dispatch_body(
                 atomic_values[j]    = {acc[j].x[0], acc[j].x[1], acc[j].x[2], acc[j].x[3]};
                 const uint64_t mask = __ballot(key >= 0 && key < Tkv && (D % (64 * NC) == 0 || (dc0 + j) * 16 < D));
                 uint64_t saved_exec;
+#if defined(__gfx92a__)
+                if ((mask >> (threadIdx.x & 63)) & 1u) {
+                    auto* dst = reinterpret_cast<float*>(atomic_address + (j*64));
+                    #pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                        atomic_values[j][element] = atomicAdd(dst + element, atomic_values[j][element]);
+                }
+#else
                 asm volatile("s_and_saveexec_b64 %1, %3\n\t"
                 "global_atomic_add_f32_x4 %0, %2, %0, off offset:%4 glc\n\t"
                 "s_mov_b64 exec, %1"
     : "+v"(atomic_values[j]), "=&s"(saved_exec), "+v"(atomic_address)
     : "s"(mask), "n"(j*64) : "exec", "memory");
+#endif
             }
             asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #        pragma unroll
@@ -6734,11 +7135,20 @@ void sparse_dkv_grouped2_ordered_body(const bf16* q,const bf16* dout,const uint3
         for(int dc=0;dc<4;dc++) {
             values[dc]={acc[dc].x[0],acc[dc].x[1],acc[dc].x[2],acc[dc].x[3]};
             uint64_t saved_exec;
+#if defined(__gfx92a__)
+            if ((mask >> (threadIdx.x & 63)) & 1u) {
+                auto* dst = reinterpret_cast<float*>(address + (dc*64));
+                #pragma unroll
+                for (int element = 0; element < 4; ++element)
+                    atomicAdd(dst + element, values[dc][element]);
+            }
+#else
             asm volatile("s_and_saveexec_b64 %1, %3\n\t"
                          "global_atomic_add_f32_x4 %2, %0, off offset:%4\n\t"
                          "s_mov_b64 exec, %1"
                 : "+v"(values[dc]),"=&s"(saved_exec),"+v"(address)
                 : "s"(mask),"n"(dc*64):"exec","memory");
+#endif
         }
         asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         #pragma unroll
@@ -7225,7 +7635,12 @@ static bool launch_sparse_attn_bwd_fused2(hipStream_t stream, const void* q, con
     // Runtime K, long training rows and D576 keep the existing LDS budget.
     constexpr bool csa2_cached_shape = ND == 32 && HEADS == 64 && Implementation::kCached &&
         !Implementation::kGlobalIndices && !Implementation::kLocalFusion;
-    const bool csa2_cached = csa2_cached_shape && topk == 640 && sparseAttnBwdOnGfx938();
+    const bool csa2_cached_gfx938 = csa2_cached_shape && topk == 640 && sparseAttnBwdOnGfx938();
+    // The gfx936 source path uses VGPR staging before LDS for overlapping H64/K640 stats.
+    const bool csa2_cached_gfx936 = csa2_cached_shape && topk == 640 && !csa2_cached_gfx938 &&
+        ftrain::sparseAttnBwdCsaLowMemoryShape(T, H, D, D_v, T_kv, topk) &&
+        ftrain::sparse_attn_bwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936"});
+    const bool csa2_cached = csa2_cached_gfx938 || csa2_cached_gfx936;
     const bool cache_stats_index = ND == 32 && (TOPK == 128 || TOPK == 160 || TOPK == 512 || TOPK == 1024 ||
                                                 csa2_cached);
     const size_t stats_shm       = (size_t)ch_ * KLD1 * 2 + (cache_stats_index ? (size_t)topk * sizeof(int) : 0);
@@ -7314,14 +7729,7 @@ static bool launch_sparse_attn_bwd_fused2(hipStream_t stream, const void* q, con
                         lengths, dkv_float, dsink, (uint32_t*)pdl_ws, dqb, (bf16*)dkv, done_count, rows, 32, D_v,
                         T_kv, topk, softmax_scale, done_count + 3);
                     int* inv32 = (int*)((uint32_t*)pdl_ws + (size_t)rows * topk * 64);
-                    {
-                        const hipError_t status = hipMemsetAsync(inv32, 0, (size_t)rows * T_kv * sizeof(int), stream);
-                        if (status != hipSuccess) {
-                            throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR,
-                                                    "bf16_sparse_attn_bwd HIP call failed: %s",
-                                                    hipGetErrorString(status));
-                        }
-                    }
+                    ftrain::bf16SparseAttnBwdZeroWorkspace(stream, inv32, size_t(rows) * T_kv * sizeof(int));
                     {
                         const hipError_t status = hipMemsetAsync(done_count + 1, 0, sizeof(int), stream);
                         if (status != hipSuccess) {
@@ -7352,18 +7760,70 @@ static bool launch_sparse_attn_bwd_fused2(hipStream_t stream, const void* q, con
                     SPARSE_ATTN_BWD_CHECKED_LAUNCH(saf_zero_padded_dq, dim3(rows), 256, 0, stream,
                                                    dqb, done_count + 3);
                     int* inverse = (int*)((uint32_t*)pdl_ws + (size_t)rows * topk * H);
-                    // The mutually exclusive H32/H64 branches share the inverse
-                    // cleared above; neither requires a second memset.
-                    SPARSE_ATTN_BWD_CHECKED_LAUNCH((stage130_build_inverse<true, 64, TOPK>), dim3(rows), 256, 0, stream, ib,
-                                                   lengths, inverse, done_count + 1, rows);
-                    SPARSE_ATTN_BWD_CHECKED_LAUNCH(
-                        (sparse_attn_bwd_fused2_kernel<36, 9, TOPK, 1, 11, false, 4, false, false, 64, true, 5>),
-                        dim3(rows, 1), SAF_THREADS, stats_shm, stream, qb, (const bf16*)kv, ob, db, lb, attn_sink, ib,
-                        lengths, dkv_float, dsink, (uint32_t*)pdl_ws, dqb, (bf16*)dkv, done_count, rows, H, D_v, T_kv,
-                        topk, softmax_scale, done_count + 3);
-                    SPARSE_ATTN_BWD_CHECKED_LAUNCH((sparse_dkv_key_shared<768, 6, 32, true, 64, TOPK>),
-                                                   dim3(43, (rows + 31) / 32), 768, 26112, stream,
-                                                   (const uint32_t*)pdl_ws, inverse, done_count + 1, dkv_float, rows);
+                    const auto build_h64_inverse = [&] {
+                        SPARSE_ATTN_BWD_CHECKED_LAUNCH((stage130_build_inverse<true, 64, TOPK>), dim3(rows), 256, 0, stream,
+                                                       ib, lengths, inverse, done_count + 1, rows);
+                    };
+                    const auto launch_h64_stats = [&](auto direct_stats, auto wave_pack, const bf16* stats_kv) {
+                        constexpr bool DirectGlmStats = decltype(direct_stats)::value;
+                        constexpr bool WavePackGlmOperands = decltype(wave_pack)::value;
+                        SPARSE_ATTN_BWD_CHECKED_LAUNCH(
+                            (sparse_attn_bwd_fused2_kernel<36, 9, TOPK, 1, 11, false, 4, false, false, 64, true, 5,
+                                                            false, false, false, false, true, false, false, false,
+                                                            false, DirectGlmStats, false, WavePackGlmOperands>),
+                            dim3(rows, 1), SAF_THREADS, stats_shm, stream, qb, stats_kv, ob, db, lb, attn_sink, ib,
+                            lengths, dkv_float, dsink, (uint32_t*)pdl_ws, dqb, (bf16*)dkv, done_count, rows, H, D_v, T_kv,
+                            topk, softmax_scale, done_count + 3);
+                    };
+                    bool snapshot_stats = false;
+                    if constexpr (!Implementation::kCachedLowMemory && TOPK == 2048) {
+                        snapshot_stats = rows == 4096 && T_kv == 4096 && lengths && sparseAttnBwdOnGfx938();
+                        if (snapshot_stats) {
+                            // The H32 branch has finished using the inverse on this stream.
+                            // H64 stats writes P/dS and packed Q/dO outside the inverse.
+                            constexpr size_t kv_bytes = size_t(4096) * 576 * sizeof(bf16);
+                            static_assert(kv_bytes <= size_t(4096) * 4096 * sizeof(int));
+                            const hipError_t status = hipMemcpyAsync(inverse, kv, kv_bytes, hipMemcpyDeviceToDevice, stream);
+                            if (status != hipSuccess)
+                                throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR, "GLM H64 stats KV snapshot: %s",
+                                                        hipGetErrorString(status));
+                            launch_h64_stats(std::true_type{}, std::false_type{},
+                                             reinterpret_cast<const bf16*>(inverse));
+                            ftrain::bf16SparseAttnBwdZeroWorkspace(stream, inverse, kv_bytes);
+                            build_h64_inverse();
+                        }
+                    }
+                    if (!snapshot_stats) {
+                        build_h64_inverse();
+                        if constexpr (__clang_major__ < 22 && !Implementation::kCachedLowMemory && TOPK == 2048) {
+                            if (rows == 4096 && T_kv == 4096 && lengths &&
+                                ftrain::sparse_attn_bwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936"})) {
+                                launch_h64_stats(std::false_type{}, std::true_type{}, (const bf16*)kv);
+                            } else {
+                                launch_h64_stats(std::false_type{}, std::false_type{}, (const bf16*)kv);
+                            }
+                        } else {
+                            launch_h64_stats(std::false_type{}, std::false_type{}, (const bf16*)kv);
+                        }
+                    }
+                    const auto launch_h64_dkv = [&](auto cache_inverse) {
+                        constexpr bool CacheInverse = decltype(cache_inverse)::value;
+                        constexpr int workspace = 26112 + (CacheInverse ? 32 * 96 * sizeof(uint16_t) : 0);
+                        SPARSE_ATTN_BWD_CHECKED_LAUNCH(
+                            (sparse_dkv_key_shared<768, 6, 32, true, 64, TOPK, CacheInverse>),
+                            dim3(43, (rows + 31) / 32), 768, workspace, stream,
+                            (const uint32_t*)pdl_ws, inverse, done_count + 1, dkv_float, rows);
+                    };
+                    if constexpr (__clang_major__ < 22 && !Implementation::kCachedLowMemory && TOPK == 2048) {
+                        if (rows == 4096 && T_kv == 4096 && lengths &&
+                            ftrain::sparse_attn_bwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936"})) {
+                            launch_h64_dkv(std::true_type{});
+                        } else {
+                            launch_h64_dkv(std::false_type{});
+                        }
+                    } else {
+                        launch_h64_dkv(std::false_type{});
+                    }
                     // Duplicate indices are checked separately in each batch;
                     // the cached fallback accumulates into the same FP32 dKV.
                     SPARSE_ATTN_BWD_CHECKED_LAUNCH((sparse_dkv_cached_kernel<64, 9, 576, true, true, false, true, 64>),
@@ -7372,11 +7832,26 @@ static bool launch_sparse_attn_bwd_fused2(hipStream_t stream, const void* q, con
                                                    stream, qb, db, (const uint32_t*)pdl_ws, ib, lengths, dkv_float,
                                                    (bf16*)dkv, done_count, rows, H, topk, T_kv, done_count + 1, D_v);
                     const bool separate_rope = sparseAttnBwdOnGfx938();
-                    SPARSE_ATTN_BWD_CHECKED_LAUNCH(
-                        (sparse_attn_bwd_fused2_kernel<36, 8, TOPK, 4, 7, true, 4, true, true, 64, false, 5>),
-                        dim3(rows, 1, separate_rope ? 3 : 4), 256, separate_rope ? 8448 : 4352, stream, qb, (const bf16*)kv, ob, db, lb, attn_sink, ib, lengths,
-                        dkv_float, dsink, (uint32_t*)pdl_ws, dqb, (bf16*)dkv, done_count, rows, H, D, T_kv, topk,
-                        softmax_scale, done_count + 3);
+                    const auto launch_h64_dq = [&](auto batch_signal) {
+                        constexpr bool BatchGlmDqSignal = decltype(batch_signal)::value;
+                        SPARSE_ATTN_BWD_CHECKED_LAUNCH(
+                            (sparse_attn_bwd_fused2_kernel<36, 8, TOPK, 4, 7, true, 4, true, true, 64, false, 5,
+                                                            false, false, false, false, true, false, false,
+                                                            false, false, false, BatchGlmDqSignal>),
+                            dim3(rows, 1, separate_rope ? 3 : 4), 256, separate_rope ? 8448 : 4352, stream, qb,
+                            (const bf16*)kv, ob, db, lb, attn_sink, ib, lengths, dkv_float, dsink, (uint32_t*)pdl_ws,
+                            dqb, (bf16*)dkv, done_count, rows, H, D, T_kv, topk, softmax_scale, done_count + 3);
+                    };
+                    if constexpr (__clang_major__ >= 22 && !Implementation::kCachedLowMemory && TOPK == 2048) {
+                        if (rows == 4096 && T_kv == 4096 && D_v == 512 && lengths && !separate_rope &&
+                            ftrain::sparse_attn_bwd::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx936"})) {
+                            launch_h64_dq(std::true_type{});
+                        } else {
+                            launch_h64_dq(std::false_type{});
+                        }
+                    } else {
+                        launch_h64_dq(std::false_type{});
+                    }
                 }
                 SPARSE_ATTN_BWD_CHECKED_LAUNCH(sparse_dkv_cast_no_gridwait_kernel, dim3(128), 256, 0, stream, dkv_float,
                                                (bf16*)dkv, T_kv, D);
@@ -7671,7 +8146,7 @@ static bool launch_sparse_attn_bwd_fused2(hipStream_t stream, const void* q, con
             if constexpr (csa2_cached_shape) {
                 if (csa2_cached) {
                     SAB2_LAUNCH_PHASE_H(32, 8, 640, 1, 64);
-                    if (T >= 4096) {
+                    if (T >= 4096 && csa2_cached_gfx938) {
                         SAB2_CACHED_DKV(64, true, true, true);
                     } else {
                         SAB2_CACHED_DKV_PICK(64, true);
@@ -7715,7 +8190,7 @@ static bool launch_sparse_attn_bwd_fused2(hipStream_t stream, const void* q, con
 
 // Each block owns one query. Unique keys initialize slots in parallel.
 // A repeated key triggers a complete fixed-order list build for that row.
-template<bool CheckCausal, bool Restore = false, bool ProveC4 = false>
+template<bool CheckCausal, bool Restore = false, bool ProveC4 = false, bool TaggedLinks = false>
 __device__ __forceinline__ void build_ordered_inverse_body(
     const int* indices, const int* lengths, int* inverse, int* next, int S, int K, int* guard, int t) {
     const int limit = lengths ? max(0, min(lengths[t], K)) : K;
@@ -7738,7 +8213,7 @@ __device__ __forceinline__ void build_ordered_inverse_body(
             c4_bad |= key != expected;
         }
         if (key < 0 || key >= S) { invalid_key = true; continue; }
-        next[row + j] = 0;
+        if constexpr (!TaggedLinks) next[row + j] = 0;
         repeated |= atomicCAS(heads + key, 0, j + 1) != 0;
         if constexpr (CheckCausal) future_key |= key > t;
     }
@@ -7759,13 +8234,21 @@ __device__ __forceinline__ void build_ordered_inverse_body(
     for (int j = limit; j-- > 0;) {
         const int key = indices[row + j];
         if (key < 0 || key >= S) continue;
-        next[row + j] = heads[key];
-        heads[key] = j + 1;
+        const int link = heads[key];
+        next[row + j] = link;
+        // A negative slot has another occurrence of the same key.
+        heads[key] = TaggedLinks && link != 0 ? -(j + 1) : j + 1;
     }
 }
 __global__ void build_ordered_inverse(
     const int* indices, const int* lengths, int* inverse, int* next, int S, int K, int* guard) {
     build_ordered_inverse_body<false>(indices, lengths, inverse, next, S, K, guard, blockIdx.x);
+}
+
+__global__ void build_ordered_inverse_tagged(
+    const int* indices, const int* lengths, int* inverse, int* next, int S, int K) {
+    build_ordered_inverse_body<false, false, false, true>(
+        indices, lengths, inverse, next, S, K, nullptr, blockIdx.x);
 }
 
 __global__ void build_ordered_inverse_c4(
@@ -7795,7 +8278,7 @@ __device__ __forceinline__ size_t saf_compact_offset(int query, int key, int T, 
     if constexpr (!Tiled) return size_t(query) * S + key;
     constexpr int Tile = 96;
     const int first = key / Tile * Tile;
-    const int width = min(Tile, S - first);
+    const int width = (min(Tile, S - first) + 3) & ~3;
     return size_t(first) * T + size_t(query) * width + (key - first);
 }
 
@@ -7853,7 +8336,7 @@ __global__ __launch_bounds__(PairQueries ? 512 : 256) void saf_build_compact_inv
         size_t offset;
         if constexpr (PairQueries) {
             const int first = (key / 96) * 96;
-            const int width = min(96, S - first);
+            const int width = (min(96, S - first) + 3) & ~3;
             const size_t padded_queries = size_t(T) + (T & 1);
             offset = size_t(first) * padded_queries + size_t(query & ~1) * width
                 + 2 * (key - first) + half;
@@ -8015,7 +8498,7 @@ __global__ void saf_deterministic_dkv(const bf16*, const bf16*, const uint32_t*,
     const int*, const int*, float*, int,int,int,int,int) {}
 #endif
 
-template<bool CheckFinite = false>
+template<bool CheckFinite = false, int FiniteFlag = 1>
 __global__ void saf_deterministic_pack_qd(
     const bf16* q, const bf16* dout, uint4* dst, int H, int D, int V, int PH, int* guard) {
  const int t=blockIdx.x,HG=PH/16,ND=D/16;
@@ -8034,7 +8517,7 @@ __global__ void saf_deterministic_pack_qd(
   dst[(size_t)t*ND*HG*64+i]=make_uint4(qb[0]|(qb[1]<<16),qb[2]|(qb[3]<<16),db[0]|(db[1]<<16),db[2]|(db[3]<<16));
  }
  if constexpr (CheckFinite)
-  if (__any(nonfinite) && (threadIdx.x & 63) == 0) atomicOr(guard, 1);
+  if (__any(nonfinite) && (threadIdx.x & 63) == 0) atomicOr(guard, FiniteFlag);
 }
 
 
@@ -8183,13 +8666,14 @@ void saf_ordered_dkv_wide(
             return;
         }
     }
+    const int compact_width = (min(KR, S - keybase) + 3) & ~3;
     auto compact_row = [&](int t) {
         const auto* base = reinterpret_cast<const uint16_t*>(inv);
         if constexpr (InvLayout == 3)
             return base + size_t(keybase) * (size_t(T) + (T & 1))
-                + size_t(t & ~1) * min(KR, S - keybase);
+                + size_t(t & ~1) * compact_width;
         else if constexpr (InvLayout == 2)
-            return base + size_t(keybase) * T + size_t(t) * min(KR, S - keybase);
+            return base + size_t(keybase) * T + size_t(t) * compact_width;
         else
             return base + size_t(t) * S + keybase;
     };
@@ -8241,7 +8725,7 @@ void saf_ordered_dkv_wide(
         // One 128-bit read per four keys covers both rows of this pair.
         for (int i = 2 * wave; i < count; i += 2 * NW) {
             unsigned keys = 0;
-            if (lane < KR / 4 && pool_key + 3 < S) {
+            if (lane < KR / 4 && pool_key < S) {
                 const auto pool = *reinterpret_cast<const saf_intx4*>(
                     compact_row(qbegin + i) + 8 * lane);
                 keys = unsigned(pool[0] | pool[1] | pool[2] | pool[3]);
@@ -8254,12 +8738,13 @@ void saf_ordered_dkv_wide(
                 found |= even | odd;
             }
         }
-    } else if (ReorderPools && have_masks && (S & 3) == 0 && ((uintptr_t)inv & 15u) == 0) {
+    } else if (ReorderPools && have_masks && (InvLayout == 2 || (S & 3) == 0) &&
+               (reinterpret_cast<uintptr_t>(inv) & 15u) == 0) {
         const int count = min(rows, T - qbegin);
         const int pool_key = keybase + lane * 4;
         for (int i = wave; i < count; i += NW) {
             unsigned any_key = 0;
-            if (lane < KR / 4 && pool_key + 3 < S) {
+            if (lane < KR / 4 && (InvLayout == 2 ? pool_key < S : pool_key + 3 < S)) {
                 if constexpr (InvLayout != 0) {
                     using Short4 = uint16_t __attribute__((ext_vector_type(4)));
                     const auto pool = *reinterpret_cast<const Short4*>(compact_row(qbegin + i) + lane * 4);
@@ -8433,7 +8918,7 @@ void saf_ordered_dkv_wide(
     int inverse_offsets[PD_LOADS];
     if constexpr ((InvLayout == 2 || InvLayout == 3) && ReorderPools) {
         const int width = min(KR, S - keybase);
-        inverse_stride = 2 * width;
+        inverse_stride = 2 * compact_width;
         const int count = end - qbegin;
         const int size = inverse_stride * (count + (InvLayout == 3 ? (count & 1) : 0));
         const auto address = reinterpret_cast<uint64_t>(compact_row(qbegin));
@@ -9340,8 +9825,15 @@ du_load_matrix_sync(pa[k], pl + k * 16 * PLD + hg * 16, PLD);
             if constexpr (Atomic) {
                 auto* address = partials + size_t(key) * D + (column + j) * 16 + 4 * g;
                 saf_floatx4 values = {acc[k][j].x[0], acc[k][j].x[1], acc[k][j].x[2], acc[k][j].x[3]};
+#if defined(__gfx92a__)
+                auto* dst = reinterpret_cast<float*>(reinterpret_cast<uint64_t>(address));
+                #pragma unroll
+                for (int element = 0; element < 4; ++element)
+                    values[element] = atomicAdd(dst + element, values[element]);
+#else
                 asm volatile("global_atomic_add_f32_x4 %0, %1, %0, off glc\n\t"
                              "s_waitcnt vmcnt(0)" : "+v"(values) : "v"(reinterpret_cast<uint64_t>(address)) : "memory");
+#endif
             } else if constexpr (MaskMmac && NativePd) {
                 const size_t tile = ((size_t)query_group * S + key) * D + (column + j) * 16;
                 // Each lane naturally holds four adjacent partials in the
@@ -9362,12 +9854,14 @@ du_load_matrix_sync(pa[k], pl + k * 16 * PLD + hg * 16, PLD);
 
 // Keep the original query/duplicate/head MMAC recurrence. A wave reads its
 // two 16-key fragments directly, so no CTA-wide P/dS panel or barrier is needed.
-template<bool CoarseBitmap>
+template<bool CoarseBitmap, bool DenseInverse = false>
 __global__ __launch_bounds__(256, 2) void saf_csa2_dkv_wave(
     const uint4* packed, const uint32_t* pd, const int* inverse, const int* next,
     float* partials, int T, int S, int group_rows, int groups, const int* guard,
     const int* selection, const unsigned* bitmap) {
-    if (!*guard || csa2_use_slot_gradients(selection)) return;
+    if constexpr (!DenseInverse) {
+        if (!*guard || csa2_use_slot_gradients(selection)) return;
+    }
     constexpr int D = 512, K = 640, H = 64, KeyRows = 32, Columns = 4;
     constexpr int ColumnTiles = D / (256 / 64 * Columns * 16);
     const int lane = threadIdx.x & 63;
@@ -9400,7 +9894,11 @@ __global__ __launch_bounds__(256, 2) void saf_csa2_dkv_wave(
                 if (query >= query_end) break;
 
                 const int key = key_base + lane;
-                int chain = lane < KeyRows && key < S ? csa2_find_inverse(inverse, query, key) : 0;
+                int chain = 0;
+                if (lane < KeyRows && key < S) {
+                    if constexpr (DenseInverse) chain = inverse[size_t(query) * S + key];
+                    else chain = csa2_find_inverse(inverse, query, key);
+                }
                 while (__any(chain != 0)) {
                     const int slots[2] = {__shfl(chain, row, 64), __shfl(chain, row + 16, 64)};
                     const int live[2] = {__any(slots[0] != 0), __any(slots[1] != 0)};
@@ -9460,7 +9958,8 @@ __global__ __launch_bounds__(256, 2) void saf_csa2_dkv_wave(
 }
 
 
-template<int D,int NT,int KB,int NC,int PH, bool HashedInverse=false, bool UseTileBitmap=false>
+template<int D,int NT,int KB,int NC,int PH, bool HashedInverse=false, bool UseTileBitmap=false, int BitmapKeys=96,
+         bool TaggedLinks=false>
 __device__ __forceinline__ void saf_deterministic_dkv_vector_body(
  const uint4* packed,const uint32_t* pd,const int* inv,const int* next,float* partial,
  int T,int H,int K,int S,int rows,int bx,int by,int bz,const unsigned* bitmap) {
@@ -9478,7 +9977,7 @@ __device__ __forceinline__ void saf_deterministic_dkv_vector_body(
   for(int j=0;j<NC;j++)du_fill_fragment(acc[k][j],0.f);
  }
  const int begin=bz*rows,end=min(T,begin+rows);
- const unsigned* query_words = UseTileBitmap ? bitmap + size_t(bx / 3) * ((T + 31) / 32) : nullptr;
+ const unsigned* query_words = UseTileBitmap ? bitmap + size_t(bx * KR / BitmapKeys) * ((T + 31) / 32) : nullptr;
  int current_word = -1;
  unsigned pending = 0;
  for(int t=begin;t<end;) {
@@ -9496,9 +9995,23 @@ __device__ __forceinline__ void saf_deterministic_dkv_vector_body(
    if (t >= end) break;
    pending &= pending - 1;
   }
-  if(threadIdx.x<KR){const int key=keybase+threadIdx.x;positions[threadIdx.x] = key < S ? (HashedInverse ? csa2_find_inverse(inv, t, key) : inv[size_t(t) * S + key]) : 0;}
-  __syncthreads();
-  while(__syncthreads_or(threadIdx.x<KR && positions[threadIdx.x]!=0)) {
+  int owner_position = 0;
+  if (threadIdx.x < KR) {
+   const int key = keybase + threadIdx.x;
+   const int position = key < S
+       ? (HashedInverse ? csa2_find_inverse(inv, t, key) : inv[size_t(t) * S + key]) : 0;
+   if constexpr (TaggedLinks) owner_position = position;
+   positions[threadIdx.x] = TaggedLinks ? abs(position) : position;
+  }
+  if constexpr (!TaggedLinks) __syncthreads();
+  while (true) {
+   if constexpr (TaggedLinks) {
+    // The tile bitmap admits the first iteration. Subsequent iterations
+    // enter only after owners report at least one remaining link.
+    __syncthreads();
+   } else {
+    if (!__syncthreads_or(threadIdx.x < KR && positions[threadIdx.x] != 0)) break;
+   }
    for(int i=threadIdx.x;i<KR*(PH/4);i+=NT) {
     const int key=i/(PH/4),h=(i%(PH/4))*4,pos=positions[key];
     uint4 v=make_uint4(0,0,0,0);
@@ -9542,9 +10055,20 @@ __device__ __forceinline__ void saf_deterministic_dkv_vector_body(
      }
     }
    }
-   __syncthreads();
-   if(threadIdx.x<KR){const int p=positions[threadIdx.x];if(p)positions[threadIdx.x]=next[(size_t)t*K+p-1];}
-   __syncthreads();
+   if constexpr (TaggedLinks) {
+    owner_position = owner_position < 0 ? next[(size_t)t * K + (-owner_position - 1)] : 0;
+    // The vote retires all stage and position reads before any owner writes
+    // the next link. Empty chains advance directly to the next query.
+    if (!__syncthreads_or(owner_position != 0)) break;
+    if (threadIdx.x < KR) positions[threadIdx.x] = abs(owner_position);
+   } else {
+    __syncthreads();
+    if (threadIdx.x < KR) {
+     const int p = positions[threadIdx.x];
+     if (p) positions[threadIdx.x] = next[(size_t)t*K+p-1];
+    }
+    __syncthreads();
+   }
   }
   ++t;
  }
@@ -9703,7 +10227,8 @@ __global__ __launch_bounds__(512, 1) void saf_ordered_dkv_chain(
 // Bound the physical fallback grid. Unique finite calls used to launch
 // tens of thousands of CTAs that immediately returned. Every logical
 // owner is still processed on fallback, with the original exact recurrence.
-template<int D,int NT,int KB,int NC,int PH, bool HashedInverse=false, bool UseTileBitmap=false, bool RequireNonfinite=false>
+template<int D,int NT,int KB,int NC,int PH, bool HashedInverse=false, bool UseTileBitmap=false, bool RequireNonfinite=false, int BitmapKeys=96,
+         bool TaggedLinks=false>
 __global__ __launch_bounds__(NT,1) void saf_deterministic_dkv_vector(
  const uint4* packed,const uint32_t* pd,const int* inv,const int* next,float* partial,
  int T,int H,int K,int S,int rows,int groups,const int* guard,const int* padding = nullptr, const int* selection = nullptr, const unsigned* bitmap = nullptr) {
@@ -9714,7 +10239,7 @@ __global__ __launch_bounds__(NT,1) void saf_deterministic_dkv_vector(
  const int nx=(S+KR-1)/KR,ny=(D+DC-1)/DC,total=nx*ny*groups;
  for(int flat=blockIdx.x;flat<total;flat+=gridDim.x) {
   const int bx=flat%nx,by=(flat/nx)%ny,bz=flat/(nx*ny);
-  saf_deterministic_dkv_vector_body<D,NT,KB,NC,PH,HashedInverse,UseTileBitmap>(
+  saf_deterministic_dkv_vector_body<D,NT,KB,NC,PH,HashedInverse,UseTileBitmap,BitmapKeys,TaggedLinks>(
    packed,pd,inv,next,partial,T,H,K,S,rows,bx,by,bz,bitmap);
   // Retire all LDS readers before this physical CTA reuses its staging.
   __syncthreads();
@@ -9725,10 +10250,11 @@ __global__ __launch_bounds__(NT,1) void saf_deterministic_dkv_vector(
 template<int TopK, int Heads>
 __global__ void saf_ordered_dkv_chain(const uint4*, const uint32_t*, const int*, const int*, float*,
                                      int, int, int, int, const int*, const int*) {}
-template<bool CoarseBitmap>
+template<bool CoarseBitmap, bool DenseInverse = false>
 __global__ void saf_csa2_dkv_wave(const uint4*,const uint32_t*,const int*,const int*,float*,
                                 int,int,int,int,const int*,const int*,const unsigned*) {}
-template<int D,int NT,int KB,int NC,int PH, bool HashedInverse=false, bool UseTileBitmap=false, bool RequireNonfinite=false>
+template<int D,int NT,int KB,int NC,int PH, bool HashedInverse=false, bool UseTileBitmap=false, bool RequireNonfinite=false, int BitmapKeys=96,
+         bool TaggedLinks=false>
 __global__ void saf_deterministic_dkv_vector(const uint4*,const uint32_t*,const int*,const int*,float*,int,int,int,int,int,int,const int*,const int* = nullptr,const int* = nullptr,const unsigned* = nullptr){}
 template<int K, int D, int HC = 64, int KB = K == 1024 ? 4 : 6, bool UseFragmentMask = false, bool NativePd = false, int InvLayout = 0, int InputHeads = HC, bool Atomic = false, bool QueryBitmap = K == 640, int C4Mode = 0>
 __global__ void saf_ordered_dkv_wide(const uint32_t*, const int*, const uint4*, const int*, float*, int*, int, int, int,
@@ -9960,8 +10486,18 @@ __global__ void saf_deterministic_reduce_sink(const float* rows, float* sink, in
     if(tid==0)sink[h]=sums[0];
 }
 
+static __device__ __forceinline__ bool saf_nonfinite_bf16x8(uint4 values) {
+    const auto nonfinite_word = [](unsigned word) {
+        constexpr unsigned exponent = 0x7f80u;
+        return (word & exponent) == exponent || ((word >> 16) & exponent) == exponent;
+    };
+    return nonfinite_word(values.x) || nonfinite_word(values.y) ||
+           nonfinite_word(values.z) || nonfinite_word(values.w);
+}
+
 // The optional duplicate-chain MMAC assumes that absent positions multiplied
 // by zero cannot turn a neighboring key's accumulator into NaN.
+template<bool Vectorized>
 __global__ void saf_check_duplicate_chain_operands(const bf16* q, const bf16* kv,
     const bf16* out, const bf16* dout, const float* lse, const float* sink,
     size_t query_values, size_t key_values, int H, int* guard) {
@@ -9969,17 +10505,81 @@ __global__ void saf_check_duplicate_chain_operands(const bf16* q, const bf16* kv
     const size_t stride = size_t(gridDim.x) * blockDim.x;
     const size_t first = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     bool nonfinite = false;
-    for (size_t i = first; i < query_values; i += stride) {
-        nonfinite |= (q[i] & 0x7f80) == 0x7f80;
-        nonfinite |= (out[i] & 0x7f80) == 0x7f80;
-        nonfinite |= (dout[i] & 0x7f80) == 0x7f80;
+    if constexpr (Vectorized) {
+        const auto* q_vec = reinterpret_cast<const uint4*>(q);
+        const auto* out_vec = reinterpret_cast<const uint4*>(out);
+        const auto* dout_vec = reinterpret_cast<const uint4*>(dout);
+        const auto* kv_vec = reinterpret_cast<const uint4*>(kv);
+        for (size_t i = first; i < query_values / 8; i += stride) {
+            nonfinite |= saf_nonfinite_bf16x8(q_vec[i]);
+            nonfinite |= saf_nonfinite_bf16x8(out_vec[i]);
+            nonfinite |= saf_nonfinite_bf16x8(dout_vec[i]);
+        }
+        for (size_t i = first; i < key_values / 8; i += stride)
+            nonfinite |= saf_nonfinite_bf16x8(kv_vec[i]);
+    } else {
+        for (size_t i = first; i < query_values; i += stride) {
+            nonfinite |= (q[i] & 0x7f80) == 0x7f80;
+            nonfinite |= (out[i] & 0x7f80) == 0x7f80;
+            nonfinite |= (dout[i] & 0x7f80) == 0x7f80;
+        }
+        for (size_t i = first; i < key_values; i += stride)
+            nonfinite |= (kv[i] & 0x7f80) == 0x7f80;
     }
-    for (size_t i = first; i < key_values; i += stride)
-        nonfinite |= (kv[i] & 0x7f80) == 0x7f80;
     for (size_t i = first; i < query_values / 512; i += stride)
         nonfinite |= isnan(lse[i]) || lse[i] == INFINITY;
     if (first < static_cast<size_t>(H))
         nonfinite |= isnan(sink[first]) || sink[first] == INFINITY;
+    if (__any(nonfinite) && (threadIdx.x & 63) == 0) atomicOr(guard, 2);
+}
+
+static __device__ __forceinline__ bool saf_snapshot_nonfinite_bf16x8(uint4 values) {
+    const auto nonfinite_word = [](unsigned word) {
+        constexpr unsigned exponent = 0x7f80u;
+        return ((word & exponent) == exponent) | (((word >> 16) & exponent) == exponent);
+    };
+    return nonfinite_word(values.x) | nonfinite_word(values.y) |
+           nonfinite_word(values.z) | nonfinite_word(values.w);
+}
+
+// Keep private addresses for direct-LDS consumers and validate each value as
+// it is copied. The workspace layout is the same as the five original copies.
+static __global__ void saf_snapshot_duplicate_chain_operands(
+    const uint4* q, const uint4* kv, const uint4* out, const uint4* dout,
+    const float4* lse, const float* sink, uint4* snapshot, size_t query_vectors,
+    size_t key_vectors, size_t lse_vectors, int heads, int* guard) {
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    const size_t first = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    auto* q_copy = snapshot;
+    auto* kv_copy = q_copy + query_vectors;
+    auto* out_copy = kv_copy + key_vectors;
+    auto* dout_copy = out_copy + query_vectors;
+    auto* lse_copy = reinterpret_cast<float4*>(dout_copy + query_vectors);
+    bool nonfinite = false;
+    for (size_t i = first; i < query_vectors; i += stride) {
+        const uint4 q_values = q[i];
+        const uint4 out_values = out[i];
+        const uint4 dout_values = dout[i];
+        q_copy[i] = q_values;
+        out_copy[i] = out_values;
+        dout_copy[i] = dout_values;
+        nonfinite |= saf_snapshot_nonfinite_bf16x8(q_values) |
+                     saf_snapshot_nonfinite_bf16x8(out_values) |
+                     saf_snapshot_nonfinite_bf16x8(dout_values);
+    }
+    for (size_t i = first; i < key_vectors; i += stride) {
+        const uint4 values = kv[i];
+        kv_copy[i] = values;
+        nonfinite |= saf_snapshot_nonfinite_bf16x8(values);
+    }
+    const auto nonfinite_norm = [](float value) { return isnan(value) || value == INFINITY; };
+    for (size_t i = first; i < lse_vectors; i += stride) {
+        const float4 values = lse[i];
+        lse_copy[i] = values;
+        nonfinite |= nonfinite_norm(values.x) | nonfinite_norm(values.y) |
+                     nonfinite_norm(values.z) | nonfinite_norm(values.w);
+    }
+    if (first < static_cast<size_t>(heads)) nonfinite |= nonfinite_norm(sink[first]);
     if (__any(nonfinite) && (threadIdx.x & 63) == 0) atomicOr(guard, 2);
 }
 
@@ -9990,14 +10590,63 @@ static __global__ void saf_tp_finite(const bf16* x, int n, int* guard) {
     if (__any(bad) && (threadIdx.x & 63) == 0) atomicOr(guard, 1 << 28);
 }
 
+// D576 TP operands are usually 16-byte aligned. Retain the scalar scan
+// for an offset view and catch both Inf and NaN in every BF16 halfword.
+static __global__ void saf_tp_finite_vector(const uint4* values, int count, int* guard) {
+    bool bad = false;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
+        bad |= saf_nonfinite_bf16x8(values[i]);
+    if (__any(bad) && (threadIdx.x & 63) == 0) atomicOr(guard, 1 << 28);
+}
+
+static __global__ void saf_glm_flash_inverse(const int* indices, const int* lengths,
+                                             int* inverse, int* guard, int keys, float scale) {
+    constexpr int TopK = 2051;
+    const int query = blockIdx.x;
+    const int length = max(0, min(TopK, lengths[query]));
+    bool duplicate = !isfinite(scale) && threadIdx.x == 0;
+    for (int slot = threadIdx.x; slot < length; slot += blockDim.x) {
+        const int key = indices[size_t(query) * TopK + slot];
+        if (key >= 0 && key < keys)
+            duplicate |= atomicCAS(inverse + size_t(query) * keys + key, 0, slot + 1) != 0;
+    }
+    if (__any(duplicate) && (threadIdx.x & 63) == 0) atomicOr(guard, 1 << 28);
+}
+
 namespace ftrain {
 
+static __global__ __launch_bounds__(256) void saf_zero_workspace_bytes(
+    unsigned char* memory, size_t bytes) {
+    constexpr size_t vector_bytes = sizeof(uint4);
+    const auto thread = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto stride = size_t(gridDim.x) * blockDim.x;
+    const auto prefix = (0 - reinterpret_cast<uintptr_t>(memory)) & (vector_bytes - 1);
+    if (thread < prefix && thread < bytes) memory[thread] = 0;
+    if (bytes <= prefix) return;
+
+    auto* vectors = reinterpret_cast<uint4*>(memory + prefix);
+    const auto vector_count = (bytes - prefix) / vector_bytes;
+    for (size_t i = thread; i < vector_count; i += stride) vectors[i] = make_uint4(0, 0, 0, 0);
+    const auto tail = prefix + vector_count * vector_bytes;
+    if (thread < bytes - tail) memory[tail + thread] = 0;
+}
+
 void bf16SparseAttnBwdZeroWorkspace(FTrainStream stream, void* memory, std::uint64_t bytes) {
-    if (bytes == 0) { return; }
-    const hipError_t status = hipMemsetAsync(memory, 0, static_cast<std::size_t>(bytes), stream);
-    if (status != hipSuccess) {
-        throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "Workspace zero-fill failed: %s", hipGetErrorString(status));
+    if (bytes == 0) return;
+    hipError_t status;
+    // Aligned scalar counters fit in one page. Larger buffers can span
+    // multiple virtual-memory mappings in the expandable allocator.
+    if (bytes == sizeof(int) && (reinterpret_cast<uintptr_t>(memory) & (alignof(int) - 1)) == 0) {
+        status = hipMemsetAsync(memory, 0, bytes, stream);
+    } else {
+        constexpr unsigned threads = 256;
+        const auto blocks = std::min<std::uint64_t>(1 + (bytes - 1) / (threads * sizeof(uint4)), 1024);
+        hipLaunchKernelGGL(saf_zero_workspace_bytes, dim3(blocks), threads, 0, stream,
+                           static_cast<unsigned char*>(memory), bytes);
+        status = hipGetLastError();
     }
+    if (status != hipSuccess)
+        throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "Workspace zero-fill failed: %s", hipGetErrorString(status));
 }
 
 __global__ __launch_bounds__(256) void saf_reduce_sink_bf16_groups(
@@ -11373,6 +12022,14 @@ static void launch_long_ordered_bwd(
         throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "long ordered DSA backward launch: %s", hipGetErrorString(status));
 }
 
+bool bf16SparseAttnBwdUseCp16Wave936(bool low_memory) noexcept {
+#if __clang_major__ >= 22
+    return true;
+#else
+    return low_memory;
+#endif
+}
+
 void launchBf16SparseAttnBwdOrdered(
     FTrainStream stream, const void* q_ptr, const void* kv_ptr, const void* out_ptr, const void* dout_ptr,
     const float* lse, const float* sink, const int* indices, const int* lengths, void* dq_ptr, void* dkv_ptr,
@@ -11409,37 +12066,98 @@ void launchBf16SparseAttnBwdOrdered(
         else launch(std::integral_constant<int, 2048>{});
         return;
     }
+    const bool fuse_snapshot_guard = T == 8192 && S == T && H == 64 && D == 512 && V == 512 &&
+        K == 2051 && guard && lengths && plan.stats_snapshot && !plan.bitmap_rows_per_group &&
+        std::isfinite(scale) && sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936"}) &&
+        ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(kv) |
+          reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(dout) |
+          reinterpret_cast<uintptr_t>(lse) | reinterpret_cast<uintptr_t>(scratch + plan.stats_snapshot)) & 15u) == 0;
+    const float* const original_lse = lse;
     // Operands read via direct LDS may be shared by independent streams.
     // Give each wide gfx936 invocation its own backing addresses.
     const auto snapshot_stats = [&](const bf16*& q_copy, const bf16*& kv_copy,
-                                    const bf16*& out_copy, const bf16*& dout_copy, const float*& lse_copy) {
-        auto* cursor = scratch + plan.stats_snapshot;
-        const size_t query_elements = size_t(T) * H;
-        const size_t q_bytes = query_elements * 512 * sizeof(bf16);
-        const size_t k_bytes = size_t(S) * 512 * sizeof(bf16);
+                                    const bf16*& out_copy, const bf16*& dout_copy, const float*& lse_copy,
+                                    char* cursor, int rows) {
+        const size_t query_elements = size_t(rows) * H;
+        const size_t q_bytes = query_elements * D * sizeof(bf16);
+        const size_t k_bytes = size_t(S) * D * sizeof(bf16);
+        const size_t value_bytes = query_elements * V * sizeof(bf16);
         const auto snapshot = [&](const void* input, size_t bytes) {
             auto* const destination = cursor;
-            const auto status = hipMemcpyAsync(destination, input, bytes, hipMemcpyDeviceToDevice, stream);
-            if (status != hipSuccess) {
-                throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR,
-                    "ordered attention stats snapshot failed: %s", hipGetErrorString(status));
+            if (!fuse_snapshot_guard) {
+                const auto status = hipMemcpyAsync(destination, input, bytes, hipMemcpyDeviceToDevice, stream);
+                if (status != hipSuccess) {
+                    throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR,
+                        "ordered attention stats snapshot failed: %s", hipGetErrorString(status));
+                }
             }
             cursor += bytes;
             return destination;
         };
         q_copy = reinterpret_cast<const bf16*>(snapshot(q_copy, q_bytes));
         kv_copy = reinterpret_cast<const bf16*>(snapshot(kv_copy, k_bytes));
-        out_copy = reinterpret_cast<const bf16*>(snapshot(out_copy, q_bytes));
-        dout_copy = reinterpret_cast<const bf16*>(snapshot(dout_copy, q_bytes));
+        out_copy = reinterpret_cast<const bf16*>(snapshot(out_copy, value_bytes));
+        dout_copy = reinterpret_cast<const bf16*>(snapshot(dout_copy, value_bytes));
         lse_copy = reinterpret_cast<const float*>(snapshot(lse_copy, query_elements * sizeof(float)));
     };
-    if (H == 64 && plan.stats_snapshot) snapshot_stats(q, kv, out, dout, lse);
+    if (H == 64 && plan.stats_snapshot) snapshot_stats(q, kv, out, dout, lse, scratch + plan.stats_snapshot, T);
 
     const bool short_heads = H == 8 || H == 16 || H == 32;
     const bool bitmap_ordered = plan.bitmap_rows_per_group > 0;
+    const bool r1_sink_bitmap = !guard && !plan.bitmap && plan.groups == 16 &&
+        T == 4096 && S == 8192 && H == 64 && D == 512 && V == 512 && K == 640 &&
+        sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936"});
+    const bool cp16_wave = !guard && plan.bitmap && T == 4096 && S == 36992 &&
+        H == 64 && D == 512 && V == 512 && K == 640;
     const bool portable_duplicate_chain = H == 64 && plan.stats_snapshot &&
         (K == 2048 || K == 2051) && std::isfinite(scale);
     const bool short_window = H == 64 && D == 512 && V == 512 && (K == 128 || K == 160);
+    constexpr int ShortQueryGroup = 128;
+    const bool long_window_inverse = K == 128 && T >= 8192 && S - T <= 128;
+    const bool short_grouped = short_window && !long_window_inverse &&
+        plan.bitmap_rows_per_group == ShortQueryGroup &&
+        plan.groups == (T - 1) / ShortQueryGroup + 1;
+    if (short_grouped) {
+        const auto launch_short = [&](auto width, auto tile) {
+            constexpr int TopK = decltype(width)::value;
+            constexpr int KeyRows = decltype(tile)::value;
+            const int tiles = (S + KeyRows - 1) / KeyRows;
+            auto* bitmap = reinterpret_cast<unsigned*>(scratch + plan.bitmap);
+            bf16SparseAttnBwdZeroWorkspace(stream, guard, 2 * sizeof(int));
+            bf16SparseAttnBwdZeroWorkspace(stream, inverse, size_t(T) * S * sizeof(int));
+            hipLaunchKernelGGL(build_ordered_inverse, dim3(T), 256, 0, stream,
+                               indices, lengths, inverse, next, S, K, guard);
+            bf16SparseAttnBwdZeroWorkspace(stream, bitmap, size_t(tiles) * ((T + 31) / 32) * sizeof(unsigned));
+            hipLaunchKernelGGL((saf_ordered_query_bitmap<KeyRows>), dim3(T), 256, 0, stream,
+                               indices, lengths, bitmap, T, S, K);
+            hipLaunchKernelGGL((sparse_attn_bwd_full_regs_kernel<32, 16, TopK, 1, 5, false, 4,
+                                                                  false, false, 64, true, 0, true>),
+                               dim3(T), 256, 20480, stream, q, kv, out, dout, lse, sink, indices, lengths,
+                               nullptr, sink_rows, pd, dq, dkv, guard, T, H, D, S, K, scale, nullptr, operands);
+            hipLaunchKernelGGL((saf_ordered_dkv_wide<TopK, 512, 64, KeyRows / 16,
+                                                     false, false, 0, 64, false, true>),
+                               dim3(tiles, plan.groups), KeyRows * 8, KeyRows * 68 * sizeof(float), stream,
+                               pd, inverse, operands, guard, partials, activity, T, S, ShortQueryGroup,
+                               nullptr, bitmap);
+            const int fallback_blocks = std::min(256, ((S + 31) / 32) * 3 * plan.groups);
+            hipLaunchKernelGGL((saf_deterministic_dkv_vector<512, 256, 2, 3, 64>),
+                               dim3(fallback_blocks), 256, 32 * 68 * sizeof(float), stream,
+                               operands, pd, inverse, next, partials, T, H, K, S, ShortQueryGroup,
+                               plan.groups, guard);
+            const dim3 reduce_grid(tiles, KeyRows * 512 / 1024);
+            hipLaunchKernelGGL((saf_reduce_active_groups_native<512, KeyRows>), reduce_grid,
+                               256, 0, stream, partials, activity, guard, dkv, S, plan.groups);
+            hipLaunchKernelGGL(saf_deterministic_reduce_sink, dim3(T >= 512 ? H : 1),
+                               256, 0, stream, sink_rows, dsink, T, H);
+            const auto status = hipGetLastError();
+            if (status != hipSuccess)
+                throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "short ordered DSA backward: %s",
+                                hipGetErrorString(status));
+        };
+        if (K == 128) launch_short(std::integral_constant<int, 128>{}, std::integral_constant<int, 128>{});
+        else launch_short(std::integral_constant<int, 160>{}, std::integral_constant<int, 96>{});
+        return;
+    }
     const bool csa2 = bitmap_ordered && K == 640;
     const bool fuse_csa2_pack = csa2 && sparseAttnBwdOnGfx938() &&
         ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(dout)) & 15u) == 0;
@@ -11523,14 +12241,17 @@ void launchBf16SparseAttnBwdOrdered(
             ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(dout)) & 15u)) return false;
         return sparseAttnBwdOnGfx938();
     }();
-    // The second guard word is available on this native D512 path.
-    const bool compact_inverse = wave_local_qd && (S & 3) == 0;
+    // Compact inverse pads the final key tile for vector loads while the
+    // logical key bound and the 32-bit duplicate fallback retain S.
+    const std::size_t compact_capacity = (std::size_t(S) + 3) & ~std::size_t(3);
+    const bool compact_inverse = wave_local_qd && S >= 4;
     const int rows_per_group = plan.groups > 0 ? (T + plan.groups - 1) / plan.groups : 0;
     const bool pair_queries = compact_inverse && rows_per_group > 0 &&
         (rows_per_group & 1) == 0 && rows_per_group <= 128 &&
         (reinterpret_cast<uintptr_t>(inverse) & 15u) == 0;
     const size_t inverse_rows = size_t(T) + (pair_queries ? (T & 1) : 0);
-    const size_t inverse_bytes = inverse_rows * (hashed_inverse ? Csa2HashWords : S) * (compact_inverse ? sizeof(uint16_t) : sizeof(int));
+    const std::size_t inverse_width = hashed_inverse ? Csa2HashWords : compact_inverse ? compact_capacity : S;
+    const std::size_t inverse_bytes = inverse_rows * inverse_width * (compact_inverse ? sizeof(uint16_t) : sizeof(int));
     if (short_bitmap_owner) {
         bf16SparseAttnBwdZeroWorkspace(stream, short_bitmap, size_t(short_tiles) * short_words * sizeof(unsigned));
         hipLaunchKernelGGL((saf_ordered_query_bitmap<ShortTile, true>), dim3(T), 256, 0, stream,
@@ -11598,13 +12319,34 @@ void launchBf16SparseAttnBwdOrdered(
     else if (fuse_c4_pack)
         hipLaunchKernelGGL(build_ordered_inverse_c4, dim3(T), 256, 0, stream,
                            indices, lengths, inverse, next, guard);
+    else if (r1_sink_bitmap)
+        hipLaunchKernelGGL(build_ordered_inverse_tagged, dim3(T), 256, 0, stream,
+                           indices, lengths, inverse, next, S, K);
     else
         hipLaunchKernelGGL(build_ordered_inverse, dim3(T), 256, 0, stream,
                            indices, lengths, inverse, next, S, K, guard);
     check();
-    if (portable_duplicate_chain && guard && !native_dkv && !selection) {
-        hipLaunchKernelGGL(saf_check_duplicate_chain_operands, dim3(1024), 256, 0, stream,
-            q, kv, out, dout, lse, sink, size_t(T) * H * D, size_t(S) * D, H, guard);
+    if (fuse_snapshot_guard) {
+        hipLaunchKernelGGL(saf_snapshot_duplicate_chain_operands, dim3(1024), 256, 0, stream,
+            reinterpret_cast<const uint4*>(q_ptr), reinterpret_cast<const uint4*>(kv_ptr),
+            reinterpret_cast<const uint4*>(out_ptr), reinterpret_cast<const uint4*>(dout_ptr),
+            reinterpret_cast<const float4*>(original_lse), sink,
+            reinterpret_cast<uint4*>(scratch + plan.stats_snapshot),
+            size_t(T) * H * D / 8, size_t(S) * D / 8, size_t(T) * H / 4, H, guard);
+        check();
+    } else if (portable_duplicate_chain && guard && !native_dkv && !selection) {
+        const auto query_values = size_t(T) * H * D;
+        const auto key_values = size_t(S) * D;
+        const auto alignment = reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(kv) |
+                               reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(dout);
+        if (K == 2051 && H == 64 && T == 4097 && S == 4097 &&
+            sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936"}) &&
+            (alignment & 15u) == 0 && ((query_values | key_values) & 7u) == 0)
+            hipLaunchKernelGGL((saf_check_duplicate_chain_operands<true>), dim3(1024), 256, 0, stream,
+                q, kv, out, dout, lse, sink, query_values, key_values, H, guard);
+        else
+            hipLaunchKernelGGL((saf_check_duplicate_chain_operands<false>), dim3(1024), 256, 0, stream,
+                q, kv, out, dout, lse, sink, query_values, key_values, H, guard);
         check();
     }
     if (padding) {
@@ -11627,6 +12369,17 @@ void launchBf16SparseAttnBwdOrdered(
     }
     const dim3 stats_grid(T, (H + 63) / 64);
     const dim3 dq_grid(T, (H + 63) / 64, (D + 255) / 256);
+    // Reuse the bounded dKV partial allocation for per-call inputs during
+    // stats and dQ. Both phases finish before any native dKV owner uses it.
+    const bool private_glm_flash_938 = native_dkv && !plan.stats_snapshot && lengths &&
+        (T == 4096 || T == 8192) && S == T && (H == 16 || H == 32) &&
+        K == 2051 && D == 512 && V == 512 && sparseAttnBwdOnGfx938();
+    const size_t partial_capacity = size_t(plan.groups) * S * D * sizeof(float);
+    const size_t kv_snapshot_bytes = size_t(S) * D * sizeof(bf16);
+    const size_t snapshot_row_bytes = size_t(H) * ((D + 2 * V) * sizeof(bf16) + sizeof(float));
+    const int private_glm_flash_rows = private_glm_flash_938 && partial_capacity > kv_snapshot_bytes
+        ? static_cast<int>(std::min<size_t>(T, (partial_capacity - kv_snapshot_bytes) / snapshot_row_bytes)) : 0;
+
     auto launch = [&](auto nd_tag) {
         constexpr int ND = decltype(nd_tag)::value;
         const bool glm52_tp = ND == 36 && native_dkv && K == 2048;
@@ -11637,21 +12390,33 @@ void launchBf16SparseAttnBwdOrdered(
                                nullptr, sink_rows, pd, dq, dkv, guard, T, H, D, S, K, scale, nullptr, operands);
             check();
         } else if (glm52_tp) {
-            const auto launch_tp = [&](auto heads) {
+            const bf16* q_stats = q;
+            const bf16* kv_stats = kv;
+            const bf16* out_stats = out;
+            const bf16* dout_stats = dout;
+            const float* lse_stats = lse;
+            if (plan.stats_snapshot) snapshot_stats(q_stats, kv_stats, out_stats, dout_stats, lse_stats, scratch + plan.stats_snapshot, T);
+            const auto launch_tp = [&](auto heads, auto direct) {
                 constexpr int Heads = decltype(heads)::value;
+                constexpr bool Direct = decltype(direct)::value;
                 hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<36, 9, 2048, 1, 5, false, 4,
                                                                  false, false, Heads, false, 0, true, false,
-                                                                 false, false, false>),
-                                   dim3(T), 256, 19200, stream, q, kv, out, dout, lse, sink, indices, lengths,
+                                                                 false, false, Direct>),
+                                   dim3(T), 256, 19200, stream, q_stats, kv_stats, out_stats, dout_stats, lse_stats, sink, indices, lengths,
                                    nullptr, sink_rows, pd, dq, dkv, nullptr, T, H, V, S, K, scale);
                 hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<36, 16, 2048, 4, 5, true, 4,
                                                                  true, true, Heads, false, 0>),
                                    dim3(T, 1, 3), 256, 8448, stream, q, kv, out, dout, lse, sink, indices, lengths,
                                    nullptr, nullptr, pd, dq, dkv, nullptr, T, H, D, S, K, scale);
             };
-            if (H == 8) launch_tp(std::integral_constant<int, 8>{});
-            else if (H == 16) launch_tp(std::integral_constant<int, 16>{});
-            else launch_tp(std::integral_constant<int, 32>{});
+            if (H == 8) launch_tp(std::integral_constant<int, 8>{}, std::false_type{});
+            else if (H == 16) {
+                if (plan.stats_snapshot) launch_tp(std::integral_constant<int, 16>{}, std::true_type{});
+                else launch_tp(std::integral_constant<int, 16>{}, std::false_type{});
+            } else {
+                if (plan.stats_snapshot) launch_tp(std::integral_constant<int, 32>{}, std::true_type{});
+                else launch_tp(std::integral_constant<int, 32>{}, std::false_type{});
+            }
             check();
         } else if (guard && !native_dkv && K != 1024) {
             const auto launch_phases = [&](auto width) {
@@ -11785,28 +12550,71 @@ void launchBf16SparseAttnBwdOrdered(
                                        stats_grid, 256, 16 * (512 + 24) * 2, stream, q, kv, out, dout, lse, sink,
                                        indices, lengths, nullptr, sink_rows, pd, dq, dkv, nullptr, T, H, V, S, K, scale);
                 } else if (native_dkv && K == 2051 && V == 512 && short_heads) {
-                    const bf16* q_stats = q;
-                    const bf16* k_stats = kv;
-                    const bf16* out_stats = out;
-                    const bf16* dout_stats = dout;
-                    const float* lse_stats = lse;
-                    if (plan.stats_snapshot) snapshot_stats(q_stats, k_stats, out_stats, dout_stats, lse_stats);
-                    const auto launch_glm_stats = [&](auto heads, auto direct) {
-                        constexpr int Heads = decltype(heads)::value;
-                        hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 8, 2051, 1, 5, false, 4,
-                                                                             false, false, Heads, false, 0, true,
-                                                                             false, false, false, decltype(direct)::value>),
-                                           dim3(T), 256, 16 * (512 + 24) * 2, stream,
-                                           q_stats, k_stats, out_stats, dout_stats, lse_stats, sink,
-                                           indices, lengths, nullptr, sink_rows, pd, dq, dkv, nullptr, T, H, V, S, K, scale);
+                    const int batch_rows = H == 16 ? T : T / 2;
+                    const size_t stats_bytes = (size_t(batch_rows) * H * (D + 2 * V) + size_t(S) * D) *
+                        sizeof(bf16) + size_t(batch_rows) * H * sizeof(float);
+                    const size_t partial_bytes = size_t(plan.groups) * S * D * sizeof(float);
+                    const bool private_stats = !plan.stats_snapshot && lengths && T == 4096 && S == T &&
+                        (H == 16 || H == 32) && stats_bytes <= partial_bytes &&
+                        sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936"});
+                    const auto launch_private = [&](auto tag) {
+                        constexpr int Heads = decltype(tag)::value;
+                        const int capacity = private_glm_flash_rows ? private_glm_flash_rows : batch_rows;
+                        for (int begin = 0; begin < T; begin += capacity) {
+                            const int rows = std::min(capacity, T - begin);
+                            const size_t row = size_t(begin) * Heads;
+                            const bf16* q_stats = q + row * D;
+                            const bf16* k_stats = kv;
+                            const bf16* out_stats = out + row * V;
+                            const bf16* dout_stats = dout + row * V;
+                            const float* lse_stats = lse + row;
+                            snapshot_stats(q_stats, k_stats, out_stats, dout_stats, lse_stats,
+                                           reinterpret_cast<char*>(partials), rows);
+                            hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 8, 2051, 1, 5, false, 4,
+                                                                              false, false, Heads, false, 0, true>),
+                                               dim3(rows), 256, 16 * (512 + 24) * 2, stream,
+                                               q_stats, k_stats, out_stats, dout_stats, lse_stats, sink,
+                                               indices + size_t(begin) * K, lengths + begin, nullptr,
+                                               sink_rows + row, pd + row * K, dq + row * D, dkv, nullptr,
+                                               rows, Heads, V, S, K, scale);
+                            check();
+                            if (private_glm_flash_rows) {
+                                hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 16, 2051, 4, 5, true, 4,
+                                    true, true, Heads>), dim3(rows, 1, 2), 256, 8448, stream,
+                                    q_stats, k_stats, out_stats, dout_stats, lse_stats, sink,
+                                    indices + size_t(begin) * K, lengths + begin, nullptr, nullptr,
+                                    pd + row * K, dq + row * D, dkv, nullptr, rows, Heads, D, S, K, scale);
+                                check();
+                            }
+                        }
                     };
-                    if (H == 8) launch_glm_stats(std::integral_constant<int, 8>{}, std::false_type{});
-                    else if (H == 16) {
-                        if (plan.stats_snapshot) launch_glm_stats(std::integral_constant<int, 16>{}, std::true_type{});
-                        else launch_glm_stats(std::integral_constant<int, 16>{}, std::false_type{});
+                    if (private_stats || private_glm_flash_rows) {
+                        if (H == 16) launch_private(std::integral_constant<int, 16>{});
+                        else launch_private(std::integral_constant<int, 32>{});
                     } else {
-                        if (plan.stats_snapshot) launch_glm_stats(std::integral_constant<int, 32>{}, std::true_type{});
-                        else launch_glm_stats(std::integral_constant<int, 32>{}, std::false_type{});
+                        const bf16* q_stats = q;
+                        const bf16* k_stats = kv;
+                        const bf16* out_stats = out;
+                        const bf16* dout_stats = dout;
+                        const float* lse_stats = lse;
+                        if (plan.stats_snapshot) snapshot_stats(q_stats, k_stats, out_stats, dout_stats, lse_stats, scratch + plan.stats_snapshot, T);
+                        const auto launch_glm_stats = [&](auto heads, auto direct) {
+                            constexpr int Heads = decltype(heads)::value;
+                            hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 8, 2051, 1, 5, false, 4,
+                                                                                 false, false, Heads, false, 0, true,
+                                                                                 false, false, false, decltype(direct)::value>),
+                                               dim3(T), 256, 16 * (512 + 24) * 2, stream,
+                                               q_stats, k_stats, out_stats, dout_stats, lse_stats, sink,
+                                               indices, lengths, nullptr, sink_rows, pd, dq, dkv, nullptr, T, H, V, S, K, scale);
+                        };
+                        if (H == 8) launch_glm_stats(std::integral_constant<int, 8>{}, std::false_type{});
+                        else if (H == 16) {
+                            if (plan.stats_snapshot) launch_glm_stats(std::integral_constant<int, 16>{}, std::true_type{});
+                            else launch_glm_stats(std::integral_constant<int, 16>{}, std::false_type{});
+                        } else {
+                            if (plan.stats_snapshot) launch_glm_stats(std::integral_constant<int, 32>{}, std::true_type{});
+                            else launch_glm_stats(std::integral_constant<int, 32>{}, std::false_type{});
+                        }
                     }
                 } else if (fuse_csa2_pack) {
                     const auto launch_csa2 = [&](auto coherence, auto stats) {
@@ -11825,6 +12633,12 @@ void launchBf16SparseAttnBwdOrdered(
                     else launch_csa2(std::false_type{}, std::false_type{});
                 } else if (K == 640 && sparseAttnBwdOnGfx938())
                     launch_stats(std::false_type{}, std::integral_constant<int, 640>{}, std::true_type{});
+                else if (K == 640 && H == 64 && T == 4096 && S == 5120 &&
+                         sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936"}))
+                    launch_stats(std::false_type{}, std::integral_constant<int, 640>{}, std::true_type{});
+                else if (K == 640 && (H == 32 || H == 64) && V == 512 && !guard && plan.bitmap && !cp16_wave)
+                    // Use the fixed K640 producer with register-staged K for the ordered bitmap.
+                    launch_stats(std::false_type{}, std::integral_constant<int, 640>{}, std::false_type{});
                 else if (K == 640 || short_window || native_dkv)
                     launch_stats(std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{});
                 else launch_stats(std::false_type{}, std::integral_constant<int, 0>{}, std::true_type{});
@@ -11844,8 +12658,10 @@ void launchBf16SparseAttnBwdOrdered(
                                    nullptr, nullptr, pd, dq, dkv, nullptr, T, H, D, S, K, scale);
             };
             if constexpr (ND == 32) {
-                if (native_dkv && K == 2051 && V == 512 && (H == 16 || H == 32) &&
-                    S <= 0x200000 && sparseAttnBwdOnGfx938()) {
+                if (private_glm_flash_rows) {
+                    // dQ has already consumed each batch's private K.
+                } else if (native_dkv && K == 2051 && V == 512 && (H == 16 || H == 32) &&
+                           S <= 0x200000 && sparseAttnBwdOnGfx938()) {
                     const auto launch_glm_dq = [&](auto heads) {
                         constexpr int Heads = decltype(heads)::value;
                         hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 16, 2051, 4, 5, true, 4,
@@ -11922,6 +12738,62 @@ void launchBf16SparseAttnBwdOrdered(
             hipLaunchKernelGGL((saf_deterministic_pack_qd<>), dim3(T), 256, 0, stream,
                                q, dout, operands, H, D, V, plan.heads, nullptr);
             check();
+        }
+        if constexpr (ND == 32) {
+            if (!guard && (plan.bitmap || r1_sink_bitmap) && (H == 32 || H == 64) && V == 512) {
+                constexpr int KeyRows = 32;
+                constexpr int R1KeyRows = 64;
+                const int query_tile_rows = r1_sink_bitmap ? R1KeyRows : KeyRows;
+                const int tiles = (S + query_tile_rows - 1) / query_tile_rows;
+                auto* bitmap = reinterpret_cast<unsigned*>(scratch + plan.bitmap);
+                if (r1_sink_bitmap) {
+                    // The same-stream dSink reduction retires the last reader.
+                    // This shape needs 64 KiB of the existing 1 MiB sink_rows region.
+                    hipLaunchKernelGGL(saf_deterministic_reduce_sink, dim3(H), 256, 0, stream,
+                                       sink_rows, dsink, T, H);
+                    check();
+                    bitmap = reinterpret_cast<unsigned*>(sink_rows);
+                }
+                bf16SparseAttnBwdZeroWorkspace(stream, bitmap,
+                    size_t(tiles) * ((T + 31) / 32) * sizeof(unsigned));
+                if (r1_sink_bitmap) {
+                    hipLaunchKernelGGL((saf_ordered_query_bitmap<R1KeyRows, true>), dim3(T), 256, 0, stream,
+                                       indices, lengths, bitmap, T, S, K);
+                } else {
+                    hipLaunchKernelGGL((saf_ordered_query_bitmap<KeyRows, true>), dim3(T), 256, 0, stream,
+                                       indices, lengths, bitmap, T, S, K);
+                }
+                // Preserve each output's original query order. The bitmap only
+                // skips queries that contribute no key to this tile.
+                const unsigned owners = tiles * ((D + 191) / 192) * plan.groups;
+                const auto launch_bitmap_owner = [&](auto head_count) {
+                    constexpr int Heads = decltype(head_count)::value;
+                    hipLaunchKernelGGL((saf_deterministic_dkv_vector<512, 256, 2, 3, Heads,
+                                                                    false, true, false, KeyRows>),
+                        dim3(owners), 256, KeyRows * (Heads + 4) * sizeof(float), stream,
+                        operands, pd, inverse, next, partials, T, H, K, S, rows, plan.groups,
+                        nullptr, nullptr, nullptr, bitmap);
+                };
+                if (cp16_wave) {
+                    hipLaunchKernelGGL((saf_csa2_dkv_wave<false, true>), dim3(tiles * 2 * plan.groups),
+                        256, 0, stream, operands, pd, inverse, next, partials, T, S, rows, plan.groups,
+                        nullptr, nullptr, bitmap);
+                } else if (r1_sink_bitmap) {
+                    // Eight waves cover 256 columns and reuse Q/dO across 64 keys.
+                    hipLaunchKernelGGL((saf_deterministic_dkv_vector<512, 512, 4, 2, 64,
+                                                                    false, true, false, R1KeyRows, true>),
+                        dim3(tiles * ((D + 255) / 256) * plan.groups), 512,
+                        R1KeyRows * 68 * sizeof(float), stream,
+                        operands, pd, inverse, next, partials, T, H, K, S, rows, plan.groups,
+                        nullptr, nullptr, nullptr, bitmap);
+                } else if (H == 64) {
+                    launch_bitmap_owner(std::integral_constant<int, 64>{});
+                } else {
+                    launch_bitmap_owner(std::integral_constant<int, 32>{});
+                }
+                check();
+                return;
+            }
         }
         if (compact_inverse) {
             hipLaunchKernelGGL(saf_restore_ordered_inverse, dim3(min(T, 256)), 256, 0, stream,
@@ -12295,65 +13167,842 @@ void launchBf16SparseAttnBwdOrdered(
                            partials, dkv, size_t(S) * D, plan.groups);
     }
     check();
-    hipLaunchKernelGGL(saf_deterministic_reduce_sink, dim3(T >= 512 ? H : (H + 255) / 256), 256, 0, stream,
-                       sink_rows, dsink, T, H);
-    check();
+    if (!r1_sink_bitmap) {
+        hipLaunchKernelGGL(saf_deterministic_reduce_sink, dim3(T >= 512 ? H : (H + 255) / 256), 256, 0, stream,
+                           sink_rows, dsink, T, H);
+        check();
+    }
 }
 
 }  // namespace ftrain
 
+// H8/D512 ordinary backward stages ported from the DSA HIP operator.
+
+namespace hip_dsa_h8_key {
+
+constexpr int kKeys = 32;
+constexpr int kQueryGroup = 256;
+constexpr int kWaves = 4;
+constexpr int kThreads = 64 * kWaves;
+constexpr int kFeatures = 512;
+constexpr int kHeads = 8;
+constexpr int kRejectNative = 1 << 28;
+#if defined(__gfx938__)
+using Acc = float __attribute__((ext_vector_type(4)));
+using Fragment = short __attribute__((ext_vector_type(4)));
+using OperandPair = uint64_t __attribute__((ext_vector_type(2)));
+using Resource = int __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ Acc mma(uint64_t a, uint64_t b, Acc acc) {
+    // Match the 4-by-4 feature layout consumed by the native dKV cast.
+    return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(
+        __builtin_bit_cast(Fragment, a), __builtin_bit_cast(Fragment, b), acc, false, false);
+}
+
+__device__ __forceinline__ uint64_t pack4(uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+    return uint64_t(a) | (uint64_t(b) << 16) | (uint64_t(c) << 32) | (uint64_t(d) << 48);
+}
+
+__device__ __forceinline__ OperandPair probability_and_signal(uint4 pd) {
+    return {pack4(pd.x, pd.y, pd.z, pd.w), pack4(pd.x >> 16, pd.y >> 16, pd.z >> 16, pd.w >> 16)};
+}
+#endif
+
+static __global__ void pack_q_and_dout(
+    const uint16_t* q, const uint16_t* dout, uint4* packed, const int* guard, size_t count) {
+#if defined(__gfx938__)
+    if (*guard & kRejectNative) return;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += size_t(gridDim.x) * blockDim.x) {
+        const int feature = i % kFeatures;
+        const auto offset = i / kFeatures * 4 * kFeatures + feature;
+        const auto* qcol = q + offset;
+        const auto* dcol = dout + offset;
+        const uint64_t qp = pack4(qcol[0], qcol[kFeatures], qcol[2 * kFeatures], qcol[3 * kFeatures]);
+        const uint64_t dp = pack4(dcol[0], dcol[kFeatures], dcol[2 * kFeatures], dcol[3 * kFeatures]);
+        packed[i] = make_uint4(qp, qp >> 32, dp, dp >> 32);
+    }
+#endif
+}
+
+static __global__ __launch_bounds__(kThreads) void grouped_dkv(
+    const uint32_t* pd, const int* inverse, const int* guard, const uint4* packed,
+    float* dk, int T, int S, int K) {
+#if defined(__gfx938__)
+    if (*guard & kRejectNative) return;
+    constexpr int feature_tiles = (kFeatures / 16) / kWaves;
+    const int lane = threadIdx.x % 64, wave = threadIdx.x / 64;
+    const int r = lane % 16, g = lane / 16;
+    const int first_key = blockIdx.x * kKeys;
+    const int first_query = blockIdx.y * kQueryGroup;
+    const int last_query = min(first_query + kQueryGroup, T);
+    const int feature_base = wave * feature_tiles * 16;
+    Acc acc[2][feature_tiles]{};
+    bool used = false;
+
+    // The 16-wide reduction combines eight heads from each of two queries.
+    // Reduce up to 256 queries in registers before committing to FP32 dKV.
+    for (int query = first_query; query < last_query; query += 2) {
+        const int qrow = query + g / 2;
+        const int head_group = g % 2;
+        const int* row_inverse = inverse + size_t(qrow) * S;
+        const int first = first_key + r, second = first + 16;
+        const int positions[2] = {
+            qrow < last_query && first < S ? row_inverse[first] : 0,
+            qrow < last_query && second < S ? row_inverse[second] : 0,
+        };
+        const bool first_live = __any(positions[0] != 0);
+        const bool second_live = __any(positions[1] != 0);
+        if (!first_live && !second_live) continue;
+        used = true;
+
+        const size_t qd_plane = (size_t(qrow) * (kHeads / 4) + head_group) * kFeatures;
+        OperandPair qd[feature_tiles];
+        #pragma unroll
+        for (int f = 0; f < feature_tiles; ++f) {
+            qd[f] = qrow < last_query ? __builtin_bit_cast(
+                OperandPair, packed[qd_plane + feature_base + f * 16 + r]) : OperandPair{};
+        }
+        #pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            if (!(kt == 0 ? first_live : second_live)) continue;
+            const int position = positions[kt];
+            const OperandPair values = position ? probability_and_signal(
+                *reinterpret_cast<const uint4*>(pd + (size_t(qrow) * K + position - 1) * kHeads + head_group * 4))
+                : OperandPair{};
+            #pragma unroll
+            for (int f = 0; f < feature_tiles; ++f) {
+                acc[kt][f] = mma(values[1], qd[f][0], acc[kt][f]);
+                acc[kt][f] = mma(values[0], qd[f][1], acc[kt][f]);
+            }
+        }
+    }
+    if (!used) return;
+
+    const uint64_t address = reinterpret_cast<uint64_t>(dk);
+    const Resource desc = {int(address), int((address >> 32) | 0x40000000u),
+        int(size_t(S) * kFeatures * sizeof(float)), 0x00020000};
+    #pragma unroll
+    for (int kt = 0; kt < 2; ++kt) {
+        const int key = first_key + kt * 16 + r;
+        if (key >= S) continue;
+        #pragma unroll
+        for (int f = 0; f < feature_tiles; ++f) {
+            const int col = feature_base + f * 16 + g * 4;
+            const int offset = (key * kFeatures + col) * sizeof(float);
+            (void)__builtin_amdgcn_buffer_atomic_fadd_v4f32(acc[kt][f], desc, 0, offset, false);
+        }
+    }
+#endif
+}
+
+}  // namespace hip_dsa_h8_key
+
+namespace dsa_h8_stats {
+
+#if defined(__gfx938__)
+
+using Acc = float __attribute__((ext_vector_type(4)));
+using BF16 = short __attribute__((ext_vector_type(4)));
+using Descriptor = int __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ Acc multiply(uint64_t a, uint64_t b, Acc accum) {
+    return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(
+        __builtin_bit_cast(BF16,a), __builtin_bit_cast(BF16,b), accum, false, false);
+}
+
+__device__ __forceinline__ float as_float(uint16_t bits) {
+    return __uint_as_float(uint32_t(bits) << 16);
+}
+
+__global__ __launch_bounds__(64) void count_sparse_keys(
+    const int* indices, const int* lengths, const int* inverse_guard,
+    int* farthest, int* totals, int S, int K) {
+    if (*inverse_guard & (1 << 28)) return;
+    const int t=blockIdx.x;
+    const int* row=indices+size_t(t)*K;
+    const int end=lengths?max(0,min(K,lengths[t])):K;
+    int maximum=-1, valid=0;
+    for(int i=threadIdx.x;i<end;i+=64) {
+        const int key=row[i];
+        if(unsigned(key)<unsigned(S)) {
+            maximum=max(maximum,key);
+            ++valid;
+        }
+    }
+    for(int i=32;i;i/=2) {
+        maximum=max(maximum,__shfl_xor(maximum,i));
+        valid+=__shfl_xor(valid,i);
+    }
+    if(threadIdx.x==0) {
+        farthest[t]=maximum;
+        atomicAdd(totals,maximum+1);
+        atomicAdd(totals+1,valid);
+    }
+}
+
+__global__ void prepare_pd(
+    const int* inverse_guard, const int* totals, int* fallback, uint32_t* pd, size_t size) {
+    // The reused K tile still performs MMAC on every covered column.
+    // Leave very sparse and duplicate-index inputs on the sparse producer.
+    const bool reject=(*inverse_guard & (1 << 28)) || totals[1] == 0 || totals[1]*4 < totals[0];
+    if(blockIdx.x==0 && threadIdx.x==0) *fallback=reject;
+    if(reject) return;
+    auto* packets=reinterpret_cast<uint4*>(pd);
+    for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<size/4;i+=size_t(gridDim.x)*blockDim.x)
+        packets[i]=uint4{};
+}
+
+template<int D, int Waves, int Keys, int Padding, int H = 8>
+__global__ __launch_bounds__(Waves * 64, 1) void bf16_grouped_stats(
+    const uint16_t* q, const uint16_t* kv, const uint16_t* out, const uint16_t* dout,
+    const float* lse, const float* sink, const int* inverse, const int* farthest,
+    uint32_t* pd, float* dsink, const int* fallback, int T, int S, int K, float scale) {
+    if (*fallback) return;
+    constexpr int ValueDim = 512, Queries = Waves * (16 / H), Threads = Waves * 64;
+    static_assert(D==512 || D==576);
+    static_assert(H==8 || H==16);
+    const int tid=threadIdx.x, lane=tid%64, wave=tid/64, r=lane%16, g=lane/16;
+    const int group=blockIdx.x * Queries;
+    const int query_in_group = wave * (16 / H) + r / H;
+    const int t = group + query_in_group;
+    const int h = r % H;
+    const bool query_ok = t < T;
+    const size_t row = size_t(t)*H+h;
+    __shared__ __align__(16) uint16_t shared_k[Keys][D+Padding];
+    __shared__ int slots[Queries][Keys];
+    __shared__ int limit;
+    if (tid==0) {
+        int maximum=-1;
+        for (int j=group; j<min(T,group+Queries); ++j)
+            maximum=max(maximum,farthest[j]);
+        limit=min(S,maximum+1);
+    }
+    float delta=0, m=0, inv=0;
+    uint64_t q_reg[D/16], do_reg[ValueDim/16];
+    #pragma unroll
+    for (int c=0;c<ValueDim/16;++c) {
+        const size_t offset=row*ValueDim+c*16+g*4;
+        const uint64_t grad=query_ok ? *reinterpret_cast<const uint64_t*>(dout+offset) : 0;
+        const uint64_t value=query_ok ? *reinterpret_cast<const uint64_t*>(out+offset) : 0;
+        do_reg[c]=grad;
+        #pragma unroll
+        for (int j=0;j<4;++j) delta=fmaf(as_float(value>>(16*j)),as_float(grad>>(16*j)),delta);
+    }
+    delta+=__shfl_xor(delta,16);
+    delta+=__shfl_xor(delta,32);
+    if (query_ok) {
+        const float l=lse[row], z=sink[h];
+        float p_sink;
+        saf_backward_normalization(l, z, m, inv, p_sink);
+        if (g==0) atomicAdd(dsink+h,-delta*p_sink);
+    }
+    #pragma unroll
+    for(int c=0;c<D/16;++c)
+        q_reg[c] = query_ok ? *reinterpret_cast<const uint64_t*>(q+row*D+c*16+g*4) : 0;
+    const auto addr=reinterpret_cast<uint64_t>(kv);
+    const Descriptor desc{int(addr),int(addr>>32),int(0x80000000u),0x00020000};
+    __syncthreads();
+    for (int first=0;first<limit;first+=Keys) {
+        bool has_pair=false;
+        for (int k=tid;k<Queries*Keys;k+=Threads) {
+            const int qt=group+k/Keys;
+            const int key=first+k%Keys;
+            const int slot=qt<T && key<S?inverse[size_t(qt)*S+key]:0;
+            slots[k/Keys][k%Keys]=slot;
+            has_pair|=slot!=0;
+        }
+        if (!__syncthreads_or(has_pair)) continue;
+        #pragma unroll
+        for(int i=0;i<Keys/Waves;++i) {
+            const int tile_row=i*Waves+wave;
+            const int key=first+tile_row;
+            const unsigned offset=key<S?unsigned(key)*D*2+lane*16:0x80000000u;
+            __builtin_amdgcn_raw_buffer_load_lds(desc,
+                (__attribute__((address_space(3))) int*)shared_k[tile_row],16,offset,0,0,0);
+        }
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __syncthreads();
+        Acc logits[Keys/16]{}, dp[Keys/16]{};
+        #pragma unroll
+        for (int c=0;c<D/16;++c) {
+            #pragma unroll
+            for (int i=0;i<Keys/16;++i) {
+                const uint64_t bits=*reinterpret_cast<const uint64_t*>(shared_k[i*16+r]+c*16+g*4);
+                logits[i]=multiply(q_reg[c],bits,logits[i]);
+                if (c<ValueDim/16) dp[i]=multiply(do_reg[c],bits,dp[i]);
+            }
+        }
+        if(query_ok) {
+            #pragma unroll
+            for (int i=0;i<Keys/16;++i) {
+                #pragma unroll
+                for (int j=0;j<4;++j) {
+                    const int slot=slots[query_in_group][i*16+g+j*4];
+                    if (slot) {
+                        const float e=fmaf(logits[i][j],scale,-m);
+                        const float p=(e>-80.f&&e<80.f
+                            ? __builtin_amdgcn_exp2f(e*0x1.715476p+0f) : hip_dsa_numeric::softmax_exp(e))*inv;
+                        const uint32_t result=hip_dsa_numeric::bf16_pair(p,p*(dp[i][j]-delta)*scale);
+                        __builtin_nontemporal_store(result,pd+(size_t(t)*K+slot-1)*H+h);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+#else
+__global__ void count_sparse_keys(const int*, const int*, const int*, int*, int*, int, int) {}
+__global__ void prepare_pd(const int*, const int*, int*, uint32_t*, size_t) {}
+template<int D, int Waves, int Keys, int Padding, int H = 8>
+__global__ void bf16_grouped_stats(const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
+    const float*, const float*, const int*, const int*, uint32_t*, float*, const int*, int,int,int,float) {}
+#endif
+
+}  // namespace dsa_h8_stats
+
+namespace hip_dsa_pool_dq {
+
+constexpr int kTopK = 2048;
+constexpr int kTopKWithTail = 2051;
+constexpr int kThreads = 256;
+constexpr int kColumnsPerWave = 128;
+constexpr int kColumnsPerBlock = kColumnsPerWave * (kThreads / 64);
+
+template<int D, bool CheckFallback = false>
+__global__ void pack_keys(const uint16_t* keys, uint64_t* packed, int key_count,
+                          const int* fallback = nullptr) {
+#if defined(__gfx938__)
+    if constexpr (CheckFallback) {
+        if (*fallback) return;
+    }
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= ((key_count + 3) / 4) * D) return;
+
+    const int row = (index / D) * 4;
+    const int packet = index % D;
+    // Each aligned 16-byte load feeds two adjacent 16-column MMACs.
+    const int col = packet / 32 * 32 + (packet % 32) / 2 + (packet % 2) * 16;
+    uint64_t value = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (row + i < key_count)
+            value |= uint64_t(keys[size_t(row + i) * D + col]) << (16 * i);
+    }
+    packed[index] = value;
+#endif
+}
+
+static __global__ void classify_rows_with_tail(const int* indices, const int* lengths,
+                                               int* bounds, int key_count) {
+#if defined(__gfx938__)
+    constexpr int groups = (kTopKWithTail + 3) / 4;
+    constexpr int no_tail = groups * 4;
+    const int query = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int limit = lengths ? min(kTopKWithTail, max(0, lengths[query])) : kTopKWithTail;
+    const auto* row = indices + size_t(query) * kTopKWithTail;
+    int last = -1;
+    int tail = no_tail;
+    bool pool_groups = true;
+    for (int group = lane; group < groups; group += 64) {
+        const int slot = group * 4;
+        if (slot >= limit) continue;
+        // A 2051-wide row has no common 16-byte alignment. The final packet
+        // can have three slots even with the full logical length.
+        const int a = row[slot];
+        const int b = slot + 1 < limit ? row[slot + 1] : -1;
+        const int c = slot + 2 < limit ? row[slot + 2] : -1;
+        const int d = slot + 3 < limit ? row[slot + 3] : -1;
+        const int mask = (unsigned(a) < unsigned(key_count))
+            | ((unsigned(b) < unsigned(key_count)) << 1)
+            | ((unsigned(c) < unsigned(key_count)) << 2)
+            | ((unsigned(d) < unsigned(key_count)) << 3);
+        if (!mask) continue;
+        last = group;
+        const bool prefix = (mask & (mask + 1)) == 0;
+        pool_groups &= prefix && unsigned(a) < unsigned(key_count) && !(a & 3)
+            && (!(mask & 2) || b == a + 1) && (!(mask & 4) || c == a + 2)
+            && (!(mask & 8) || d == a + 3);
+        if (mask != 15) tail = min(tail, group * 4 + __popc(mask));
+    }
+    for (int step = 32; step > 0; step /= 2) {
+        last = max(last, __shfl_xor(last, step));
+        tail = min(tail, __shfl_xor(tail, step));
+    }
+    const bool eligible = __all(pool_groups) && (tail == no_tail || tail / 4 == last);
+    // Keep the first partial group only if it is also the last live group.
+    // A valid descriptor stores the group count and the last prefix length.
+    if (lane == 0) bounds[query] = eligible ? (last + 1) * 4 + (tail % 4) : -1;
+#endif
+}
+
+static __global__ void select_tail_fallback(int* bounds, int queries) {
+#if defined(__gfx938__)
+    bool rejected = false;
+    for (int query = threadIdx.x; query < queries; query += blockDim.x)
+        rejected |= bounds[query] < 0;
+    const int fallback = __syncthreads_or(rejected);
+    if (threadIdx.x == 0) bounds[queries] = fallback;
+#endif
+}
+
+template<int H, int D, int TopK, int WaveColumns, int BlockColumns, bool RejectWholeBatch = false>
+__device__ __forceinline__ void grouped_dq_impl(
+    const uint64_t* packed, const int* indices, const int* bounds, const uint32_t* pd,
+    uint16_t* dq, int key_count) {
+#if defined(__gfx938__)
+    using Fragment = short __attribute__((ext_vector_type(4)));
+    using Acc = float __attribute__((ext_vector_type(4)));
+    using Packet = unsigned __attribute__((ext_vector_type(4)));
+    constexpr int fragments = WaveColumns / 16;
+    const int query = blockIdx.x;
+    const int lane = threadIdx.x % 64;
+    const int wave = threadIdx.x / 64;
+    const int head = lane % 16;
+    const int subgroup = lane / 16;
+    const int col = blockIdx.y * BlockColumns + wave * WaveColumns;
+    if (__builtin_amdgcn_readfirstlane(col) >= D) return;
+    constexpr bool with_tail = TopK == kTopKWithTail;
+    if constexpr (with_tail || RejectWholeBatch) {
+        if (bounds[gridDim.x]) return;
+    }
+    const int bound = bounds[query];
+    if (bound < 0) return;
+    const int count = with_tail ? bound / 4 : bound;
+    const int tail = with_tail ? bound % 4 : 0;
+    const auto* row = indices + size_t(query) * TopK;
+    const auto* query_pd = pd + size_t(query) * TopK * H;
+    Acc result[fragments]{};
+    const auto accumulate_tile = [&](int first, auto allow_tail) {
+        constexpr bool final_tile = decltype(allow_tail)::value;
+        const int group = first + subgroup;
+        const bool exists = (!with_tail || final_tile) ? group < count : true;
+        const bool partial = final_tile && tail && group == count - 1;
+        const int key = !with_tail || exists ? row[group * 4] : -1;
+        const int physical = exists && unsigned(key) < unsigned(key_count) ? key / 4 : -1;
+        // Missing dS and K lanes both need zero bits. A neighboring K can be
+        // nonfinite even when this query never selected it.
+        const uint64_t keep = partial ? (uint64_t(1) << (tail * 16)) - 1 : ~uint64_t(0);
+        uint64_t signal = 0;
+        if (head < H && physical >= 0) {
+            const auto* values = query_pd + group * 4 * H + head;
+            if (partial) {
+                #pragma unroll
+                for (int i = 0; i < 3; ++i) {
+                    if (i < tail) signal |= uint64_t(values[i * H] >> 16) << (i * 16);
+                }
+            } else {
+                // Extract the high BF16 word from each packed P/dS value.
+                const auto lo = __builtin_amdgcn_perm(values[H], values[0], 0x07060302);
+                const auto hi = __builtin_amdgcn_perm(values[3 * H], values[2 * H], 0x07060302);
+                signal = uint64_t(lo) | (uint64_t(hi) << 32);
+            }
+        }
+        const auto a = __builtin_bit_cast(Fragment, signal);
+        #pragma unroll
+        for (int f = 0; f < fragments; f += 2) {
+            const int feature = col + f * 16;
+            Packet packet{};
+            if (physical >= 0 && feature < D) {
+                packet = *reinterpret_cast<const Packet*>(
+                    packed + size_t(physical) * D + feature + head * 2);
+            }
+            const uint64_t lo = (uint64_t(packet[0]) | (uint64_t(packet[1]) << 32)) & keep;
+            const uint64_t hi = (uint64_t(packet[2]) | (uint64_t(packet[3]) << 32)) & keep;
+            result[f] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(
+                a, __builtin_bit_cast(Fragment, lo), result[f], false, false);
+            result[f + 1] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(
+                a, __builtin_bit_cast(Fragment, hi), result[f + 1], false, false);
+        }
+    };
+    const int full_tiles = with_tail ? (count - (tail != 0)) / 4 * 4 : count;
+    #pragma unroll 1
+    for (int first = 0; first < full_tiles; first += 4)
+        accumulate_tile(first, std::false_type{});
+    if constexpr (with_tail) {
+        if (full_tiles < count) accumulate_tile(full_tiles, std::true_type{});
+    }
+    if (head >= H) return;
+    auto* output = dq + (size_t(query) * H + head) * D;
+    #pragma unroll
+    for (int f = 0; f < fragments; ++f) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int feature = col + f * 16 + subgroup + i * 4;
+            if (feature < D) {
+                const float value = result[f][i];
+                output[feature] = isnan(value) ? 0x7fc0 : hip_dsa_numeric::bf16_rne(value);
+            }
+        }
+    }
+#endif
+}
+
+template<int H, int D, int TopK>
+__global__ __launch_bounds__(kThreads, 1) void grouped_dq(
+    const uint64_t* packed, const int* indices, const int* bounds, const uint32_t* pd,
+    uint16_t* dq, int key_count) {
+#if defined(__gfx938__)
+    grouped_dq_impl<H,D,TopK,kColumnsPerWave,kColumnsPerBlock>(packed,indices,bounds,pd,dq,key_count);
+#endif
+}
+
+}  // namespace hip_dsa_pool_dq
+
 namespace ftrain {
+
+template<bool LowMemory>
+bool launchBf16SparseAttnBwdGlmFlashH8(FTrainStream stream, const void* q, const void* kv,
+                                     const void* out, const void* dout, const float* lse,
+                                     const float* sink, const int* indices, const int* lengths,
+                                     void* dq, float* dkv_float, float* dsink, void* dkv,
+                                     int* counters, void* workspace, int T, int, int, int, int S, int, float scale) {
+    constexpr int Heads = 8, D = 512, K = 2051;
+    const int capacity = LowMemory ? (T + 1) / 2 : T;
+    auto* pd = static_cast<uint32_t*>(workspace);
+    auto* inverse = reinterpret_cast<int*>(pd + size_t(capacity) * K * Heads);
+    auto* packed = reinterpret_cast<uint4*>(inverse + ((size_t(capacity) * S + 3) & ~size_t{3}));
+    const auto* kb = static_cast<const bf16*>(kv);
+    auto* dkv_b = static_cast<bf16*>(dkv);
+    auto* inverse_guard = counters + 1;
+    auto* fallback = counters + 3;
+    bf16SparseAttnBwdZeroWorkspace(stream, dkv_float, size_t(S) * D * sizeof(float));
+    for (int begin = 0; begin < T; begin += capacity) {
+        const int rows = std::min(capacity, T - begin);
+        const auto offset = size_t(begin) * Heads * D;
+        const auto* qb = static_cast<const bf16*>(q) + offset;
+        const auto* ob = static_cast<const bf16*>(out) + offset;
+        const auto* db = static_cast<const bf16*>(dout) + offset;
+        auto* dqb = static_cast<bf16*>(dq) + offset;
+        const auto* lb = lse + size_t(begin) * Heads;
+        const auto* ib = indices + size_t(begin) * K;
+        const auto* lens = lengths + begin;
+        bf16SparseAttnBwdZeroWorkspace(stream, inverse_guard, sizeof(int));
+        bf16SparseAttnBwdZeroWorkspace(stream, inverse, size_t(rows) * S * sizeof(int));
+        hipLaunchKernelGGL(saf_glm_flash_inverse, dim3(rows), 256, 0, stream,
+                           ib, lens, inverse, inverse_guard, S, scale);
+        hipLaunchKernelGGL(saf_tp_finite, dim3(128), 256, 0, stream, kb, S * D, inverse_guard);
+        hipLaunchKernelGGL(saf_tp_finite, dim3(128), 256, 0, stream, qb, rows * Heads * D, inverse_guard);
+        hipLaunchKernelGGL(saf_tp_finite, dim3(128), 256, 0, stream, db, rows * Heads * D, inverse_guard);
+
+        // The stats probe and both later packing stages reuse this region in stream order.
+        const auto addresses = reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(kv) |
+            reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(dout);
+        if ((addresses & 15u) == 0) {
+            auto* farthest = reinterpret_cast<int*>(packed);
+            auto* totals = farthest + rows;
+            bf16SparseAttnBwdZeroWorkspace(stream, totals, 2 * sizeof(int));
+            hipLaunchKernelGGL(dsa_h8_stats::count_sparse_keys, dim3(rows), 64, 0, stream,
+                               ib, lens, inverse_guard, farthest, totals, S, K);
+            hipLaunchKernelGGL(dsa_h8_stats::prepare_pd, dim3(256), 256, 0, stream,
+                               inverse_guard, totals, fallback, pd, size_t(rows) * K * Heads);
+            hipLaunchKernelGGL((dsa_h8_stats::bf16_grouped_stats<D, 8, 16, 4, Heads>),
+                               dim3((rows + 15) / 16), 512, 0, stream, qb, kb, ob, db, lb,
+                               sink, inverse, farthest, pd, dsink, fallback, rows, S, K, scale);
+            hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 8, K, 1, 5, false, 4, false, false,
+                                                             Heads, false, 5, false, false, false, false, false>),
+                               dim3(rows), 256, 16 * (D + 24) * sizeof(bf16), stream,
+                               qb, kb, ob, db, lb, sink, ib, lens, dkv_float, dsink, pd, dqb,
+                               dkv_b, counters, rows, Heads, D, S, K, scale, fallback);
+        } else {
+            bf16SparseAttnBwdZeroWorkspace(stream, fallback, sizeof(int));
+            hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 8, K, 1, 5, false, 4, false, false,
+                                                             Heads, false, 6, false, false, false, false, false>),
+                               dim3(rows), 256, 16 * (D + 24) * sizeof(bf16), stream,
+                               qb, kb, ob, db, lb, sink, ib, lens, dkv_float, dsink, pd, dqb,
+                               dkv_b, counters, rows, Heads, D, S, K, scale, fallback);
+        }
+
+        constexpr int KeyTile = hip_dsa_h8_key::kKeys;
+        constexpr int QueryGroup = hip_dsa_h8_key::kQueryGroup;
+        constexpr int GroupThreads = hip_dsa_h8_key::kThreads;
+        // Pack four heads together for the two-query dKV reduction.
+        hipLaunchKernelGGL(hip_dsa_h8_key::pack_q_and_dout, dim3(1024), GroupThreads, 0, stream,
+                           qb, db, packed, inverse_guard, size_t(rows) * (Heads / 4) * D);
+        hipLaunchKernelGGL(hip_dsa_h8_key::grouped_dkv,
+                           dim3((S + KeyTile - 1) / KeyTile, (rows + QueryGroup - 1) / QueryGroup),
+                           GroupThreads, 0, stream, pd, inverse, inverse_guard, packed, dkv_float, rows, S, K);
+        hipLaunchKernelGGL((sparse_dkv_cached_kernel<16, 8, D, true, true, false, true, 0, false, true>),
+                           dim3(rows), 256, (64 * saf_dkv_ldm<16, D> + K * sizeof(int)), stream,
+                           qb, db, pd, ib, lens, dkv_float, dkv_b, counters, rows, Heads, K, S, inverse_guard, D);
+
+        // After dKV, reinterpret the same backing as Pool4 K and its row descriptors.
+        auto* packed_keys = reinterpret_cast<uint64_t*>(packed);
+        const auto key_packets = size_t((S + 3) / 4) * D;
+        auto* bounds = reinterpret_cast<int*>(packed_keys + key_packets);
+        constexpr int PoolThreads = hip_dsa_pool_dq::kThreads;
+        hipLaunchKernelGGL(hip_dsa_pool_dq::classify_rows_with_tail, dim3(rows), 64, 0, stream,
+                           ib, lens, bounds, S);
+        hipLaunchKernelGGL(hip_dsa_pool_dq::select_tail_fallback, dim3(1), PoolThreads, 0, stream,
+                           bounds, rows);
+        hipLaunchKernelGGL((hip_dsa_pool_dq::pack_keys<D, true>), dim3((key_packets + PoolThreads - 1) / PoolThreads),
+                           PoolThreads, 0, stream, kb, packed_keys, S, bounds + rows);
+        hipLaunchKernelGGL((hip_dsa_pool_dq::grouped_dq<Heads, D, K>), dim3(rows), PoolThreads, 0, stream,
+                           packed_keys, ib, bounds, pd, dqb, S);
+        hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 16, K, 4, 5, true, 4, true, true, Heads, false, 5>),
+                           dim3(rows, 1, 2), 256, 8448, stream, qb, kb, ob, db, lb, sink, ib, lens, dkv_float,
+                           dsink, pd, dqb, dkv_b, counters, rows, Heads, D, S, K, scale, bounds + rows);
+    }
+    hipLaunchKernelGGL(sparse_dkv_cast_no_gridwait_kernel, dim3(128), 256, 0, stream, dkv_float, dkv_b, S, D);
+    const auto status = hipGetLastError();
+    if (status != hipSuccess)
+        throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "GLM Flash H8 backward launch: %s", hipGetErrorString(status));
+    return true;
+}
+
+template bool launchBf16SparseAttnBwdGlmFlashH8<false>(
+    FTrainStream, const void*, const void*, const void*, const void*, const float*, const float*,
+    const int*, const int*, void*, float*, float*, void*, int*, void*, int, int, int, int, int, int, float);
+template bool launchBf16SparseAttnBwdGlmFlashH8<true>(
+    FTrainStream, const void*, const void*, const void*, const void*, const float*, const float*,
+    const int*, const int*, void*, float*, float*, void*, int*, void*, int, int, int, int, int, int, float);
+
+bool launchBf16SparseAttnBwdCsaLowMemory(
+    FTrainStream stream, const void* q, const void* kv, const void* out, const void* dout, const float* lse,
+    const float* sink, const int* indices, const int* lengths, void* dq, float* dkv_float, float* dsink,
+    void* dkv, int* counters, void* packed, int T, int, int, int, int S, int, float scale) {
+    constexpr int H = 64, D = 512, K = 640;
+    constexpr std::size_t stats_lds = 16 * (D + 24) * sizeof(bf16) + K * sizeof(int);
+    constexpr std::size_t dkv_lds = 64 * saf_dkv_ldm<H, D> + K * sizeof(int);
+    constexpr std::size_t dq_lds = 8448;
+    const auto check = [] {
+        const hipError_t status = hipGetLastError();
+        if (status != hipSuccess)
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "low-memory CSA backward launch: %s",
+                            hipGetErrorString(status));
+    };
+    const auto* kb = static_cast<const bf16*>(kv);
+    auto* dkv_b = static_cast<bf16*>(dkv);
+    auto* stats = static_cast<std::uint32_t*>(packed);
+    const int batch_rows = (T + 1) / 2;
+
+    // The accumulation buffer is shared across the two batches. Each batch
+    // finishes reading P/dS on this stream before the next producer reuses it.
+    bf16SparseAttnBwdZeroWorkspace(stream, dkv_float, std::size_t(S) * D * sizeof(float));
+    for (int begin = 0; begin < T; begin += batch_rows) {
+        const int rows = std::min(batch_rows, T - begin);
+        const std::size_t query_offset = std::size_t(begin) * H * D;
+        const auto* qb = static_cast<const bf16*>(q) + query_offset;
+        const auto* ob = static_cast<const bf16*>(out) + query_offset;
+        const auto* db = static_cast<const bf16*>(dout) + query_offset;
+        auto* dqb = static_cast<bf16*>(dq) + query_offset;
+        const auto* lb = lse + std::size_t(begin) * H;
+        const auto* ib = indices + std::size_t(begin) * K;
+        const auto* lens = lengths ? lengths + begin : nullptr;
+        hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 8, K, 1, 5, false, 4, false, false, H>),
+                           dim3(rows), 256, stats_lds, stream, qb, kb, ob, db, lb, sink, ib, lens,
+                           dkv_float, dsink, stats, dqb, dkv_b, counters, rows, H, D, S, K, scale);
+        check();
+        hipLaunchKernelGGL((sparse_dkv_cached_kernel<H, 4, D, true, true, false, false, 0, false, true>),
+                           dim3(rows, 2), 256, dkv_lds, stream, qb, db, stats, ib, lens,
+                           dkv_float, dkv_b, counters, rows, H, K, S);
+        check();
+        hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 16, K, 4, 5, true, 4, true, true>),
+                           dim3(rows, 1, 2), 256, dq_lds, stream, qb, kb, ob, db, lb, sink, ib, lens,
+                           dkv_float, dsink, stats, dqb, dkv_b, counters, rows, H, D, S, K, scale);
+        check();
+    }
+    // dKV stays FP32 until both query batches finish their atomic updates.
+    hipLaunchKernelGGL(sparse_dkv_cast_no_gridwait_kernel, dim3(128), 256, 0, stream,
+                       dkv_float, dkv_b, S, D);
+    check();
+    return true;
+}
+
+template<bool LowMemory, bool Gfx938>
+bool launchBf16SparseAttnBwdGlmFlash(FTrainStream stream, const void* q, const void* kv,
+                                       const void* out, const void* dout, const float* lse,
+                                       const float* sink, const int* indices, const int* lengths,
+                                       void* dq, float* dkv_float, float* dsink, void* dkv,
+                                       int* counters, void* packed, int T, int H,
+                                       int, int, int S, int, float scale) {
+    constexpr int D = 512, TopK = 2051, Keys = 64, QueryGroup = 32;
+    const auto* kb = static_cast<const bf16*>(kv);
+    auto* dkv_b = static_cast<bf16*>(dkv);
+    auto* pd = static_cast<uint32_t*>(packed);
+    auto* guard = counters + 1;
+    const int capacity = LowMemory ? (T + 1) / 2 : T;
+    auto* inverse = reinterpret_cast<int*>(pd + size_t(capacity) * H * TopK);
+    auto* qd = reinterpret_cast<uint4*>(inverse + ((size_t(capacity) * S + 3) & ~size_t{3}));
+    bf16SparseAttnBwdZeroWorkspace(stream, dkv_float, size_t(S) * D * sizeof(float));
+    const auto run = [&](auto heads) {
+        constexpr int Heads = decltype(heads)::value;
+        constexpr int PackedHeads = Heads < 16 ? 16 : Heads;
+        for (int begin = 0; begin < T; begin += capacity) {
+            const int rows = std::min(capacity, T - begin);
+            const auto offset = size_t(begin) * Heads * D;
+            const auto* qb = static_cast<const bf16*>(q) + offset;
+            const auto* ob = static_cast<const bf16*>(out) + offset;
+            const auto* db = static_cast<const bf16*>(dout) + offset;
+            const auto* lb = lse + size_t(begin) * Heads;
+            auto* dq_b = static_cast<bf16*>(dq) + offset;
+            const auto* ib = indices + size_t(begin) * TopK;
+            const auto* lens = lengths + begin;
+            bf16SparseAttnBwdZeroWorkspace(stream, guard, sizeof(int));
+            bf16SparseAttnBwdZeroWorkspace(stream, inverse, size_t(rows) * S * sizeof(int));
+            hipLaunchKernelGGL(saf_glm_flash_inverse, dim3(rows), 256, 0, stream,
+                               ib, lens, inverse, guard, S, scale);
+            hipLaunchKernelGGL(saf_tp_finite, dim3(128), 256, 0, stream, kb, S * D, guard);
+            hipLaunchKernelGGL((saf_deterministic_pack_qd<true, 1 << 28>), dim3(rows), 256, 0, stream,
+                               qb, db, qd, Heads, D, D, PackedHeads, guard);
+            // Stage K through wave registers with an explicit wait before LDS stores.
+            // Direct K-to-LDS loads can corrupt P/dS under concurrent backwards.
+            constexpr int StatsGuard = Gfx938 ? 0 : 6;
+            hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 8, TopK, 1, 5, false, 4,
+                                                              false, false, Heads, false, StatsGuard>),
+                               dim3(rows), 256, 16 * (D + 24) * sizeof(bf16), stream,
+                               qb, kb, ob, db, lb, sink, ib, lens, dkv_float, dsink, pd, dq_b,
+                               dkv_b, counters, rows, Heads, D, S, TopK, scale,
+                               StatsGuard == 0 ? nullptr : counters + 3);
+            hipLaunchKernelGGL((saf_ordered_dkv_wide<TopK, D, PackedHeads, Keys / 16, false,
+                                                     false, 0, Heads, true>),
+                               dim3((S + Keys - 1) / Keys, (rows + QueryGroup - 1) / QueryGroup),
+                               Keys * 8, Keys * (PackedHeads + 4) * sizeof(uint32_t), stream,
+                               pd, inverse, qd, guard, dkv_float, nullptr, rows, S, QueryGroup);
+            // Duplicates and nonfinite operands bypass the inverse owner.
+            hipLaunchKernelGGL((sparse_dkv_cached_kernel<PackedHeads, 8, D, true, true,
+                                                         false, true, 0, false, true>),
+                               dim3(rows), 256, (64 * saf_dkv_ldm<PackedHeads, D> + TopK * sizeof(int)),
+                               stream, qb, db, pd, ib, lens, dkv_float, dkv_b, counters,
+                               rows, Heads, TopK, S, guard, D);
+            hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<32, 16, TopK, 4, 5, true, 4,
+                                                              true, true, Heads>),
+                               dim3(rows, 1, 2), 256, 8448, stream, qb, kb, ob, db, lb, sink, ib,
+                               lens, dkv_float, dsink, pd, dq_b, dkv_b, counters,
+                               rows, Heads, D, S, TopK, scale);
+        }
+    };
+    if (H == 16) run(std::integral_constant<int, 16>{});
+    else if (H == 32) run(std::integral_constant<int, 32>{});
+    else if constexpr (!Gfx938) run(std::integral_constant<int, 8>{});
+    hipLaunchKernelGGL(sparse_dkv_cast_no_gridwait_kernel, dim3(128), 256, 0, stream,
+                       dkv_float, dkv_b, S, D);
+    const auto status = hipGetLastError();
+    if (status != hipSuccess)
+        throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "GLM Flash backward launch: %s",
+                        hipGetErrorString(status));
+    return true;
+}
+
+template bool launchBf16SparseAttnBwdGlmFlash<false>(
+    FTrainStream, const void*, const void*, const void*, const void*, const float*, const float*,
+    const int*, const int*, void*, float*, float*, void*, int*, void*, int, int, int, int, int, int, float);
+template bool launchBf16SparseAttnBwdGlmFlash<true>(
+    FTrainStream, const void*, const void*, const void*, const void*, const float*, const float*,
+    const int*, const int*, void*, float*, float*, void*, int*, void*, int, int, int, int, int, int, float);
+template bool launchBf16SparseAttnBwdGlmFlash<true, true>(
+    FTrainStream, const void*, const void*, const void*, const void*, const float*, const float*,
+    const int*, const int*, void*, float*, float*, void*, int*, void*, int, int, int, int, int, int, float);
 
 template<class Implementation, int ND, int HEADS, int TOPK, bool COMPACT, bool RAW, bool RAW_K>
 bool launchBf16SparseAttnBwd(FTrainStream stream, const void* q, const void* kv, const void* out, const void* dout,
                              const float* lse, const float* sink, const int* indices, const int* lengths, void* dq,
                              float* dkv_float, float* dsink, void* dkv, int* counters, void* packed, int T, int H,
                              int D, int V, int S, int K, float scale) {
-    if constexpr (Implementation::kCompactValues && !Implementation::kPadded && ND == 36) {
-        if (bf16SparseAttnBwdUseGlmTp(T, H, D, V, S, K, lengths != nullptr) && std::isfinite(scale)) {
-            const auto* qb = static_cast<const bf16*>(q);
-            const auto* kb = static_cast<const bf16*>(kv);
-            const auto* ob = static_cast<const bf16*>(out);
-            const auto* db = static_cast<const bf16*>(dout);
-            auto* dq_b = static_cast<bf16*>(dq);
+    if constexpr (Implementation::kCompactValues && ND == 36 &&
+                  (!Implementation::kPadded || Implementation::kCachedLowMemory)) {
+        const bool glm_tp = bf16SparseAttnBwdUseGlmTp(T, H, D, V, S, K, lengths != nullptr);
+        if constexpr (Implementation::kCachedLowMemory) {
+            if (glm_tp && !std::isfinite(scale)) {
+                return launch_sparse_attn_bwd_fused<36, 0, true>(
+                    stream, q, kv, out, dout, lse, sink, indices, lengths, dq, dkv_float,
+                    dsink, dkv, counters, T, H, D, V, S, K, scale);
+            }
+        }
+        if (glm_tp && std::isfinite(scale)) {
             auto* dkv_b = static_cast<bf16*>(dkv);
+            const auto* kb = static_cast<const bf16*>(kv);
             auto* pd = static_cast<uint32_t*>(packed);
-            auto* inverse = reinterpret_cast<int*>(pd + size_t(T) * H * K);
-            auto* qd = reinterpret_cast<uint4*>(inverse + size_t(T) * S);
-            // Counters and dSink are cleared by the primitive. The inverse proof
-            // is stream ordered and uses the duplicate fallback's guard bit.
-            bf16SparseAttnBwdZeroWorkspace(stream, inverse, size_t(T) * S * sizeof(int));
+            constexpr bool low_memory = Implementation::kCachedLowMemory;
+            const int batch_capacity = low_memory ? (T + 1) / 2 : T;
+            // Reuse P/dS, inverse and packed operands on the same stream.
+            // The FP32 key accumulator and sink gradients span both batches.
             bf16SparseAttnBwdZeroWorkspace(stream, dkv_float, size_t(S) * D * sizeof(float));
-            hipLaunchKernelGGL((stage130_build_inverse<false, 64, 2048>), dim3(T), 256, 0, stream,
-                               indices, lengths, inverse, counters + 1, T);
-            hipLaunchKernelGGL(saf_tp_finite, dim3(128), 256, 0, stream, qb, T * H * D, counters + 1);
-            hipLaunchKernelGGL(saf_tp_finite, dim3(128), 256, 0, stream, kb, S * D, counters + 1);
-            hipLaunchKernelGGL(saf_tp_finite, dim3(128), 256, 0, stream, db, T * H * V, counters + 1);
-            const auto run = [&](auto heads) {
+            const auto check_finite = [&](const bf16* values, int count) {
+                if (((reinterpret_cast<uintptr_t>(values) | count) & 15u) == 0) {
+                    hipLaunchKernelGGL(saf_tp_finite_vector, dim3(512), 256, 0, stream,
+                                       reinterpret_cast<const uint4*>(values), count / 8, counters + 1);
+                } else {
+                    hipLaunchKernelGGL(saf_tp_finite, dim3(128), 256, 0, stream, values, count, counters + 1);
+                }
+            };
+            const auto run = [&](auto heads, int begin, int rows) {
                 constexpr int Heads = decltype(heads)::value;
                 constexpr int HC = Heads < 16 ? 16 : Heads;
+                const auto* qb = static_cast<const bf16*>(q) + size_t(begin) * Heads * D;
+                const auto* ob = static_cast<const bf16*>(out) + size_t(begin) * Heads * V;
+                const auto* db = static_cast<const bf16*>(dout) + size_t(begin) * Heads * V;
+                auto* dq_b = static_cast<bf16*>(dq) + size_t(begin) * Heads * D;
+                const auto* lb = lse + size_t(begin) * Heads;
+                const auto* ib = indices + size_t(begin) * K;
+                const auto* lens = lengths + begin;
+                auto* inverse = reinterpret_cast<int*>(pd + size_t(rows) * Heads * K);
+                auto* qd = reinterpret_cast<uint4*>(inverse + size_t(rows) * S);
+                const bf16* q_stats = qb;
+                const bf16* kv_stats = kb;
+                const bf16* out_stats = ob;
+                const bf16* dout_stats = db;
+                const float* lse_stats = lb;
+                if constexpr (low_memory) {
+                    auto* cursor = reinterpret_cast<unsigned char*>(
+                        pd + size_t(batch_capacity) * (Heads * K + S + HC * D));
+                    const size_t queries = size_t(rows) * Heads;
+                    const auto snapshot = [&](const void* input, size_t bytes) {
+                        auto* destination = cursor;
+                        cursor += bytes;
+                        const auto status = hipMemcpyAsync(destination, input, bytes, hipMemcpyDeviceToDevice, stream);
+                        if (status != hipSuccess) {
+                            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "GLM TP operand snapshot: %s",
+                                            hipGetErrorString(status));
+                        }
+                        return destination;
+                    };
+                    q_stats = reinterpret_cast<const bf16*>(snapshot(qb, queries * D * sizeof(bf16)));
+                    kv_stats = reinterpret_cast<const bf16*>(snapshot(kb, size_t(S) * D * sizeof(bf16)));
+                    out_stats = reinterpret_cast<const bf16*>(snapshot(ob, queries * V * sizeof(bf16)));
+                    dout_stats = reinterpret_cast<const bf16*>(snapshot(db, queries * V * sizeof(bf16)));
+                    lse_stats = reinterpret_cast<const float*>(snapshot(lb, queries * sizeof(float)));
+                    bf16SparseAttnBwdZeroWorkspace(stream, counters + 1, sizeof(int));
+                }
+                bf16SparseAttnBwdZeroWorkspace(stream, inverse, size_t(rows) * S * sizeof(int));
+                hipLaunchKernelGGL((stage130_build_inverse<false, 64, 2048>), dim3(rows), 256, 0, stream,
+                                   ib, lens, inverse, counters + 1, rows);
+                check_finite(qb, rows * Heads * D);
+                check_finite(kb, S * D);
+                check_finite(db, rows * Heads * V);
                 hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<36, 9, 2048, 1, 5, false, 4,
                                                                  false, false, Heads, false, 0, false, false,
-                                                                 false, false, false>),
-                                   dim3(T), 256, 19200, stream, qb, kb, ob, db, lse, sink, indices, lengths,
-                                   dkv_float, dsink, pd, dq_b, dkv_b, counters, T, H, V, S, K, scale);
+                                                                 false, false, low_memory>),
+                                   dim3(rows), 256, 19200, stream, q_stats, kv_stats,
+                                   out_stats, dout_stats, lse_stats, sink, ib, lens,
+                                   dkv_float, dsink, pd, dq_b, dkv_b, counters, rows, H, V, S, K, scale);
                 hipLaunchKernelGGL((sparse_attn_bwd_fused2_kernel<36, 16, 2048, 4, 5, true, 4,
-                                                                 true, true, Heads, false, 0>),
-                                   dim3(T, 1, 3), 256, 8448, stream, qb, kb, ob, db, lse, sink, indices, lengths,
-                                   dkv_float, dsink, pd, dq_b, dkv_b, counters, T, H, D, S, K, scale);
-                hipLaunchKernelGGL((saf_deterministic_pack_qd<>), dim3(T), 256, 0, stream,
+                                                                 true, true, Heads, false,
+                                                                 low_memory ? 6 : 0>),
+                                   dim3(rows, 1, 3), 256, 8448, stream, q_stats, kv_stats,
+                                   out_stats, dout_stats, lse_stats, sink, ib, lens,
+                                   dkv_float, dsink, pd, dq_b, dkv_b, counters, rows, H, D, S, K,
+                                   scale, low_memory ? counters + 3 : nullptr);
+                hipLaunchKernelGGL((saf_deterministic_pack_qd<>), dim3(rows), 256, 0, stream,
                                    qb, db, qd, H, D, V, HC, nullptr);
                 hipLaunchKernelGGL((saf_ordered_dkv_wide<2048, 576, HC, 6, false, false, 0, Heads, true>),
-                                   dim3((S+95)/96, (T+31)/32), 768, 96*(HC+4)*4, stream,
-                                   pd, inverse, qd, counters + 1, dkv_float, nullptr, T, S, 32);
-                hipLaunchKernelGGL((sparse_dkv_cached_kernel<HC, 9, 576, true, true, false, true>),
-                                   dim3(T), 256, (64 * saf_dkv_ldm<HC, 576> + 2048 * sizeof(int)), stream,
-                                   qb, db, pd, indices, lengths, dkv_float, dkv_b, counters, T, H, K, S,
+                                   dim3((S+95)/96, (rows+31)/32), 768, 96*(HC+4)*4, stream,
+                                   pd, inverse, qd, counters + 1, dkv_float, nullptr, rows, S, 32);
+                hipLaunchKernelGGL((sparse_dkv_cached_kernel<HC, 9, 576, true, true, false, true,
+                                                             0, false, low_memory>),
+                                   dim3(rows), 256, (64 * saf_dkv_ldm<HC, 576> + 2048 * sizeof(int)), stream,
+                                   qb, db, pd, ib, lens, dkv_float, dkv_b, counters, rows, H, K, S,
                                    counters + 1, V);
             };
-            if (H == 8) run(std::integral_constant<int, 8>{});
-            else if (H == 16) run(std::integral_constant<int, 16>{});
-            else run(std::integral_constant<int, 32>{});
+            for (int begin = 0; begin < T; begin += batch_capacity) {
+                const int rows = std::min(batch_capacity, T - begin);
+                if (H == 8) run(std::integral_constant<int, 8>{}, begin, rows);
+                else if (H == 16) run(std::integral_constant<int, 16>{}, begin, rows);
+                else run(std::integral_constant<int, 32>{}, begin, rows);
+            }
             hipLaunchKernelGGL(sparse_dkv_cast_no_gridwait_kernel, dim3(128), 256, 0, stream,
                                dkv_float, dkv_b, S, D);
             const auto status = hipGetLastError();

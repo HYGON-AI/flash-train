@@ -217,13 +217,18 @@ __global__ void __launch_bounds__(256)
 
 
 // Cache short windows in registers. Arithmetic sums retain increasing-k order.
-template<int Capacity, bool Backward, bool Overlap>
+template<int Capacity, bool Backward, bool Overlap, bool FastReciprocal = false>
 __global__ void __launch_bounds__(128)
     csa_compressor_cached_kernel(const csc_bf16* __restrict__ kv, const csc_bf16* __restrict__ score,
                                  const float* __restrict__ ape, const int* __restrict__ cu, const int* __restrict__ cuc,
                                  csc_bf16* __restrict__ out, const csc_bf16* __restrict__ go,
                                  csc_bf16* __restrict__ gkv, csc_bf16* __restrict__ gs, float* __restrict__ gape,
                                  int nb_total, int n_seq, int ratio, int d, int W, int total_tokens) {
+#if defined(__gfx936__) || defined(__gfx938__)
+    constexpr bool NativeReciprocal = FastReciprocal;
+#else
+    constexpr bool NativeReciprocal = false;
+#endif
     const int bb = blockIdx.x;
     const int j  = blockIdx.y * blockDim.x + threadIdx.x;
     if (bb >= nb_total || j >= d) return;
@@ -276,11 +281,25 @@ __global__ void __launch_bounds__(128)
         for (int k = 0; k < Capacity; ++k) terms[k] = p[k];
         den = csc_contiguous_sum(terms);
     }
+    bool use_reciprocal = NativeReciprocal && den >= 1.f && den <= Capacity;
+    if constexpr (NativeReciprocal) {
+#pragma unroll
+        for (int k = 0; k < Capacity; ++k)
+            use_reciprocal = use_reciprocal && (p[k] >= 0x1p-118f || p[k] == 0.f);
+    }
+    const float inverse = use_reciprocal ? 1.f / den : 0.f;
     const float g = Backward ? csc_bf16_to_float(go[(size_t)bb * d + j]) : 0.f;
     float sum     = 0.f, terms[Capacity];
 #pragma unroll
     for (int k = 0; k < Capacity; ++k) {
-        p[k] /= den;
+        if (use_reciprocal) {
+            // Refine one shared reciprocal using the source R128 quotient step.
+            const float quotient = p[k] * inverse;
+            const float residual = csc_ffma_rn(-quotient, den, p[k]);
+            p[k] = csc_ffma_rn(residual, inverse, quotient);
+        } else {
+            p[k] /= den;
+        }
         if (k < win) {
             const float value  = Backward ? csc_fmul_rn(g, u[k]) : u[k];
             terms[k]           = csc_fmul_rn(value, p[k]);
@@ -308,19 +327,271 @@ __global__ void __launch_bounds__(128)
     }
 }
 
+#if defined(__gfx936__) || defined(__gfx938__)
+using CscFloatPair = float __attribute__((ext_vector_type(2)));
+
+template<int D>
+constexpr bool csc_short_uses_packed_normalization =
+    D == 128 || D == 512;
+
+__device__ __forceinline__ CscFloatPair csc_pair_mul(CscFloatPair a, CscFloatPair b) {
+    CscFloatPair result;
+    asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
+    return result;
+}
+
+__device__ __forceinline__ CscFloatPair csc_pair_add(CscFloatPair a, CscFloatPair b) {
+    CscFloatPair result;
+    asm volatile("v_pk_add_f32 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
+    return result;
+}
+
+__device__ __forceinline__ CscFloatPair csc_pair_fma(CscFloatPair a, CscFloatPair b, CscFloatPair c) {
+    CscFloatPair result;
+    asm volatile("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(result) : "v"(a), "v"(b), "v"(c));
+    return result;
+}
+#endif
+
+template<int D>
+__device__ __forceinline__ float csc_short_inverse(float den) {
+#if defined(__gfx936__) || defined(__gfx938__)
+    if constexpr (csc_short_uses_packed_normalization<D>) {
+        // Callers only pass finite denominators in [1, 8].
+        float reciprocal;
+        asm volatile("v_rcp_f32 %0, %1" : "=v"(reciprocal) : "v"(den));
+        const float residual = csc_ffma_rn(-den, reciprocal, 1.f);
+        return csc_ffma_rn(residual, reciprocal, reciprocal);
+    }
+#endif
+    return 1.f / den;
+}
+
+// For the packed D512 training layout, each lane loads and stores two
+// consecutive channels together. Keep the scalar reduction order per channel.
+template<int Ratio, int D = 512>
+#if defined(__gfx936__)
+__global__ void __launch_bounds__(D == 512 ? 256 : 128)
+#else
+__global__ void __launch_bounds__(128)
+#endif
+    csa_compressor_short_vec2(const csc_bf16* __restrict__ kv, const csc_bf16* __restrict__ score,
+                              const float* __restrict__ ape, const int* __restrict__ cu,
+                              const int* __restrict__ cuc, csc_bf16* __restrict__ out, int total_tokens) {
+    constexpr int Width = 2 * D, Blocks = 4096 / Ratio, Win = 2 * Ratio;
+    constexpr int RowsPerBlock = D == 128 ? 2 : 1;
+    const int bb = blockIdx.x * RowsPerBlock + (RowsPerBlock == 2 ? threadIdx.x / 64 : 0);
+    const int column = RowsPerBlock == 2 ? (threadIdx.x & 63) * 2
+                                          : (blockIdx.y * blockDim.x + threadIdx.x) * 2;
+    const int nb_valid = max(0, min(Blocks, cuc[1]));
+    const int64_t bis = bb < nb_valid ? int64_t(bb) - cuc[0] : 0;
+    const int64_t begin = cu[0], end = cu[1], tok = begin + bis * Ratio;
+    const bool valid = cuc[0] >= 0 && begin >= 0 && end >= begin && end <= total_tokens &&
+        tok >= begin && tok + Ratio <= total_tokens &&
+        (bb >= nb_valid || (tok + Ratio <= end && int64_t(cuc[1]) - cuc[0] == (end - begin) / Ratio));
+    auto* destination = reinterpret_cast<uint32_t*>(out + size_t(bb) * D + column);
+    if (!valid) {
+        *destination = 0;
+        return;
+    }
+
+    float logits[2][Win], values[2][Win];
+    float maximum[2] = {-INFINITY, -INFINITY};
+#if defined(__gfx936__) || defined(__gfx938__)
+    if constexpr (D == 512) {
+        const auto store_window = [&](int k, uint32_t packed_score, CscFloatPair bias, uint32_t packed_value) {
+            const float score0 = csc_bf16_to_float(packed_score) + bias[0];
+            const float score1 = csc_bf16_to_float(packed_score >> 16) + bias[1];
+            logits[0][k] = score0;
+            logits[1][k] = score1;
+            values[0][k] = csc_bf16_to_float(packed_value);
+            values[1][k] = csc_bf16_to_float(packed_value >> 16);
+            maximum[0] = fmaxf(maximum[0], score0);
+            maximum[1] = fmaxf(maximum[1], score1);
+        };
+        const auto load_window_pair = [&](int k, int first_bias_row, int col) {
+            const size_t offset = size_t(tok + k - Ratio) * Width + col;
+            const int bias_offset = first_bias_row * Width + col;
+            const auto scores0 = *reinterpret_cast<const uint32_t*>(score + offset);
+            const auto scores1 = *reinterpret_cast<const uint32_t*>(score + offset + Width);
+            const auto biases0 = *reinterpret_cast<const CscFloatPair*>(ape + bias_offset);
+            const auto biases1 = *reinterpret_cast<const CscFloatPair*>(ape + bias_offset + Width);
+            const auto values0 = *reinterpret_cast<const uint32_t*>(kv + offset);
+            const auto values1 = *reinterpret_cast<const uint32_t*>(kv + offset + Width);
+            // Leave both window entries in independent registers before consuming either one.
+            asm volatile("" :: "v"(scores0), "v"(scores1), "v"(biases0), "v"(biases1),
+                          "v"(values0), "v"(values1) : "memory");
+            store_window(k, scores0, biases0, values0);
+            store_window(k + 1, scores1, biases1, values1);
+        };
+        if (bis > 0) {
+#pragma unroll
+            for (int k = 0; k < Ratio; k += 2) load_window_pair(k, k, column);
+        } else {
+#pragma unroll
+            for (int k = 0; k < Ratio; ++k) {
+                logits[0][k] = logits[1][k] = -INFINITY;
+                values[0][k] = values[1][k] = 0.f;
+            }
+        }
+#pragma unroll
+        for (int k = Ratio; k < Win; k += 2) load_window_pair(k, k - Ratio, D + column);
+    } else
+#endif
+#pragma unroll
+    for (int k = 0; k < Win; ++k) {
+        const bool previous = k < Ratio;
+        const int ape_row = previous ? k : k - Ratio;
+        const int col = previous ? column : D + column;
+        uint32_t inputs = 0;
+        float2 sums{-INFINITY, -INFINITY};
+        if (!previous || bis > 0) {
+            const size_t offset = size_t(tok + k - Ratio) * Width + col;
+            const uint32_t scores = *reinterpret_cast<const uint32_t*>(score + offset);
+            const float2 bias = *reinterpret_cast<const float2*>(ape + ape_row * Width + col);
+            sums = {csc_bf16_to_float(scores) + bias.x, csc_bf16_to_float(scores >> 16) + bias.y};
+            inputs = *reinterpret_cast<const uint32_t*>(kv + offset);
+        }
+        logits[0][k] = sums.x;
+        logits[1][k] = sums.y;
+        values[0][k] = csc_bf16_to_float(inputs);
+        values[1][k] = csc_bf16_to_float(inputs >> 16);
+        maximum[0] = fmaxf(maximum[0], sums.x);
+        maximum[1] = fmaxf(maximum[1], sums.y);
+    }
+
+#if defined(__gfx936__) || defined(__gfx938__)
+    if constexpr (csc_short_uses_packed_normalization<D>) {
+        CscFloatPair probabilities[Win];
+        CscFloatPair den = {0.f, 0.f};
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            probabilities[k] = {expf(logits[0][k] - maximum[0]), expf(logits[1][k] - maximum[1])};
+            den = csc_pair_add(den, probabilities[k]);
+        }
+
+        bool reciprocal[2] = {den[0] >= 1.f && den[0] <= Win, den[1] >= 1.f && den[1] <= Win};
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            reciprocal[0] &= probabilities[k][0] >= 0x1p-118f || probabilities[k][0] == 0.f;
+            reciprocal[1] &= probabilities[k][1] >= 0x1p-118f || probabilities[k][1] == 0.f;
+        }
+        CscFloatPair sum = {0.f, 0.f};
+        if (reciprocal[0] && reciprocal[1]) {
+            const CscFloatPair inverse = {csc_short_inverse<D>(den[0]), csc_short_inverse<D>(den[1])};
+            const CscFloatPair negative_den = {-den[0], -den[1]};
+#pragma unroll
+            for (int k = 0; k < Win; ++k) {
+                const CscFloatPair p = probabilities[k];
+                const CscFloatPair quotient = csc_pair_mul(p, inverse);
+                const CscFloatPair residual = csc_pair_fma(quotient, negative_den, p);
+                const CscFloatPair fraction = csc_pair_fma(residual, inverse, quotient);
+                sum = csc_pair_add(sum, csc_pair_mul(CscFloatPair{values[0][k], values[1][k]}, fraction));
+            }
+        } else {
+#pragma unroll
+            for (int channel = 0; channel < 2; ++channel) {
+                float channel_sum = 0.f;
+                if (reciprocal[channel]) {
+                    const float inverse = csc_short_inverse<D>(den[channel]);
+#pragma unroll
+                    for (int k = 0; k < Win; ++k) {
+                        const float p = probabilities[k][channel];
+                        const float quotient = p * inverse;
+                        const float residual = csc_ffma_rn(-quotient, den[channel], p);
+                        const float fraction = csc_ffma_rn(residual, inverse, quotient);
+                        channel_sum += csc_fmul_rn(values[channel][k], fraction);
+                    }
+                } else {
+#pragma unroll
+                    for (int k = 0; k < Win; ++k)
+                        channel_sum += csc_fmul_rn(values[channel][k], probabilities[k][channel] / den[channel]);
+                }
+                sum[channel] = channel_sum;
+            }
+        }
+        *destination = uint32_t(csc_float_to_bf16_rne(sum[0])) |
+                       (uint32_t(csc_float_to_bf16_rne(sum[1])) << 16);
+        return;
+    }
+#endif
+
+    uint32_t result = 0;
+#pragma unroll
+    for (int column_in_pair = 0; column_in_pair < 2; ++column_in_pair) {
+        float den = 0.f;
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            logits[column_in_pair][k] = expf(logits[column_in_pair][k] - maximum[column_in_pair]);
+            den += logits[column_in_pair][k];
+        }
+        bool use_reciprocal = den >= 1.f && den <= Win;
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            const float p = logits[column_in_pair][k];
+            use_reciprocal = use_reciprocal && (p >= 0x1p-118f || p == 0.f);
+        }
+        const float inverse = use_reciprocal ? csc_short_inverse<D>(den) : 0.f;
+        float sum = 0.f;
+#pragma unroll
+        for (int k = 0; k < Win; ++k) {
+            const float p = logits[column_in_pair][k];
+            float fraction;
+            if (use_reciprocal) {
+                const float quotient = p * inverse;
+                const float residual = csc_ffma_rn(-quotient, den, p);
+                fraction = csc_ffma_rn(residual, inverse, quotient);
+            } else {
+                fraction = p / den;
+            }
+            sum += csc_fmul_rn(values[column_in_pair][k], fraction);
+        }
+        result |= uint32_t(csc_float_to_bf16_rne(sum)) << (16 * column_in_pair);
+    }
+    *destination = result;
+}
+
 template<int Capacity, bool Backward, bool OVERLAP>
 static void csc_launch_cached(hipStream_t stream, const void* kv, const void* score, const float* ape, const int* cu,
                               const int* cuc, void* out, const void* go, void* gkv, void* gs, float* gape, int nb_total,
                               int n_seq, int ratio, int d, int coff, int total_tokens) {
-#define CSC_CACHED(O)                                                                                             \
-    hipLaunchKernelGGL((csa_compressor_cached_kernel<Capacity, Backward, O>), dim3(nb_total, (d + 127) / 128),    \
+#define CSC_CACHED(O, FAST_RECIPROCAL)                                                                                             \
+    hipLaunchKernelGGL((csa_compressor_cached_kernel<Capacity, Backward, O, FAST_RECIPROCAL>), dim3(nb_total, (d + 127) / 128),    \
                        dim3(128), 0, stream, (const csc_bf16*)kv, (const csc_bf16*)score, ape, cu, cuc,           \
                        (csc_bf16*)out, (const csc_bf16*)go, (csc_bf16*)gkv, (csc_bf16*)gs, gape, nb_total, n_seq, \
                        ratio, d, coff* d, total_tokens)
     if constexpr (OVERLAP) {
-        CSC_CACHED(true);
+        if constexpr (!Backward && (Capacity == 4 || Capacity == 8)) {
+            if (ratio * 2 == Capacity && nb_total == 4096 / ratio && n_seq == 1 && (d == 128 || d == 512)) {
+                const uintptr_t pointers = reinterpret_cast<uintptr_t>(kv) | reinterpret_cast<uintptr_t>(score) |
+                                           reinterpret_cast<uintptr_t>(ape) | reinterpret_cast<uintptr_t>(out);
+                int device = 0;
+                hipDeviceProp_t props{};
+                if ((pointers & 7) == 0 && hipGetDevice(&device) == hipSuccess &&
+                    hipGetDeviceProperties(&props, device) == hipSuccess) {
+                    const bool gfx936 = !strncmp(props.gcnArchName, "gfx936", 6);
+                    const bool gfx938 = !strncmp(props.gcnArchName, "gfx938", 6);
+                    if (d == 128 && (gfx936 || gfx938)) {
+                        // One complete 64-lane wave owns each compressed row.
+                        hipLaunchKernelGGL((csa_compressor_short_vec2<Capacity / 2, 128>), dim3(nb_total / 2),
+                            dim3(128), 0, stream, static_cast<const csc_bf16*>(kv),
+                            static_cast<const csc_bf16*>(score), ape, cu, cuc, static_cast<csc_bf16*>(out), total_tokens);
+                        return;
+                    }
+                    if (d == 512 && (gfx936 || gfx938)) {
+                        hipLaunchKernelGGL((csa_compressor_short_vec2<Capacity / 2>), dim3(nb_total, gfx936 ? 1 : 2),
+                            dim3(gfx936 ? 256 : 128), 0, stream, static_cast<const csc_bf16*>(kv),
+                            static_cast<const csc_bf16*>(score), ape, cu, cuc, static_cast<csc_bf16*>(out), total_tokens);
+                        return;
+                    }
+                }
+                CSC_CACHED(true, true);
+                return;
+            }
+        }
+        CSC_CACHED(true, false);
     } else {
-        CSC_CACHED(false);
+        CSC_CACHED(false, false);
     }
 #undef CSC_CACHED
 }
@@ -562,7 +833,7 @@ __global__ void __launch_bounds__(256)
 // can favor the original serial window kernel: more resident waves, no LDS.
 
 // Experiment: fixed r128 cooperative chunks; only partials use LDS.
-template<int Dim, bool Backward, bool Overlap, bool WindowMajor = false>
+template<int Dim, bool Backward, bool Overlap, bool WindowMajor = false, bool FixedD512 = false>
 __global__ void __launch_bounds__(256)
     csa_compressor_r128_kernel(const csc_bf16* __restrict__ kv, const csc_bf16* __restrict__ score,
                                const float* __restrict__ ape, const int* __restrict__ cu, const int* __restrict__ cuc,
@@ -575,8 +846,14 @@ __global__ void __launch_bounds__(256)
     // Adjacent forward CTAs visit adjacent dimensions of the same window.
     // Keep the backward traversal (and atomic accumulation order) unchanged.
     const int bb = WindowMajor && !Backward ? blockIdx.y : blockIdx.x;
-    const int j = (WindowMajor && !Backward ? blockIdx.x : blockIdx.y) * Dim + lane, W = WFactor * d;
-    const bool active = j < d;
+#if defined(__gfx936__) || defined(__gfx938__)
+    constexpr bool fixed_d512 = FixedD512 && WindowMajor && !Backward && !Overlap;
+#else
+    constexpr bool fixed_d512 = false;
+#endif
+    const int width = fixed_d512 ? 512 : d;
+    const int j = (WindowMajor && !Backward ? blockIdx.x : blockIdx.y) * Dim + lane, W = WFactor * width;
+    const bool active = fixed_d512 || j < width;
     if constexpr (Backward) {
         if (group == 0 && active)
             csc_zero_unconsumed(gkv, gs, cu, cuc, bb, nb_total, n_seq, Ratio, d, WFactor, j, total_tokens);
@@ -597,11 +874,35 @@ __global__ void __launch_bounds__(256)
     const int tok0 = (int)tok;
     __shared__ float maxima[256], denoms[256], sums[256];
     float p[Items], mx = -INFINITY;
+    if (fixed_d512) {
+        const int first_row = group * Items;
+        const int score_base = (tok0 + first_row) * W + j;
+        const int ape_base = first_row * W + j;
 #pragma unroll
-    for (int z = 0; z < Items; ++z) {
-        const int k = group * Items + z;
-        p[z]        = active ? csc_window_elem(kv, score, ape, tok0, Ratio, d, W, j, k, bis, Overlap).s : -INFINITY;
-        mx          = fmaxf(mx, p[z]);
+        for (int first = 0; first < Items; first += 4) {
+            unsigned raw_score[4];
+            float bias[4];
+#pragma unroll
+            for (int item = 0; item < 4; ++item) {
+                const int offset = (first + item) * W;
+                raw_score[item] = score[score_base + offset];
+                bias[item] = ape[ape_base + offset];
+            }
+            asm volatile("" :: "v"(raw_score[0]), "v"(raw_score[1]), "v"(raw_score[2]), "v"(raw_score[3]),
+                                "v"(bias[0]), "v"(bias[1]), "v"(bias[2]), "v"(bias[3]));
+#pragma unroll
+            for (int item = 0; item < 4; ++item) {
+                p[first + item] = csc_bf16_to_float(raw_score[item]) + bias[item];
+                mx = fmaxf(mx, p[first + item]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int z = 0; z < Items; ++z) {
+            const int k = group * Items + z;
+            p[z]        = active ? csc_window_elem(kv, score, ape, tok0, Ratio, d, W, j, k, bis, Overlap).s : -INFINITY;
+            mx          = fmaxf(mx, p[z]);
+        }
     }
     maxima[threadIdx.x] = mx;
     __syncthreads();
@@ -621,12 +922,24 @@ __global__ void __launch_bounds__(256)
     den = 0.f;
 #pragma unroll
     for (int q = 0; q < Groups; ++q) den += denoms[q * Dim + lane];
+    const float inv_den = (WindowMajor && !Backward) ? 1.f / den : 0.f;
     const float g = Backward && active ? csc_bf16_to_float(go[(size_t)bb * d + j]) : 0.f;
     float sum     = 0.f;
 #pragma unroll
     for (int z = 0; z < Items; ++z) {
         const int k    = group * Items + z;
-        p[z]          /= den;
+        if constexpr (WindowMajor && !Backward) {
+            // Refine the shared reciprocal for normal-range quotients.
+            if (p[z] >= 0x1p-118f && den >= 1.f && den <= Ratio * WFactor) {
+                const float quotient = p[z] * inv_den;
+                const float residual = csc_ffma_rn(-quotient, den, p[z]);
+                p[z] = csc_ffma_rn(residual, inv_den, quotient);
+            } else {
+                p[z] /= den;
+            }
+        } else {
+            p[z] /= den;
+        }
         const float u  = active ? csc_window_elem(kv, score, ape, tok0, Ratio, d, W, j, k, bis, Overlap).u : 0.f;
         sum           += csc_fmul_rn(Backward ? csc_fmul_rn(g, u) : u, p[z]);
     }
@@ -778,9 +1091,23 @@ hipLaunchKernelGGL(csa_compressor_fwd_kernel, grid, 256, 0, stream, (const csc_b
                                                    nullptr, nullptr, nullptr, nullptr, total_comp, num_sequences,
                                                    head_dim, coff, total_tokens);
 }else if constexpr (Implementation::kR128WindowMajor) {
+    if constexpr (!OVERLAP) {
+        if (head_dim == 512) {
+            hipLaunchKernelGGL((csa_compressor_r128_kernel<16, false, false, true, true>),
+                               dim3(512 / 16, total_comp), 256, 0, stream,
+                               (const csc_bf16*)kv, (const csc_bf16*)score, ape, cu_seqlens, cu_seqlens_comp,
+                               (csc_bf16*)compressed, nullptr, nullptr, nullptr, nullptr,
+                               total_comp, num_sequences, head_dim, total_tokens);
+        } else {
+            csc_launch_r128_dim<16, false, true, false>(
+                stream, kv, score, ape, cu_seqlens, cu_seqlens_comp, compressed,
+                nullptr, nullptr, nullptr, nullptr, total_comp, num_sequences, head_dim, coff, total_tokens);
+        }
+    } else {
     csc_launch_r128_dim<16, false, true, OVERLAP>(stream, kv, score, ape, cu_seqlens, cu_seqlens_comp, compressed,
                                                   nullptr, nullptr, nullptr, nullptr, total_comp, num_sequences,
                                                   head_dim, coff, total_tokens);
+    }
 }
     const auto status = hipGetLastError();
     if (status != hipSuccess) {

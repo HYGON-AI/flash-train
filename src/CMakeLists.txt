@@ -366,11 +366,27 @@ if(FTRAIN_PLATFORM_HYGON_HIP)
             primitive/hygon/proj_rms_compute_h_bwd/fp16_proj_rms_compute_h_bwd.hip
             primitive/hygon/proj_rms_compute_h_bwd/mixed_fp32_proj_rms_compute_h_bwd.hip
             primitive/hygon/gemm/fp32_gemm.hip)
-  # GLM D=576/H=64/TopK=2048 backward spills without this option (gfx936).
-  # Keep the register-allocation option local to the BF16 backward source.
+  # The wheel script's AICC wrapper clears Torch's HIP_CLANG_PATH.
+  # Recognize it without launching a second compiler during configure.
+  get_filename_component(sparse_bwd_hip_driver "${CMAKE_HIP_COMPILER}" NAME)
+  file(STRINGS "${CMAKE_HIP_COMPILER}" sparse_bwd_aicc_wrapper
+       LIMIT_INPUT 2048 LIMIT_COUNT 1 REGEX "^exec env -u HIP_CLANG_PATH ")
+  set(sparse_bwd_regalloc_options -mllvm -enable-num-vgprs-512=true)
+  if(sparse_bwd_hip_driver MATCHES "^aicc($|[-.])" OR sparse_bwd_aicc_wrapper)
+    # Limit AICC's extended allocator to the tested VGPR count and
+    # bound last-chance recoloring for the gfx938 variants.
+    set(sparse_bwd_regalloc_options
+        -mllvm -enable-num-vgprs-768=true -mllvm -max-vgprs=256)
+    if(gfx938 IN_LIST FTRAIN_HYGON_HIP_ARCHS)
+      list(APPEND sparse_bwd_regalloc_options
+           -mllvm -lcr-max-depth=1 -mllvm -exhaustive-register-search=false)
+    endif()
+  endif()
+  unset(sparse_bwd_hip_driver)
+  unset(sparse_bwd_aicc_wrapper)
   set_source_files_properties(
     primitive/hygon/sparse_attn_bwd/bf16_sparse_attn_bwd.hip
-    PROPERTIES COMPILE_OPTIONS "-mllvm;-enable-num-vgprs-512=true")
+    PROPERTIES COMPILE_OPTIONS "${sparse_bwd_regalloc_options}")
   # Per-architecture generic availability macros: for every architecture
   # whose complete device target set was built, FTRAIN_HAS_<ARCH_UPPER> is
   # defined (FTRAIN_HAS_GFX936, FTRAIN_HAS_GFX938, ...).  The macros gate

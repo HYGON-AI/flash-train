@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <hip/hip_runtime.h>
 
 #include "flash_train/engine.hpp"
 #include "flash_train/family/moe/family.hpp"
@@ -41,6 +42,9 @@ TEST_F(MoeFamilyTest, BuiltinEnginesRegisterExactAGAndRSPatterns) {
 }
 
 TEST_F(MoeFamilyTest, RecordsSelectOnlyTheRequestedCanonicalRouteAndDevice) {
+    int device_count = 0;
+    ASSERT_EQ(hipGetDeviceCount(&device_count), hipSuccess);
+    const bool has_second_device = device_count > 1;
     for (const auto kind : {MoeKind::kAG, MoeKind::kRS}) {
         const auto records = makeMoeRecords(kind);
         EXPECT_EQ(records.size(), kind == MoeKind::kAG ? 8 : 2);
@@ -59,7 +63,7 @@ TEST_F(MoeFamilyTest, RecordsSelectOnlyTheRequestedCanonicalRouteAndDevice) {
             size_t applicable = 0;
             for (const auto& candidate : records) {
                 if (candidate->isApplicable(problem, Constraints(0)).isSuccess()) { ++applicable; }
-                EXPECT_FALSE(candidate->isApplicable(problem, Constraints(1)).isSuccess());
+                if (has_second_device) { EXPECT_FALSE(candidate->isApplicable(problem, Constraints(1)).isSuccess()); }
             }
             EXPECT_EQ(applicable, 1);
             auto clone = record->clone();

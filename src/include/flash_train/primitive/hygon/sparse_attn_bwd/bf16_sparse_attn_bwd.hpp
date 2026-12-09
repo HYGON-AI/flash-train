@@ -48,7 +48,7 @@ struct Bf16SparseAttnBwdOrderedWorkspace {
     std::uint64_t stats, inverse, links, operands, sink_rows, partials, guard, activity, bitmap, bytes;
     std::uint64_t stats_snapshot;
     int groups, heads, bitmap_rows_per_group;
-    bool wide_key_tiles, padded_nope;
+    bool wide_key_tiles, padded_nope, short_grouped;
 };
 
 Bf16SparseAttnBwdOrderedWorkspace getBf16SparseAttnBwdOrderedWorkspace(

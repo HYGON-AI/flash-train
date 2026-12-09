@@ -1009,11 +1009,11 @@ __global__ static void __launch_bounds__(IDXB_THREADS,
 #endif
 
 template<typename GradScale, bool Ordered = false, int ActiveHeads = 64, bool ShareK = false, bool OneWave = false,
-         bool FuseGfx936QPack = false, bool SwizzleK = false>
+         bool FuseGfx936QPack = false, bool SwizzleK = false, bool ReuseScoreK = false, int Gfx936Schedule = 0>
 __global__ __launch_bounds__(128, 1) static void indexer_bwd_sparse_two_wave_kernel(
     const bf16* __restrict__ q, const bf16* __restrict__ w, const bf16* __restrict__ k, float* __restrict__ target,
     const float* __restrict__ predict, const int* __restrict__ idxs, bf16* __restrict__ dq, bf16* __restrict__ dw,
-    float* __restrict__ dk_float, bf16* __restrict__ dk, int* done_count, int B, int Sq, int Sk, int Hq, int topk,
+    float* __restrict__ dk_float, bf16* __restrict__ dk, int* done_count, int batch, int query_length, int key_length, int Hq, int selection_width,
     float sm_scale, float loss_coeff, GradScale grad_loss, bool topk_indices_global, const int* pad_flags = nullptr) {
 #if FTRAIN_DSA_SUPPORTED_DEVICE
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx938__)
@@ -1029,10 +1029,27 @@ __global__ __launch_bounds__(128, 1) static void indexer_bwd_sparse_two_wave_ker
     constexpr bool wave_pds = share_k;
 #else
     constexpr bool one_wave = false;
+#if defined(__gfx936__)
+    constexpr bool share_k = Gfx936Schedule == 2;
+    constexpr bool wave_pds = share_k;
+#else
     constexpr bool share_k = false;
     constexpr bool wave_pds = false;
 #endif
-    constexpr bool swizzle_k = share_k && SwizzleK;
+#endif
+    static_assert(!ReuseScoreK || (Ordered && ActiveHeads == 64));
+    constexpr bool reuse_score_k = share_k || ReuseScoreK;
+    constexpr bool swizzle_k = share_k && (SwizzleK || Gfx936Schedule == 2);
+    constexpr bool csa2_k512 = swizzle_k;
+    const int topk = (csa2_k512 || Gfx936Schedule != 0) ? 512 : selection_width;
+#if defined(__gfx938__)
+    constexpr bool fixed_geometry = csa2_k512;
+#else
+    constexpr bool fixed_geometry = false;
+#endif
+    const int B = fixed_geometry ? 1 : batch;
+    const int Sq = fixed_geometry ? 4096 : query_length;
+    const int Sk = fixed_geometry ? 2048 : key_length;
     constexpr int D = 128, KLD = swizzle_k ? 128 : 136, ND = 8;
     const auto k_column = [](int key, int column) {
         // Rotate the three low key bits when selecting the LDS bank group.
@@ -1060,20 +1077,27 @@ __global__ __launch_bounds__(128, 1) static void indexer_bwd_sparse_two_wave_ker
     const int* indices = idxs + (size_t)row * topk;
     float* signal      = target + (size_t)row * topk;
     const float* prob  = predict + (size_t)row * topk;
-    int last           = 0;
-    for (int i = threadIdx.x; i < topk; i += one_wave ? 64 : 128) {
-        int ix = indices[i];
-        if (ix >= 0 && ix < (topk_indices_global ? B * Sk : Sk)) last = max(last, i + 1);
-    }
+#if defined(__gfx938__)
+    const bool full_width = csa2_k512 && unsigned(indices[topk - 1]) < unsigned(Sk);
+#else
+    constexpr bool full_width = false;
+#endif
+    int chunks = topk / 16;
+    if (!full_width) {
+        int last           = 0;
+        for (int i = threadIdx.x; i < topk; i += one_wave ? 64 : 128) {
+            int ix = indices[i];
+            if (ix >= 0 && ix < (topk_indices_global ? B * Sk : Sk)) last = max(last, i + 1);
+        }
 #    pragma unroll
-    for (int off = 32; off; off >>= 1) last = max(last, __shfl_xor(last, off));
-    int chunks;
-    if constexpr (one_wave) {
-        chunks = (last + 15) / 16;
-    } else {
-        if (lane == 0) red[warp] = (float)last;
-        __syncthreads();
-        chunks = ((int)fmaxf(red[0], red[1]) + 15) / 16;
+        for (int off = 32; off; off >>= 1) last = max(last, __shfl_xor(last, off));
+        if constexpr (one_wave) {
+            chunks = (last + 15) / 16;
+        } else {
+            if (lane == 0) red[warp] = (float)last;
+            __syncthreads();
+            chunks = ((int)fmaxf(red[0], red[1]) + 15) / 16;
+        }
     }
 #if defined(__gfx938__)
     if constexpr (one_wave) {
@@ -1101,6 +1125,37 @@ __global__ __launch_bounds__(128, 1) static void indexer_bwd_sparse_two_wave_ker
         for (int pos = lane; pos < topk; pos += 64) {
             const float t = ftrain::idxb_clamp_min(signal[pos], eps), p = prob[pos];
             signal[pos] = -t * (p >= eps ? 1.f : 0.f) * c - p * total;
+        }
+        __syncthreads();
+    } else if constexpr (csa2_k512) {
+        const float c = loss_coeff / float(B * Sq) * idxb_grad_scale(grad_loss);
+        const float eps = expf(-100.f);
+        float targets[4], predictions[4];
+        float sum = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int pos = threadIdx.x + i * 128;
+            targets[i] = ftrain::idxb_clamp_min(signal[pos], eps);
+            predictions[i] = prob[pos];
+            sum = fmaf(-c, targets[i] * (predictions[i] >= eps ? 1.f : 0.f), sum);
+        }
+        // Partial rows consumed red[0:2] during the last-index reduction.
+        if (!full_width) __syncthreads();
+        red[threadIdx.x] = sum;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float total = 0.f;
+#pragma unroll
+            for (int i = 0; i < 128; ++i) total += red[i];
+            red[0] = total;
+        }
+        __syncthreads();
+        const float total = red[0];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int pos = threadIdx.x + i * 128;
+            const float t = targets[i], p = predictions[i];
+            signal[pos] = fmaf(c, -t * (p >= eps ? 1.f : 0.f), -(p * total));
         }
         __syncthreads();
     } else if (topk == 1024) {
@@ -1321,7 +1376,7 @@ __global__ __launch_bounds__(128, 1) static void indexer_bwd_sparse_two_wave_ker
         uint16_t grad[2][4];
 #endif
         DUFragment<accumulator, 16, 16, 16, float> dots[2];
-        if constexpr (share_k) {
+        if constexpr (reuse_score_k) {
             // Each head group still accumulates in ascending D-fragment order.
             du_fill_fragment(dots[0], 0.f);
             du_fill_fragment(dots[1], 0.f);
@@ -1348,7 +1403,7 @@ __global__ __launch_bounds__(128, 1) static void indexer_bwd_sparse_two_wave_ker
 #pragma unroll
         for (int hs = 0; hs < head_groups; ++hs) {
             DUFragment<accumulator, 16, 16, 16, float> dot;
-            if constexpr (share_k) {
+            if constexpr (reuse_score_k) {
                 dot = dots[hs];
             } else {
                 du_fill_fragment(dot, 0.f);
@@ -1384,7 +1439,7 @@ __global__ __launch_bounds__(128, 1) static void indexer_bwd_sparse_two_wave_ker
                 const float ds = __shfl(score, col, 64), v = dot.x[j] * sm_scale;
                 hbf16 rounded     = idxb_rne(v > 0.f ? ds * wh[hs] : 0.f);
                 grad[hs][j]       = *(uint16_t*)&rounded;
-                mt[col * 20 + r]  = rounded;
+                if constexpr (!wave_pds) mt[col * 20 + r] = rounded;
                 dwacc[hs][j]     += ds * (v > 0.f ? v : 0.f);
             }
 #endif
@@ -1767,6 +1822,64 @@ static __global__ void idxb_build_ordered_inverse(const int* indices, int* inver
     }
 }
 
+#if __clang_major__ >= 22
+// Two 16-bit positions fit in each LDS word. Both positions are expanded
+// into the existing 32-bit inverse table for the ordered reducers.
+__global__ __launch_bounds__(256, 1) static void idxb_build_csa2_local_inverse(
+    const int* indices, int* inverse, uint16_t* next, int* duplicates, unsigned* row_tiles) {
+#if defined(__gfx938__)
+    constexpr int Keys = 2048, Slots = 512, Threads = 256, Wave = 64;
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const size_t slot_base = size_t(row) * Slots;
+    auto* destination = inverse + size_t(row) * Keys;
+    __shared__ unsigned heads[Keys / 2];
+    __shared__ unsigned wave_tiles[Threads / Wave];
+#pragma unroll
+    for (int pair = tid; pair < Keys / 2; pair += Threads) heads[pair] = 0;
+    __syncthreads();
+
+    bool duplicate = false;
+    unsigned tiles = 0;
+#pragma unroll
+    for (int slot = tid; slot < Slots; slot += Threads) {
+        const unsigned key = indices[slot_base + slot];
+        if (key >= Keys) continue;
+        tiles |= 1u << (key / 64);
+        next[slot_base + slot] = 0;
+        const int shift = (key & 1) * 16;
+        const unsigned previous = atomicOr(heads + key / 2, unsigned(slot + 1) << shift);
+        duplicate |= ((previous >> shift) & 0xffffu) != 0;
+    }
+#pragma unroll
+    for (int distance = Wave / 2; distance > 0; distance >>= 1) tiles |= __shfl_xor(tiles, distance);
+    if (tid % Wave == 0) wave_tiles[tid / Wave] = tiles;
+    const bool repeated = __syncthreads_or(duplicate);
+    if (tid == 0) {
+        row_tiles[row] = wave_tiles[0] | wave_tiles[1] | wave_tiles[2] | wave_tiles[3];
+        duplicates[row] = repeated;
+    }
+    if (repeated) {
+        for (int key = tid; key < Keys; key += Threads) destination[key] = 0;
+        __syncthreads();
+        if (tid != 0) return;
+        // Restore the original ascending duplicate chains.
+        for (int slot = Slots; slot-- > 0;) {
+            const unsigned key = indices[slot_base + slot];
+            if (key >= Keys) continue;
+            next[slot_base + slot] = destination[key];
+            destination[key] = slot + 1;
+        }
+        return;
+    }
+#pragma unroll
+    for (int pair = tid; pair < Keys / 2; pair += Threads) {
+        const unsigned word = heads[pair];
+        reinterpret_cast<int2*>(destination)[pair] = make_int2(int(word & 0xffffu), int(word >> 16));
+    }
+#endif
+}
+#endif
+
 // Packed slots use 8 KiB of inverse LDS plus four wave masks.
 __global__ __launch_bounds__(256, 1) static void idxb_build_wide_local_inverse(
     const int* indices, int* inverse, int* next, int* duplicates, unsigned* row_tiles) {
@@ -1864,7 +1977,7 @@ constexpr int kSparseRouteCompact = 4;
 static __global__ void idxb_reduce_full_csa2_groups(
     const float* partial, bf16* dk, const int* pad_flags, const int* route,
     const unsigned* bitmap, float scale) {
-#if defined(__gfx938__)
+#if defined(__gfx938__) || defined(__gfx936__)
     constexpr int elements = 2048 * 128, groups = 4096 / 128, words = 4096 / 32;
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     unsigned present = ~0u;
@@ -2038,13 +2151,17 @@ __global__ __launch_bounds__(256,1) void idxb_ordered_sparse_h64_dk(
  int rows,int S,int K,int query_chunk,const int* __restrict__ pad_flags, const int* __restrict__ route,
  const unsigned* __restrict__ bitmap, const unsigned* __restrict__ row_tiles) {
 #if FTRAIN_DSA_SUPPORTED_DEVICE
-#if __clang_major__ >= 22 && defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx938__)
+#if __clang_major__ >= 22 && defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx938__) && !defined(__gfx936__)
  if constexpr (SkipEmptyGroups) return;
 #endif
  if (pad_flags[0] || *route != kSparseRouteFull) return;
  constexpr int KR=KB*16,LD=68;
  const int tid=threadIdx.x,lane=tid&63,wave=tid>>6,r=lane&15,g=lane>>4,keybase=blockIdx.x*KR;
- const int first=blockIdx.y*query_chunk,last=min(rows,first+query_chunk);
+ int group = blockIdx.y;
+#if __clang_major__ >= 22 && defined(__gfx938__)
+ if constexpr (SkipEmptyGroups) group = gridDim.y - 1 - group;
+#endif
+ const int first=group*query_chunk,last=min(rows,first+query_chunk);
 #if __clang_major__ >= 22
  if constexpr (SkipEmptyGroups) {
      // The fixed 128-query group spans four complete bitmap words.
@@ -2075,6 +2192,10 @@ __global__ __launch_bounds__(256,1) void idxb_ordered_sparse_h64_dk(
   unsigned mask=bitmap[(size_t)blockIdx.x*query_words+word];
   if(word==first/32)mask&=~0u<<(first&31);
   if(word==last/32 && (last&31))mask&=(1u<<(last&31))-1u;
+#if __clang_major__ >= 22
+  int next_positions[2] = {};
+  bool have_prefetched_positions = false;
+#endif
   while(mask) {
    const int t=word*32+__ffs(mask)-1;
    mask&=mask-1;
@@ -2100,8 +2221,21 @@ __global__ __launch_bounds__(256,1) void idxb_ordered_sparse_h64_dk(
       int positions[2];
       if constexpr (batch_positions) {
           const int* inverse_row = inv + size_t(t) * S + keybase;
-          positions[0] = inverse_row[tid / 8];
-          positions[1] = inverse_row[tid / 8 + 32];
+#if __clang_major__ >= 22
+          if constexpr (SkipEmptyGroups) {
+              if (have_prefetched_positions) {
+                  positions[0] = next_positions[0];
+                  positions[1] = next_positions[1];
+              } else {
+                  positions[0] = inverse_row[tid / 8];
+                  positions[1] = inverse_row[tid / 8 + 32];
+              }
+          } else
+#endif
+          {
+              positions[0] = inverse_row[tid / 8];
+              positions[1] = inverse_row[tid / 8 + 32];
+          }
           // Expose both independent position gathers before either dS load.
           asm volatile("" : "+v"(positions[0]), "+v"(positions[1]) :: "memory");
       }
@@ -2236,6 +2370,20 @@ __global__ __launch_bounds__(256,1) void idxb_ordered_sparse_h64_dk(
                         : "n"(hg + 1 < 4 ? 2 : 0) : "memory");
        qbits[0] = current[0];
        qbits[1] = current[1];
+       if (direct_lds && hg == 1) {
+           have_prefetched_positions = mask != 0;
+           if (have_prefetched_positions) {
+               const int next_query = word * 32 + __ffs(mask) - 1;
+               const auto address = reinterpret_cast<uint64_t>(
+                   inv + size_t(next_query) * S + keybase + tid / 8);
+               asm volatile("global_load_dword %[first], %[addr], off\n\t"
+                            "global_load_dword %[second], %[addr], off offset:128"
+                   : [first] "=&v"(next_positions[0]), [second] "=&v"(next_positions[1])
+                   : [addr] "v"(address) : "memory");
+           }
+           // Head group 2's wait retires the inverse loads before the
+           // following query consumes them. Each new bitmap word primes itself.
+       }
    }
 #endif
    #pragma unroll
@@ -2253,7 +2401,7 @@ __global__ __launch_bounds__(256,1) void idxb_ordered_sparse_h64_dk(
  for(int kb=0;kb<KB;kb++)if(keybase+kb*16+r<S) {
   #pragma unroll
   for(int dc=0;dc<2;dc++)for(int e=0;e<4;e++)
-   out[((size_t)blockIdx.y*S+keybase+kb*16+r)*128+(wave*2+dc)*16+g+4*e]=acc[kb][dc].x[e];
+   out[((size_t)group*S+keybase+kb*16+r)*128+(wave*2+dc)*16+g+4*e]=acc[kb][dc].x[e];
  }
 #endif
 }
@@ -3039,6 +3187,73 @@ static __global__ void classify_sparse_pad_device_scale(const bf16* q, const bf1
 #endif
 }
 
+// This fixed geometry classifies one query per CTA. Inspect the upper
+// heads for zero padding and all heads for nonfinite data in one pass.
+template<typename GradScale>
+static __global__ __launch_bounds__(256)
+void classify_sparse_csa2_packets(const bf16* q, const bf16* w, const bf16* k,
+                                  const float* target, const float* prob, int* flags,
+                                  float scale, float loss_coeff, GradScale grad_loss, int* route) {
+#if __clang_major__ >= 22 && (defined(__gfx936__) || defined(__gfx938__))
+    constexpr int rows = 4096, keys = 2048, width = 512, heads = 64, dim = 128;
+    constexpr int threads = 256, packets_per_half = 32 * dim / 8;
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const auto* q_packets = reinterpret_cast<const uint4*>(q + size_t(row) * heads * dim);
+
+    auto has_nonfinite = [](uint32_t v) {
+        const uint32_t exp_difference = (v & 0x7f807f80u) ^ 0x7f807f80u;
+        return ((exp_difference - 0x00010001u) & ~exp_difference & 0x80008000u) != 0;
+    };
+    auto packet_has_nonfinite = [&](uint4 v) {
+        return has_nonfinite(v.x) | has_nonfinite(v.y) | has_nonfinite(v.z) | has_nonfinite(v.w);
+    };
+    bool nonfinite_q = false;
+    unsigned upper_bits = 0;
+#pragma unroll
+    for (int offset = 0; offset < packets_per_half; offset += threads) {
+        const uint4 lower = q_packets[offset + tid];
+        const uint4 upper = q_packets[packets_per_half + offset + tid];
+        upper_bits |= upper.x | upper.y | upper.z | upper.w;
+        nonfinite_q |= packet_has_nonfinite(lower) | packet_has_nonfinite(upper);
+    }
+
+    const float coeff = loss_coeff / float(rows) * idxb_grad_scale(grad_loss);
+    bool bad = !isfinite(scale) || !isfinite(coeff) || fabsf(coeff) > 1.f ||
+               (upper_bits & 0x7fff7fffu) != 0;
+    if (tid < 32) bad |= (w[size_t(row) * heads + 32 + tid] & 0x7fffu) != 0;
+
+    __shared__ int wave_flags[4];
+    const int q_result = (__ballot(bad) != 0) | ((__ballot(nonfinite_q) != 0) << 1);
+    if ((tid & 63) == 0) wave_flags[tid >> 6] = q_result;
+    __syncthreads();
+    const int q_mask = wave_flags[0] | wave_flags[1] | wave_flags[2] | wave_flags[3];
+    if (q_mask & 1) {
+        if (tid == 0) flags[row + 1] = 1;
+    } else {
+#pragma unroll
+        for (int slot = tid; slot < width; slot += threads) {
+            const float t = target[size_t(row) * width + slot];
+            const float v = prob[size_t(row) * width + slot];
+            bad |= !isfinite(t) || !isfinite(v) || fabsf(t) > 1000.f || fabsf(v) > 1000.f;
+        }
+        // Reuse a separate LDS array so all readers of wave_flags remain live.
+        __shared__ int score_flags[4];
+        const int reject = __ballot(bad) != 0;
+        if ((tid & 63) == 0) score_flags[tid >> 6] = reject;
+        __syncthreads();
+        if (tid == 0)
+            flags[row + 1] = score_flags[0] | score_flags[1] | score_flags[2] | score_flags[3];
+    }
+    if (tid == 0 && (q_mask & 2)) atomicOr(route, kSparseRouteRejected);
+
+    constexpr int k_packets = keys * dim / 8;
+    if (row < k_packets / threads) {
+        const uint4 key = reinterpret_cast<const uint4*>(k)[row * threads + tid];
+        if (__ballot(packet_has_nonfinite(key)) != 0 && (tid & 63) == 0) atomicOr(flags, 1);
+    }
+#endif
+}
+
 // File-local launch check: observe each stage before a later HIP call can clear its error.
 #define INDEXER_BWD_SPARSE_CHECKED_LAUNCH(kernel, ...)                                                            \
     do {                                                                                                          \
@@ -3311,12 +3526,31 @@ static bool launch_indexer_bwd_sparse_mmac(hipStream_t stream, const void* index
         if (clear_status != hipSuccess)
             throw ftrain::Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered sparse padding clear failed: %s",
                                     hipGetErrorString(clear_status));
+#if __clang_major__ >= 22
+        const uintptr_t packet_addresses = reinterpret_cast<uintptr_t>(index_q) | reinterpret_cast<uintptr_t>(index_k);
+        const bool gfx936_csa2_pipeline = arch == OrderedSparseArch::Gfx936 &&
+            compact_links && Hq == 64 && Sk == 2048;
+        if ((gfx936_csa2_pipeline || (fused_pack && compact_links && Hq == 64 && Sk == 2048)) &&
+            (packet_addresses & 15u) == 0) {
+            INDEXER_BWD_SPARSE_CHECKED_LAUNCH((classify_sparse_csa2_packets<GradScale>), grid, 256, 0, stream,
+                static_cast<const bf16*>(index_q), static_cast<const bf16*>(weights),
+                static_cast<const bf16*>(index_k), attn_score, index_score, pad_flags, sm_scale, loss_coeff,
+                grad_loss, route);
+        } else
+#endif
         INDEXER_BWD_SPARSE_CHECKED_LAUNCH((classify_sparse_pad_device_scale<GradScale>), grid, 256, 0, stream,
                                           static_cast<const bf16*>(index_q), static_cast<const bf16*>(weights),
                                           static_cast<const bf16*>(index_k), attn_score, index_score, pad_flags,
                                           B * Sq, Sk, B, topk, sm_scale, loss_coeff, grad_loss, route);
         constexpr size_t row_lds = 16 * 136 * 2 + 128 * 4 + 4 * 320 * 2;
         if (tiled) {
+#if __clang_major__ >= 22
+            if (fused_pack && compact_links && Hq == 64 && Sk == 2048 &&
+                (reinterpret_cast<uintptr_t>(done_count) & (alignof(int2) - 1)) == 0) {
+                INDEXER_BWD_SPARSE_CHECKED_LAUNCH(idxb_build_csa2_local_inverse,
+                    grid, 256, 0, stream, topk_indices, done_count, short_next, duplicates, row_tiles);
+            } else
+#endif
             if (gfx938_small_tiles) {
                 INDEXER_BWD_SPARSE_CHECKED_LAUNCH((idxb_build_ordered_inverse<true, false, false, true, 1024, uint16_t>),
                     grid, 256, 0, stream, topk_indices, done_count, short_next, duplicates, Sk, topk, row_tiles);
@@ -3345,10 +3579,13 @@ static bool launch_indexer_bwd_sparse_mmac(hipStream_t stream, const void* index
         if (!fused_pack && !gfx936_tiles)
             INDEXER_BWD_SPARSE_CHECKED_LAUNCH(idxb_pack_ordered_q, grid, 256, 0, stream,
                                               static_cast<const bf16*>(index_q), packed, rows);
-        const auto run_producer = [&](auto heads, auto fuse_q_pack) {
+        const auto run_producer = [&](auto heads, auto fuse_q_pack, auto reuse_score_k, auto schedule) {
             constexpr int Heads = decltype(heads)::value;
             constexpr bool FuseQPack = decltype(fuse_q_pack)::value;
-            INDEXER_BWD_SPARSE_CHECKED_LAUNCH((indexer_bwd_sparse_two_wave_kernel<GradScale, true, Heads, false, false, FuseQPack>), grid, 128, row_lds,
+            constexpr bool ReuseScoreK = decltype(reuse_score_k)::value;
+            INDEXER_BWD_SPARSE_CHECKED_LAUNCH(
+                (indexer_bwd_sparse_two_wave_kernel<GradScale, true, Heads, false, false, FuseQPack, false, ReuseScoreK, decltype(schedule)::value>),
+                grid, 128, row_lds - (decltype(schedule)::value == 2 ? 16 * 8 * sizeof(bf16) : 0),
                                               stream, static_cast<const bf16*>(index_q), static_cast<const bf16*>(weights),
                                               static_cast<const bf16*>(index_k), attn_score, index_score, topk_indices,
                                               static_cast<bf16*>(dq), static_cast<bf16*>(dw), static_cast<float*>(dk_float),
@@ -3363,7 +3600,12 @@ static bool launch_indexer_bwd_sparse_mmac(hipStream_t stream, const void* index
                 static_cast<bf16*>(dq), static_cast<bf16*>(dw), static_cast<float*>(dk_float),
                 static_cast<bf16*>(dk), nullptr, B, Sq, Sk, Hq, topk, sm_scale, loss_coeff, grad_loss, false, pad_flags);
         } else {
-            run_producer(std::integral_constant<int, 32>{}, std::false_type{});
+#if __clang_major__ >= 22
+            // This gfx936 specialization's full-head producer owns all rows.
+            if (!gfx936_csa2_pipeline)
+#endif
+                run_producer(std::integral_constant<int, 32>{}, std::false_type{}, std::false_type{},
+                             std::integral_constant<int, 0>{});
         }
 #if __clang_major__ >= 22
         if (fused_pack && compact_links && Sk == 2048) {
@@ -3385,13 +3627,20 @@ static bool launch_indexer_bwd_sparse_mmac(hipStream_t stream, const void* index
                 static_cast<bf16*>(dk), nullptr, B, Sq, Sk, Hq, topk, sm_scale, loss_coeff,
                 grad_loss, false, pad_flags);
         } else if (gfx936_tiles) {
-            run_producer(std::integral_constant<int, 64>{}, std::true_type{});
+#if __clang_major__ >= 22
+            if (Hq == 64 && B == 1 && Sq == 4096 && Sk == 2048 && topk == 512) {
+                run_producer(std::integral_constant<int, 64>{}, std::true_type{}, std::true_type{}, std::integral_constant<int, 2>{});
+            } else
+#endif
+            {
+                run_producer(std::integral_constant<int, 64>{}, std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+            }
         } else {
-            run_producer(std::integral_constant<int, 64>{}, std::false_type{});
+            run_producer(std::integral_constant<int, 64>{}, std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
         }
 #if __clang_major__ >= 22
-        const bool skip_empty_groups = fused_pack && compact_links && Hq == 64 && Sk == 2048 &&
-                                       (reinterpret_cast<uintptr_t>(ds) & 15u) == 0;
+        const bool skip_empty_groups = (fused_pack || gfx936_csa2_pipeline) &&
+            compact_links && Hq == 64 && Sk == 2048 && (reinterpret_cast<uintptr_t>(ds) & 15u) == 0;
 #endif
         if (tiled) {
             const bool compact_mls = B == 1 && Sq == 4096 && Sk == 4096 && topk == 2048 &&
@@ -3407,7 +3656,11 @@ static bool launch_indexer_bwd_sparse_mmac(hipStream_t stream, const void* index
             const bool direct_ds = prefix_tiles ||
                 (fused_pack && compact_links && (reinterpret_cast<uintptr_t>(ds) & 15u) == 0);
 #if __clang_major__ >= 22
-            if (skip_empty_groups) {
+            if (skip_empty_groups && gfx936_csa2_pipeline) {
+                INDEXER_BWD_SPARSE_CHECKED_LAUNCH((idxb_ordered_sparse_h64_dk<4, false, true, true, true, true>),
+                    dim3(Sk / 64, groups), 256, 0, stream, packed, ds, done_count, partial, Sq, Sk, topk, chunk,
+                    pad_flags, route, bitmap, nullptr);
+            } else if (skip_empty_groups) {
                 INDEXER_BWD_SPARSE_CHECKED_LAUNCH((idxb_ordered_sparse_h64_dk<4, true, true, true, false, true>),
                     dim3(Sk / 64, groups), 256, 0, stream, packed, ds, done_count, partial, Sq, Sk, topk, chunk,
                     pad_flags, route, bitmap, nullptr);

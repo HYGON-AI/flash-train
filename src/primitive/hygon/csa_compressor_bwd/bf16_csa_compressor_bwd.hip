@@ -815,93 +815,122 @@ __global__ void __launch_bounds__(128)
 }
 
 // Adjacent channels share the packed loads. Each channel keeps its FP32 sum order.
-template<int Ratio, bool PrivateApe = true>
-__global__ void __launch_bounds__(128)
+template<int Ratio, bool PrivateApe = true, bool RowsInWaves = false, int Pack = 2, int Dim = 512>
+__global__ void __launch_bounds__(RowsInWaves ? 256 : 128)
     csa_compressor_bwd_paired(const csc_bf16* __restrict__ kv, const csc_bf16* __restrict__ score,
                                      const float* __restrict__ ape, const int* __restrict__ cu,
                                      const int* __restrict__ cuc, const csc_bf16* __restrict__ grad,
                                      csc_bf16* __restrict__ grad_kv, csc_bf16* __restrict__ grad_score,
                                      float* __restrict__ grad_ape) {
-    constexpr int Dim = 512;
     constexpr int Width = 2 * Dim;
     constexpr int Tokens = 4096;
     constexpr int Rows = Tokens / Ratio;
     constexpr int Window = 2 * Ratio;
     constexpr int Group = 4;
-    const int column = (blockIdx.y * blockDim.x + threadIdx.x) * 2;
+    static_assert(!RowsInWaves || PrivateApe);
+    static_assert(Dim == 512 || (Dim == 128 && RowsInWaves && Pack == 2));
+    static_assert(Pack == 2 || (Ratio == 2 && RowsInWaves));
+    using FloatPack = float __attribute__((ext_vector_type(Pack)));
+    using Bf16Pack = csc_bf16 __attribute__((ext_vector_type(Pack)));
+    constexpr int Wave = 64;
+    const int lane = threadIdx.x % Wave;
+    const int wave = threadIdx.x / Wave;
+    const int column = RowsInWaves ? (blockIdx.y * Wave + lane) * Pack
+                                 : (blockIdx.y * blockDim.x + threadIdx.x) * 2;
     const int group_row = blockIdx.x * Group;
+    // The four waves write one compressed row each before wave 0 adds
+    // the rows in the same order as the serial dAPE accumulator.
+    __shared__ FloatPack ape_rows[RowsInWaves ? Window : 1][RowsInWaves ? Group : 1][RowsInWaves ? Wave : 1];
     const int compressed_begin = cuc[0];
     const int compressed_end = cuc[1];
     const int live_rows = max(0, min(Rows, compressed_end));
     const int64_t begin = cu[0], end = cu[1];
     const bool valid_sequence = compressed_begin >= 0 && begin >= 0 && end >= begin &&
                                 end <= Tokens && int64_t(compressed_end) - compressed_begin == (end - begin) / Ratio;
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
+#if defined(__gfx938__)
+    constexpr bool enable_fast_path = RowsInWaves && PrivateApe;
+#else
+    constexpr bool enable_fast_path = true;
+#endif
     const bool full_sequence = begin == 0 && end == Tokens && compressed_begin == 0 && compressed_end == Rows;
 #endif
-    float2 bias[Window];
-    float2 ape_grad[Window] = {};
+    FloatPack bias[Window];
+    FloatPack ape_grad[Window] = {};
 #pragma unroll
     for (int k = 0; k < Window; ++k) {
         const int col = k < Ratio ? column : Dim + column;
-        bias[k] = *reinterpret_cast<const float2*>(ape + (k % Ratio) * Width + col);
+        bias[k] = *reinterpret_cast<const FloatPack*>(ape + (k % Ratio) * Width + col);
     }
 #pragma unroll 1
-    for (int row = group_row; row < group_row + Group; ++row) {
-#if defined(__gfx936__)
-        if (full_sequence) {
+    for (int owned_row = 0; owned_row < (RowsInWaves ? 1 : Group); ++owned_row) {
+        const int local_row = RowsInWaves ? wave : owned_row;
+        const int row = group_row + local_row;
+#if defined(__gfx936__) || defined(__gfx938__)
+        if (enable_fast_path && full_sequence) {
             // Only the previous-half slots of the final token block lack a consumer.
             if (row == Rows - 1) {
 #pragma unroll
                 for (int k = 0; k < Ratio; ++k) {
                     const size_t offset = size_t(Tokens - Ratio + k) * Width + column;
-                    *reinterpret_cast<uint32_t*>(grad_kv + offset) = 0;
-                    *reinterpret_cast<uint32_t*>(grad_score + offset) = 0;
+                    *reinterpret_cast<Bf16Pack*>(grad_kv + offset) = {};
+                    *reinterpret_cast<Bf16Pack*>(grad_score + offset) = {};
                 }
             }
         } else
 #endif
         {
-            csc_zero_unconsumed(grad_kv, grad_score, cu, cuc, row, Rows, 1, Ratio, Dim, 2, column, Tokens);
-            csc_zero_unconsumed(grad_kv, grad_score, cu, cuc, row, Rows, 1, Ratio, Dim, 2, column + 1, Tokens);
+#pragma unroll
+            for (int channel = 0; channel < Pack; ++channel) {
+                csc_zero_unconsumed(grad_kv, grad_score, cu, cuc, row, Rows, 1, Ratio, Dim, 2, column + channel, Tokens);
+            }
         }
         const int64_t relative_row = int64_t(row) - compressed_begin;
         const int64_t token = begin + relative_row * Ratio;
-        if (!valid_sequence || row >= live_rows || token < begin || token + Ratio > end) continue;
+        if (!valid_sequence || row >= live_rows || token < begin || token + Ratio > end) {
+            if constexpr (RowsInWaves) {
+#pragma unroll
+                for (int k = 0; k < Window; ++k) ape_rows[k][local_row][lane] = {};
+            }
+            continue;
+        }
 
-        float probability[2][Window], values[2][Window];
-        float maximum[2] = {-INFINITY, -INFINITY};
+        float probability[Pack][Window], values[Pack][Window];
+        FloatPack maximum;
+#pragma unroll
+        for (int channel = 0; channel < Pack; ++channel) maximum[channel] = -INFINITY;
 #pragma unroll
         for (int k = 0; k < Window; ++k) {
             const int col = k < Ratio ? column : Dim + column;
-            float2 logits{-INFINITY, -INFINITY};
-            uint32_t packed_values = 0;
-            if (k >= Ratio || relative_row > 0) {
+            Bf16Pack packed_score{};
+            Bf16Pack packed_values{};
+            const bool in_sequence = k >= Ratio || relative_row > 0;
+            if (in_sequence) {
                 const size_t offset = size_t(token + k - Ratio) * Width + col;
-                const uint32_t packed_score = *reinterpret_cast<const uint32_t*>(score + offset);
-                logits = {csc_bf16_to_float(packed_score) + bias[k].x,
-                          csc_bf16_to_float(packed_score >> 16) + bias[k].y};
-                packed_values = *reinterpret_cast<const uint32_t*>(kv + offset);
+                packed_score = *reinterpret_cast<const Bf16Pack*>(score + offset);
+                packed_values = *reinterpret_cast<const Bf16Pack*>(kv + offset);
             }
-            probability[0][k] = logits.x;
-            probability[1][k] = logits.y;
-            maximum[0] = fmaxf(maximum[0], logits.x);
-            maximum[1] = fmaxf(maximum[1], logits.y);
-            values[0][k] = csc_bf16_to_float(packed_values);
-            values[1][k] = csc_bf16_to_float(packed_values >> 16);
-        }
-        const uint32_t packed_grad = *reinterpret_cast<const uint32_t*>(grad + size_t(row) * Dim + column);
-        const float dy[2] = {csc_bf16_to_float(packed_grad), csc_bf16_to_float(packed_grad >> 16)};
-        float sum[2] = {};
 #pragma unroll
-        for (int channel = 0; channel < 2; ++channel) {
+            for (int channel = 0; channel < Pack; ++channel) {
+                const float logit = in_sequence ? csc_bf16_to_float(packed_score[channel]) + bias[k][channel] : -INFINITY;
+                probability[channel][k] = logit;
+                maximum[channel] = fmaxf(maximum[channel], logit);
+                values[channel][k] = csc_bf16_to_float(packed_values[channel]);
+            }
+        }
+        const Bf16Pack packed_grad = *reinterpret_cast<const Bf16Pack*>(grad + size_t(row) * Dim + column);
+        float dy[Pack], sum[Pack] = {};
+#pragma unroll
+        for (int channel = 0; channel < Pack; ++channel) dy[channel] = csc_bf16_to_float(packed_grad[channel]);
+#pragma unroll
+        for (int channel = 0; channel < Pack; ++channel) {
             float denominator = 0.f;
 #pragma unroll
             for (int k = 0; k < Window; ++k) {
                 probability[channel][k] = expf(probability[channel][k] - maximum[channel]);
                 denominator += probability[channel][k];
             }
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
             // Match the short-window forward's bounded reciprocal and quotient
             // refinement. Full division handles exceptional probabilities.
             bool bounded = denominator >= 1.f && denominator <= Window;
@@ -910,7 +939,7 @@ __global__ void __launch_bounds__(128)
                 const float p = probability[channel][k];
                 bounded &= p >= 0x1p-118f || p == 0.f;
             }
-            if (bounded && (Ratio == 2 || __clang_major__ >= 18)) {
+            if (enable_fast_path && bounded && (Ratio == 2 || __clang_major__ >= 18)) {
                 float reciprocal;
                 asm volatile("v_rcp_f32 %0, %1" : "=v"(reciprocal) : "v"(denominator));
                 const float error = csc_ffma_rn(-denominator, reciprocal, 1.f);
@@ -935,27 +964,49 @@ __global__ void __launch_bounds__(128)
         }
 #pragma unroll
         for (int k = 0; k < Window; ++k) {
-            if (k < Ratio && relative_row == 0) continue;
+            if (k < Ratio && relative_row == 0) {
+                if constexpr (RowsInWaves) ape_rows[k][local_row][lane] = {};
+                continue;
+            }
             const int col = k < Ratio ? column : Dim + column;
             const size_t offset = size_t(token + k - Ratio) * Width + col;
-            const float ds0 = csc_ffma_rn(probability[0][k], -sum[0],
-                                         csc_fmul_rn(csc_fmul_rn(dy[0], values[0][k]), probability[0][k]));
-            const float ds1 = csc_ffma_rn(probability[1][k], -sum[1],
-                                         csc_fmul_rn(csc_fmul_rn(dy[1], values[1][k]), probability[1][k]));
-            *reinterpret_cast<uint32_t*>(grad_kv + offset) =
-                uint32_t(csc_float_to_bf16_rne(dy[0] * probability[0][k])) |
-                (uint32_t(csc_float_to_bf16_rne(dy[1] * probability[1][k])) << 16);
-            *reinterpret_cast<uint32_t*>(grad_score + offset) =
-                uint32_t(csc_float_to_bf16_rne(ds0)) | (uint32_t(csc_float_to_bf16_rne(ds1)) << 16);
-            ape_grad[k].x += ds0;
-            ape_grad[k].y += ds1;
+            FloatPack ape_delta;
+            Bf16Pack kv_delta, score_delta;
+#pragma unroll
+            for (int channel = 0; channel < Pack; ++channel) {
+                const float p = probability[channel][k];
+                const float ds = csc_ffma_rn(p, -sum[channel],
+                                             csc_fmul_rn(csc_fmul_rn(dy[channel], values[channel][k]), p));
+                kv_delta[channel] = csc_float_to_bf16_rne(dy[channel] * p);
+                score_delta[channel] = csc_float_to_bf16_rne(ds);
+                ape_delta[channel] = ds;
+            }
+            *reinterpret_cast<Bf16Pack*>(grad_kv + offset) = kv_delta;
+            *reinterpret_cast<Bf16Pack*>(grad_score + offset) = score_delta;
+            if constexpr (RowsInWaves) {
+                ape_rows[k][local_row][lane] = ape_delta;
+            } else {
+                ape_grad[k] += ape_delta;
+            }
+        }
+    }
+    if constexpr (RowsInWaves) {
+        __syncthreads();
+        if (wave != 0) return;
+#pragma unroll
+        for (int k = 0; k < Window; ++k) {
+#pragma unroll
+            for (int row = 0; row < Group; ++row) {
+                const FloatPack value = ape_rows[k][row][lane];
+                ape_grad[k] += value;
+            }
         }
     }
 #pragma unroll
     for (int k = 0; k < Window; ++k) {
         const int col = k < Ratio ? column : Dim + column;
         if constexpr (PrivateApe) {
-            *reinterpret_cast<float2*>(grad_ape + (size_t(blockIdx.x) * Ratio + k % Ratio) * Width + col) = ape_grad[k];
+            *reinterpret_cast<FloatPack*>(grad_ape + (size_t(blockIdx.x) * Ratio + k % Ratio) * Width + col) = ape_grad[k];
         } else {
             const size_t offset = size_t(k % Ratio) * Width + col;
             csc_add_ape_grad(grad_ape + offset, ape_grad[k].x);
@@ -965,7 +1016,8 @@ __global__ void __launch_bounds__(128)
 }
 
 static bool csc_supports_bwd_pairs(const void* kv, const void* score, const void* ape, const void* grad,
-                                           const void* grad_kv, const void* grad_score, const void* partial) {
+                                           const void* grad_kv, const void* grad_score, const void* partial,
+                                           bool allow_gfx938 = false) {
     const uintptr_t pointers = reinterpret_cast<uintptr_t>(kv) | reinterpret_cast<uintptr_t>(score) |
                                reinterpret_cast<uintptr_t>(ape) | reinterpret_cast<uintptr_t>(grad) |
                                reinterpret_cast<uintptr_t>(grad_kv) | reinterpret_cast<uintptr_t>(grad_score) |
@@ -974,19 +1026,25 @@ static bool csc_supports_bwd_pairs(const void* kv, const void* score, const void
     int device = 0;
     hipDeviceProp_t props{};
     return hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&props, device) == hipSuccess &&
-           strncmp(props.gcnArchName, "gfx936", 6) == 0;
+           (strncmp(props.gcnArchName, "gfx936", 6) == 0 ||
+            (allow_gfx938 && strncmp(props.gcnArchName, "gfx938", 6) == 0));
 }
 
 // Each dAPE element is reduced across disjoint CTA partials in fixed order.
-template<bool ShortWindow>
+template<bool ShortWindow, bool BatchGfx938 = false>
 __global__ void csc_reduce_ordered_ape(const float* partial, float* output, int rows, int columns) {
     const int lane = threadIdx.x, column = blockIdx.x * 32 + (lane & 31), part = lane >> 5;
     __shared__ float sums[256];
     float sum = 0.0f;
     if (column < columns) {
         int64_t row = part;
-#if defined(__gfx936__)
-        if constexpr (ShortWindow) {
+#if defined(__gfx936__) || defined(__gfx938__)
+#if defined(__gfx938__)
+        constexpr bool batch_load = BatchGfx938;
+#else
+        constexpr bool batch_load = ShortWindow;
+#endif
+        if constexpr (batch_load) {
             // Independent loads overlap while the FP32 additions retain their order.
             for (; row + 24 < rows; row += 32) {
                 const float p0 = partial[size_t(row) * columns + column];
@@ -1061,15 +1119,41 @@ bool launchBf16CSACompressorBwdOrdered(FTrainStream stream, const void* kv, cons
     const auto* dy = static_cast<const csc_bf16*>(go);
     auto* dk = static_cast<csc_bf16*>(gkv);
     auto* ds = static_cast<csc_bf16*>(gs);
-    const bool paired = Overlap && group == 4 && dim == 512 && num_sequences == 1 && total_tokens == 4096 &&
+    const bool paired_dim = dim == 512 || (__clang_major__ >= 22 && dim == 128);
+    const bool paired = Overlap && group == 4 && paired_dim && num_sequences == 1 && total_tokens == 4096 &&
                         (ratio == 2 || ratio == 4) && rows == 4096 / ratio &&
-                        csc_supports_bwd_pairs(k, s, ape, dy, dk, ds, partial);
+                        csc_supports_bwd_pairs(k, s, ape, dy, dk, ds, partial, __clang_major__ >= 22);
     if (paired) {
+        constexpr bool rows_in_waves = __clang_major__ >= 22;
+        constexpr int channel_tiles = rows_in_waves ? 4 : 2;
+        constexpr int threads = rows_in_waves ? 256 : 128;
+#if __clang_major__ >= 22
+        if (dim == 128) {
+            if (ratio == 2) {
+                hipLaunchKernelGGL((csa_compressor_bwd_paired<2, true, true, 2, 128>),
+                                   dim3(partial_rows), 256, 0, stream, k, s, ape, cu, cuc, dy, dk, ds, partial);
+            } else {
+                hipLaunchKernelGGL((csa_compressor_bwd_paired<4, true, true, 2, 128>),
+                                   dim3(partial_rows), 256, 0, stream, k, s, ape, cu, cuc, dy, dk, ds, partial);
+            }
+        } else
+#endif
         if (ratio == 2) {
-            hipLaunchKernelGGL(csa_compressor_bwd_paired<2>, dim3(partial_rows, 2), 128, 0, stream,
-                               k, s, ape, cu, cuc, dy, dk, ds, partial);
+#if __clang_major__ >= 22
+            const auto ape_alignment = reinterpret_cast<uintptr_t>(ape) | reinterpret_cast<uintptr_t>(partial);
+            if ((ape_alignment & 15) == 0) {
+                hipLaunchKernelGGL((csa_compressor_bwd_paired<2, true, true, 4>), dim3(partial_rows, 2),
+                                   256, 0, stream, k, s, ape, cu, cuc, dy, dk, ds, partial);
+            } else
+#endif
+            {
+                hipLaunchKernelGGL((csa_compressor_bwd_paired<2, true, rows_in_waves>),
+                                   dim3(partial_rows, channel_tiles), threads, 0, stream,
+                                   k, s, ape, cu, cuc, dy, dk, ds, partial);
+            }
         } else {
-            hipLaunchKernelGGL(csa_compressor_bwd_paired<4>, dim3(partial_rows, 2), 128, 0, stream,
+            hipLaunchKernelGGL((csa_compressor_bwd_paired<4, true, rows_in_waves>),
+                               dim3(partial_rows, channel_tiles), threads, 0, stream,
                                k, s, ape, cu, cuc, dy, dk, ds, partial);
         }
     } else if (group == 4 && ratio == 2) {
@@ -1106,7 +1190,10 @@ bool launchBf16CSACompressorBwdOrdered(FTrainStream stream, const void* kv, cons
         }
     }
     if (hipGetLastError() != hipSuccess) return false;
-    if (group == 4) {
+    if (paired) {
+        hipLaunchKernelGGL((csc_reduce_ordered_ape<true, true>), dim3((columns + 31u) / 32u), 256, 0, stream,
+                           partial, gape, partial_rows, columns);
+    } else if (group == 4) {
         hipLaunchKernelGGL(csc_reduce_ordered_ape<true>, dim3((columns + 31u) / 32u), 256, 0, stream,
                            partial, gape, partial_rows, columns);
     } else {

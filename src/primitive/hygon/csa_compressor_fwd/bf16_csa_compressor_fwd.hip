@@ -351,6 +351,30 @@ __device__ __forceinline__ CscFloatPair csc_pair_fma(CscFloatPair a, CscFloatPai
     asm volatile("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(result) : "v"(a), "v"(b), "v"(c));
     return result;
 }
+
+#if __clang_major__ >= 22 && defined(__gfx938__)
+// The deltas are nonpositive or NaN. Keep DTK's rounded range reduction
+// and lower cutoff, using packed arithmetic for the two channels.
+__device__ __forceinline__ CscFloatPair csc_pair_exp(CscFloatPair delta) {
+    constexpr float log2_hi = 0x1.715476p+0f, log2_lo = 0x1.4ae0bep-26f;
+    const CscFloatPair high = {log2_hi, log2_hi};
+    const CscFloatPair low = {log2_lo, log2_lo};
+    const CscFloatPair product = csc_pair_mul(delta, high);
+    const CscFloatPair nearest = {__builtin_rintf(product[0]), __builtin_rintf(product[1])};
+    const CscFloatPair residual = csc_pair_fma(delta, high, -product);
+    const CscFloatPair correction = csc_pair_fma(delta, low, residual);
+    const CscFloatPair remainder = csc_pair_add(csc_pair_add(product, -nearest), correction);
+    CscFloatPair result;
+#pragma unroll
+    for (int channel = 0; channel < 2; ++channel) {
+        int exponent;
+        asm("v_cvt_i32_f32 %0, %1" : "=v"(exponent) : "v"(nearest[channel]));
+        const float value = __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(remainder[channel]), exponent);
+        result[channel] = delta[channel] < __uint_as_float(0xc2ce8ed0u) ? 0.f : value;
+    }
+    return result;
+}
+#endif
 #endif
 
 template<int D>
@@ -369,11 +393,11 @@ __device__ __forceinline__ float csc_short_inverse(float den) {
 
 // For the packed D512 training layout, each lane loads and stores two
 // consecutive channels together. Keep the scalar reduction order per channel.
-template<int Ratio, int D = 512>
+template<int Ratio, int D = 512, bool WideCta = false>
 #if defined(__gfx936__)
 __global__ void __launch_bounds__(D == 512 ? 256 : 128)
 #else
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(WideCta ? 256 : 128)
 #endif
     csa_compressor_short_vec2(const csc_bf16* __restrict__ kv, const csc_bf16* __restrict__ score,
                               const float* __restrict__ ape, const int* __restrict__ cu,
@@ -398,7 +422,11 @@ __global__ void __launch_bounds__(128)
     float logits[2][Win], values[2][Win];
     float maximum[2] = {-INFINITY, -INFINITY};
 #if defined(__gfx936__) || defined(__gfx938__)
+#if __clang_major__ >= 22 && defined(__gfx938__)
+    if constexpr (D == 512 || D == 128) {
+#else
     if constexpr (D == 512) {
+#endif
         const auto store_window = [&](int k, uint32_t packed_score, CscFloatPair bias, uint32_t packed_value) {
             const float score0 = csc_bf16_to_float(packed_score) + bias[0];
             const float score1 = csc_bf16_to_float(packed_score >> 16) + bias[1];
@@ -466,6 +494,11 @@ __global__ void __launch_bounds__(128)
         CscFloatPair den = {0.f, 0.f};
 #pragma unroll
         for (int k = 0; k < Win; ++k) {
+#if __clang_major__ >= 22 && defined(__gfx938__)
+            if constexpr ((D == 512 && WideCta) || D == 128)
+                probabilities[k] = csc_pair_exp(CscFloatPair{logits[0][k] - maximum[0], logits[1][k] - maximum[1]});
+            else
+#endif
             probabilities[k] = {expf(logits[0][k] - maximum[0]), expf(logits[1][k] - maximum[1])};
             den = csc_pair_add(den, probabilities[k]);
         }
@@ -578,6 +611,15 @@ static void csc_launch_cached(hipStream_t stream, const void* kv, const void* sc
                             static_cast<const csc_bf16*>(score), ape, cu, cuc, static_cast<csc_bf16*>(out), total_tokens);
                         return;
                     }
+#if __clang_major__ >= 22
+                    if (d == 512 && gfx938) {
+                        // One CTA owns both column halves of the output row.
+                        hipLaunchKernelGGL((csa_compressor_short_vec2<Capacity / 2, 512, true>),
+                            dim3(nb_total), dim3(256), 0, stream, static_cast<const csc_bf16*>(kv),
+                            static_cast<const csc_bf16*>(score), ape, cu, cuc, static_cast<csc_bf16*>(out), total_tokens);
+                        return;
+                    }
+#endif
                     if (d == 512 && (gfx936 || gfx938)) {
                         hipLaunchKernelGGL((csa_compressor_short_vec2<Capacity / 2>), dim3(nb_total, gfx936 ? 1 : 2),
                             dim3(gfx936 ? 256 : 128), 0, stream, static_cast<const csc_bf16*>(kv),

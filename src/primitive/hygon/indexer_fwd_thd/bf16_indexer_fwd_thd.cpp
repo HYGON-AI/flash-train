@@ -345,6 +345,12 @@ void Bf16IndexerFwdThdBase<Implementation>::executeImpl(const Resources& resourc
     }
 }
 
+// Unit tests call these specializations from a separate translation unit.
+template bool bf16IndexerFwdThdLaunchFits<Bf16IndexerFwdThd>(int, int, int);
+template bool bf16IndexerFwdThdLaunchFits<Bf16IndexerFwdThdTiled>(int, int, int);
+template bool bf16IndexerFwdThdLaunchFits<Bf16IndexerFwdThdMultiQuery>(int, int, int);
+template bool bf16IndexerFwdThdLaunchFits<Bf16IndexerFwdThdTransposed>(int, int, int);
+
 template class Bf16IndexerFwdThdBase<Bf16IndexerFwdThd>;
 template class Bf16IndexerFwdThdBase<Bf16IndexerFwdThdTiled>;
 template class Bf16IndexerFwdThdBase<Bf16IndexerFwdThdMultiQuery>;

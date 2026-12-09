@@ -12,12 +12,15 @@ if(NOT CMAKE_BUILD_TYPE)
       Release
       CACHE STRING "Build type" FORCE)
 endif()
-set(CMAKE_CXX_STANDARD 17)
+# Torch 2.14 headers require C++20.
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# DTK's clang ships no clang-scan-deps for C++20 module scanning.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 find_package(das-train-ops CONFIG REQUIRED)
-find_package(pybind11 CONFIG REQUIRED)
+find_package(pybind11 3.0 CONFIG REQUIRED)
 find_package(Torch CONFIG REQUIRED)
 
 # TorchConfig on HCU declares no torch_python target.

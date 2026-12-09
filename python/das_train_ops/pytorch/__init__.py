@@ -20,4 +20,6 @@ else:
         "add the loading rule for this platform in das_train_ops/pytorch/__init__.py"
     )
 
-from .comm_gemm_overlap import AGDispatchGroupGemm, GroupGemmCombineRS
+from .das_train_ops_torch import TensorLayout
+from .das_train_ops_torch import AGDispatchGroupGemm, GroupGemmCombineRS, A2ADispatchGroupGemm, GroupGemmCombineRSA2A
+

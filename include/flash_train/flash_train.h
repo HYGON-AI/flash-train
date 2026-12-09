@@ -48,6 +48,525 @@ FTRAIN_API FTrainStatus ftrainGemm(FTrainStorageView a, FTrainStorageView b, FTr
                                    FTrainStorageView alpha, FTrainStorageView beta, FTrainNumericType compute_type,
                                    void* workspace, uint64_t workspace_bytes, FTrainStream stream);
 
+
+typedef struct FTrainCollectiveContextStruct* FTrainCollectiveContext;
+typedef struct FTrainAGGroupGemmStruct* FTrainAGGroupGemm;
+typedef struct FTrainMoEReduceRSStruct* FTrainMoEReduceRS;
+typedef struct { uint64_t opaque; } FTrainAGGroupGemmOpId;
+typedef struct { uint64_t opaque; } FTrainMoEReduceRSOpId;
+
+typedef FTrainStatus (*FTrainByteAllGather)(void* user_data, const void* send, void* receive, uint64_t bytes);
+
+typedef struct {
+    FTrainStorageView storage;
+    const void* identity;
+    uint64_t version;
+} FTrainMoeTensor;
+
+typedef struct {
+    int32_t m_dim;
+    int32_t capacity_m;
+    int32_t n_dim;
+    int32_t k_dim;
+    int32_t num_experts;
+    int32_t topk;
+    const int64_t* rank_m_sizes;
+    uint32_t num_rank_m_sizes;
+    const char* route;
+} FTrainAGGroupGemmConfig;
+
+typedef struct {
+    int32_t m_dim;
+    int32_t capacity_m;
+    int32_t n_dim;
+    int32_t k_dim;
+    int32_t num_experts;
+    int32_t topk;
+    const int64_t* rank_m_sizes;
+    uint32_t num_rank_m_sizes;
+    const char* route;
+    int32_t n_chunks;
+} FTrainMoEReduceRSConfig;
+
+FTRAIN_API FTrainStatus ftrainMoeIsAvailable(bool* available);
+
+FTRAIN_API FTrainStatus ftrainCollectiveContextCreate(FTrainCollectiveContext* context, int32_t rank,
+                                                      int32_t world_size, FTrainDeviceId device,
+                                                      FTrainByteAllGather allgather, void* user_data);
+FTRAIN_API FTrainStatus ftrainCollectiveContextDestroy(FTrainCollectiveContext context);
+
+FTRAIN_API FTrainStatus ftrainAGGroupGemmConfigInit(FTrainAGGroupGemmConfig* config);
+FTRAIN_API FTrainStatus ftrainAGGroupGemmCreate(FTrainAGGroupGemm* operation, FTrainCollectiveContext context,
+                                               const FTrainAGGroupGemmConfig* config, FTrainStream stream);
+FTRAIN_API FTrainStatus ftrainAGGroupGemmExecute(FTrainAGGroupGemm operation, FTrainMoeTensor input,
+                                                FTrainMoeTensor weight, FTrainMoeTensor routing,
+                                                FTrainMoeTensor output, FTrainStream stream);
+FTRAIN_API FTrainStatus ftrainAGGroupGemmSetRankMSizes(FTrainAGGroupGemm operation, int32_t m_dim,
+                                                      const int64_t* rank_m_sizes, uint32_t num_rank_m_sizes);
+FTRAIN_API FTrainStatus ftrainAGGroupGemmSynchronize(FTrainAGGroupGemm operation);
+FTRAIN_API FTrainStatus ftrainAGGroupGemmDestroy(FTrainAGGroupGemm operation);
+
+FTRAIN_API FTrainStatus ftrainMoEReduceRSConfigInit(FTrainMoEReduceRSConfig* config);
+FTRAIN_API FTrainStatus ftrainMoEReduceRSCreate(FTrainMoEReduceRS* operation, FTrainCollectiveContext context,
+                                               const FTrainMoEReduceRSConfig* config, FTrainStream stream);
+FTRAIN_API FTrainStatus ftrainMoEReduceRSExecute(FTrainMoEReduceRS operation, FTrainMoeTensor input,
+                                                FTrainMoeTensor weight, FTrainMoeTensor routing,
+                                                FTrainMoeTensor expert_weight, FTrainMoeTensor output,
+                                                FTrainStream stream);
+FTRAIN_API FTrainStatus ftrainMoEReduceRSSetRankMSizes(FTrainMoEReduceRS operation, int32_t m_dim,
+                                                      const int64_t* rank_m_sizes, uint32_t num_rank_m_sizes);
+FTRAIN_API FTrainStatus ftrainMoEReduceRSSynchronize(FTrainMoEReduceRS operation);
+FTRAIN_API FTrainStatus ftrainMoEReduceRSDestroy(FTrainMoEReduceRS operation);
+
+FTRAIN_API FTrainStatus ftrainPatternAddAGGroupGemm(FTrainPattern pattern, FTrainAGGroupGemmOpId* op,
+                                                   FTrainTensorId input, FTrainTensorId weight,
+                                                   FTrainTensorId routing, FTrainTensorId output);
+FTRAIN_API FTrainStatus ftrainArgsSetAGGroupGemm(FTrainArgs args, FTrainAGGroupGemmOpId op,
+                                                FTrainAGGroupGemm operation, uint64_t weight_version,
+                                                uint64_t routing_version);
+FTRAIN_API FTrainStatus ftrainPatternAddMoEReduceRS(FTrainPattern pattern, FTrainMoEReduceRSOpId* op,
+                                                   FTrainTensorId input, FTrainTensorId weight,
+                                                   FTrainTensorId routing, FTrainTensorId expert_weight,
+                                                   FTrainTensorId output);
+FTRAIN_API FTrainStatus ftrainArgsSetMoEReduceRS(FTrainArgs args, FTrainMoEReduceRSOpId op,
+                                                FTrainMoEReduceRS operation, uint64_t weight_version,
+                                                uint64_t routing_version);
+
+/** Execute IndexerFwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddIndexerFwd/ftrainArgsSetIndexerFwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainIndexerFwd(FTrainStorageView q, FTrainStorageView k, FTrainStorageView w,
+                                         FTrainStorageView scores, FTrainStorageView ratio, FTrainStorageView sm_scale,
+                                         FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes,
+                                         FTrainStream stream);
+
+/** Execute IndexerFwdThd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddIndexerFwdThd/ftrainArgsSetIndexerFwdThd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainIndexerFwdThd(FTrainStorageView q, FTrainStorageView k, FTrainStorageView w,
+                                            FTrainStorageView cu_seqlens_q, FTrainStorageView cu_seqlens_kv,
+                                            FTrainStorageView q_causal_offsets, FTrainStorageView scores,
+                                            FTrainStorageView ratio, FTrainStorageView sm_scale,
+                                            FTrainStorageView max_seqlen_kv, FTrainNumericType compute_type,
+                                            void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute DenseIndexerScore through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddDenseIndexerScore/ftrainArgsSetDenseIndexerScore.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainDenseIndexerScore(FTrainStorageView q, FTrainStorageView k, FTrainStorageView w,
+                                                FTrainStorageView out, FTrainStorageView denom, FTrainStorageView ratio,
+                                                FTrainStorageView sm_scale, FTrainNumericType compute_type,
+                                                void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute DenseIndexerScoreThd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddDenseIndexerScoreThd/ftrainArgsSetDenseIndexerScoreThd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainDenseIndexerScoreThd(FTrainStorageView q, FTrainStorageView k, FTrainStorageView w,
+                                                   FTrainStorageView cu_seqlens_q, FTrainStorageView cu_seqlens_kv,
+                                                   FTrainStorageView q_causal_offsets, FTrainStorageView out,
+                                                   FTrainStorageView denom, FTrainStorageView ratio,
+                                                   FTrainStorageView sm_scale, FTrainStorageView max_seqlen_kv,
+                                                   FTrainNumericType compute_type, void* workspace,
+                                                   uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute DenseAttnScore through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddDenseAttnScore/ftrainArgsSetDenseAttnScore.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainDenseAttnScore(FTrainStorageView q, FTrainStorageView k, FTrainStorageView lse,
+                                             FTrainStorageView out, FTrainStorageView denom, FTrainStorageView ratio,
+                                             FTrainStorageView softmax_scale, FTrainNumericType compute_type,
+                                             void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute DenseAttnScoreThd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddDenseAttnScoreThd/ftrainArgsSetDenseAttnScoreThd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainDenseAttnScoreThd(FTrainStorageView q, FTrainStorageView k, FTrainStorageView lse,
+                                                FTrainStorageView cu_seqlens_q, FTrainStorageView cu_seqlens_kv,
+                                                FTrainStorageView q_causal_offsets, FTrainStorageView out,
+                                                FTrainStorageView denom, FTrainStorageView ratio,
+                                                FTrainStorageView softmax_scale, FTrainStorageView max_seqlen_kv,
+                                                FTrainNumericType compute_type, void* workspace,
+                                                uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute SparseIndexerPredict through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddSparseIndexerPredict/ftrainArgsSetSparseIndexerPredict.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainSparseIndexerPredict(FTrainStorageView q, FTrainStorageView k, FTrainStorageView w,
+                                                   FTrainStorageView topk_indices, FTrainStorageView predict,
+                                                   FTrainStorageView sm_scale, FTrainStorageView topk_indices_global,
+                                                   FTrainNumericType compute_type, void* workspace,
+                                                   uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute SparseAttnTarget through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddSparseAttnTarget/ftrainArgsSetSparseAttnTarget.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainSparseAttnTarget(FTrainStorageView q, FTrainStorageView k, FTrainStorageView lse,
+                                               FTrainStorageView topk_indices, FTrainStorageView target,
+                                               FTrainStorageView softmax_scale, FTrainStorageView topk_indices_global,
+                                               FTrainNumericType compute_type, void* workspace,
+                                               uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute SparseAttnFwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddSparseAttnFwd/ftrainArgsSetSparseAttnFwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainSparseAttnFwd(FTrainStorageView q, FTrainStorageView kv, FTrainStorageView attn_sink,
+                                            FTrainStorageView topk_indices, FTrainStorageView topk_length,
+                                            FTrainStorageView out, FTrainStorageView lse,
+                                            FTrainStorageView softmax_scale, FTrainNumericType compute_type,
+                                            void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute SparseAttnFwdIndexer through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddSparseAttnFwdIndexer/ftrainArgsSetSparseAttnFwdIndexer.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainSparseAttnFwdIndexer(FTrainStorageView q, FTrainStorageView kv,
+                                                   FTrainStorageView attn_sink, FTrainStorageView topk_indices,
+                                                   FTrainStorageView topk_length, FTrainStorageView out,
+                                                   FTrainStorageView max_logits, FTrainStorageView lse,
+                                                   FTrainStorageView lse_indexer, FTrainStorageView softmax_scale,
+                                                   FTrainStorageView indexer_topk, FTrainNumericType compute_type,
+                                                   void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute SparseAttnBwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddSparseAttnBwd/ftrainArgsSetSparseAttnBwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainSparseAttnBwd(FTrainStorageView q, FTrainStorageView kv, FTrainStorageView out,
+                                            FTrainStorageView dout, FTrainStorageView lse, FTrainStorageView attn_sink,
+                                            FTrainStorageView topk_indices, FTrainStorageView topk_length,
+                                            FTrainStorageView dq, FTrainStorageView dkv, FTrainStorageView dsink,
+                                            FTrainStorageView softmax_scale, FTrainNumericType compute_type,
+                                            void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute IndexerBwdSparse through the staged selection/cache path.
+ * BF16 accepts an FP32 grad_loss scalar in host or device memory. Other
+ * implementations require host grad_loss; device values are read on the stream.
+ * Ports have the same contract as ftrainPatternAddIndexerBwdSparse/ftrainArgsSetIndexerBwdSparse.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainIndexerBwdSparse(FTrainStorageView index_q, FTrainStorageView weights,
+                                               FTrainStorageView index_k, FTrainStorageView attn_score,
+                                               FTrainStorageView index_score, FTrainStorageView topk_indices,
+                                               FTrainStorageView grad_attn_score, FTrainStorageView dq,
+                                               FTrainStorageView dw, FTrainStorageView dk, FTrainStorageView sm_scale,
+                                               FTrainStorageView loss_coeff, FTrainStorageView grad_loss,
+                                               FTrainStorageView topk_indices_global, FTrainNumericType compute_type,
+                                               void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute IndexerBwdDense through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddIndexerBwdDense/ftrainArgsSetIndexerBwdDense.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainIndexerBwdDense(
+    FTrainStorageView index_q, FTrainStorageView weights, FTrainStorageView index_k, FTrainStorageView attn_score,
+    FTrainStorageView attn_l1norm, FTrainStorageView index_score, FTrainStorageView index_lse,
+    FTrainStorageView grad_index_score, FTrainStorageView dq, FTrainStorageView dw, FTrainStorageView dk,
+    FTrainStorageView sm_scale, FTrainStorageView loss_coeff, FTrainStorageView grad_loss, FTrainStorageView ratio,
+    FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute IndexerBwdDenseThd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddIndexerBwdDenseThd/ftrainArgsSetIndexerBwdDenseThd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainIndexerBwdDenseThd(
+    FTrainStorageView index_q, FTrainStorageView weights, FTrainStorageView index_k, FTrainStorageView attn_score,
+    FTrainStorageView attn_l1norm, FTrainStorageView index_score, FTrainStorageView index_lse,
+    FTrainStorageView cu_seqlens_q, FTrainStorageView cu_seqlens_k, FTrainStorageView q_causal_offsets,
+    FTrainStorageView grad_index_score, FTrainStorageView dq, FTrainStorageView dw, FTrainStorageView dk,
+    FTrainStorageView sm_scale, FTrainStorageView loss_coeff, FTrainStorageView grad_loss, FTrainStorageView ratio,
+    FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute IndexerTopK through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddIndexerTopK/ftrainArgsSetIndexerTopK.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainIndexerTopK(FTrainStorageView input_values, FTrainStorageView seq_lens,
+                                          FTrainStorageView out_indices, FTrainStorageView out_values,
+                                          FTrainStorageView top_k, FTrainStorageView next_n,
+                                          FTrainStorageView order_values, void* workspace, uint64_t workspace_bytes,
+                                          FTrainStream stream);
+
+/** Execute IndexerTopKThd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddIndexerTopKThd/ftrainArgsSetIndexerTopKThd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainIndexerTopKThd(FTrainStorageView input_values, FTrainStorageView cu_seqlens_q,
+                                             FTrainStorageView cu_seqlens_kv, FTrainStorageView q_causal_offsets,
+                                             FTrainStorageView out_indices, FTrainStorageView out_values,
+                                             FTrainStorageView ratio, FTrainStorageView top_k,
+                                             FTrainStorageView order_values, void* workspace, uint64_t workspace_bytes,
+                                             FTrainStream stream);
+
+/** Execute ftrainPatternAddThdCompressorCompactFwd's port contract on stream.
+ * The four THD layout convenience calls require no caller workspace. Host
+ * scalar views are read during the call; keep device buffers valid until
+ * stream completion. Returns INVALID_ARGUMENT for inconsistent ports,
+ * OVERFLOW if a view's byte size exceeds INT64_MAX, UNSUPPORTED for a
+ * storage type outside UINT8, BF16, FP16, INT32, FP32 and INT64 or when
+ * no implementation applies, and SUCCESS on successful submission.
+ */
+FTRAIN_API FTrainStatus ftrainThdCompressorCompactFwd(
+    FTrainStorageView hidden, FTrainStorageView halo, FTrainStorageView cu_seqlens, FTrainStorageView compact,
+    FTrainStorageView group_ids, FTrainStorageView positions, FTrainStorageView local_cu,
+    FTrainStorageView local_cu_comp, FTrainStorageView global_cu_comp, FTrainStorageView global_start,
+    FTrainStorageView ratio, FTrainStorageView compressor_halo, FTrainStream stream);
+
+/** Execute the port contract of ftrainPatternAddThdCompressorCompactBwd.
+ * Lifetime, workspace and statuses follow ftrainThdCompressorCompactFwd.
+ */
+FTRAIN_API FTrainStatus ftrainThdCompressorCompactBwd(
+    FTrainStorageView grad_compact, FTrainStorageView cu_seqlens, FTrainStorageView grad_hidden,
+    FTrainStorageView grad_halo, FTrainStorageView global_start, FTrainStorageView ratio,
+    FTrainStorageView compressor_halo, FTrainStream stream);
+
+/** Execute the port contract of ftrainPatternAddThdCompressorRankRow.
+ * Lifetime, workspace and statuses follow ftrainThdCompressorCompactFwd.
+ */
+FTRAIN_API FTrainStatus ftrainThdCompressorRankRow(
+    FTrainStorageView cu_seqlens, FTrainStorageView cu_seqlens_comp, FTrainStorageView rank_rows,
+    FTrainStorageView local_rows, FTrainStorageView cp_size, FTrainStorageView ratio,
+    FTrainStorageView compressor_halo, FTrainStorageView capacity, FTrainStream stream);
+
+/** Execute the port contract of ftrainPatternAddThdAttentionIndices.
+ * Lifetime, workspace and statuses follow ftrainThdCompressorCompactFwd.
+ */
+FTRAIN_API FTrainStatus ftrainThdAttentionIndices(
+    FTrainStorageView cu_seqlens, FTrainStorageView cu_unpadded, FTrainStorageView cu_compressed,
+    FTrainStorageView compressed_topk, FTrainStorageView seq_to_rank_row, FTrainStorageView indices,
+    FTrainStorageView topk_length, FTrainStorageView physical_rows, FTrainStorageView padding_mask,
+    FTrainStorageView window_indices, FTrainStorageView global_start, FTrainStorageView window_halo,
+    FTrainStorageView window_size, FTrainStorageView ratio, FTrainStorageView compressed_width,
+    FTrainStorageView sequence_major_rows, FTrainStorageView compressed_rows, FTrainStorageView compressed_base,
+    FTrainStorageView for_indexer_loss, FTrainStorageView compressed_is_sequence_major,
+    FTrainStorageView compressed_topk_is_physical, FTrainStorageView mask_padding_rows, FTrainStream stream);
+
+/** Execute Compactify through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddCompactify/ftrainArgsSetCompactify.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainCompactify(FTrainStorageView indices, FTrainStorageView output,
+                                         FTrainStorageView topk_length, void* workspace, uint64_t workspace_bytes,
+                                         FTrainStream stream);
+
+/** Execute CSACompressorFwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddCSACompressorFwd/ftrainArgsSetCSACompressorFwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainCSACompressorFwd(FTrainStorageView kv, FTrainStorageView score, FTrainStorageView ape,
+                                               FTrainStorageView cu_seqlens, FTrainStorageView cu_seqlens_comp,
+                                               FTrainStorageView compressed, FTrainStorageView ratio,
+                                               FTrainStorageView head_dim, FTrainStorageView coff,
+                                               FTrainStorageView total_comp, FTrainNumericType compute_type,
+                                               void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute CSACompressorBwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddCSACompressorBwd/ftrainArgsSetCSACompressorBwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainCSACompressorBwd(FTrainStorageView kv, FTrainStorageView score, FTrainStorageView ape,
+                                               FTrainStorageView cu_seqlens, FTrainStorageView cu_seqlens_comp,
+                                               FTrainStorageView grad_compressed, FTrainStorageView grad_kv,
+                                               FTrainStorageView grad_score, FTrainStorageView grad_ape,
+                                               FTrainStorageView ratio, FTrainStorageView head_dim,
+                                               FTrainStorageView coff, FTrainNumericType compute_type, void* workspace,
+                                               uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute SinkhornFwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddSinkhornFwd/ftrainArgsSetSinkhornFwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainSinkhornFwd(FTrainStorageView logits, FTrainStorageView output, FTrainStorageView m_init,
+                                          FTrainStorageView num_iterations, FTrainStorageView eps,
+                                          FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes,
+                                          FTrainStream stream);
+
+/** Execute SinkhornBwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddSinkhornBwd/ftrainArgsSetSinkhornBwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainSinkhornBwd(FTrainStorageView grad_output, FTrainStorageView m_init,
+                                          FTrainStorageView grad_logits, FTrainStorageView num_iterations,
+                                          FTrainStorageView eps, FTrainNumericType compute_type, void* workspace,
+                                          uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute HAggregateFwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddHAggregateFwd/ftrainArgsSetHAggregateFwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainHAggregateFwd(FTrainStorageView x, FTrainStorageView h_pre, FTrainStorageView aggregated,
+                                            FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes,
+                                            FTrainStream stream);
+
+/** Execute HAggregateBwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddHAggregateBwd/ftrainArgsSetHAggregateBwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainHAggregateBwd(FTrainStorageView grad_aggregated, FTrainStorageView x,
+                                            FTrainStorageView h_pre, FTrainStorageView grad_x,
+                                            FTrainStorageView grad_h_pre, FTrainNumericType compute_type,
+                                            void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute HPostBdaFwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddHPostBdaFwd/ftrainArgsSetHPostBdaFwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainHPostBdaFwd(FTrainStorageView h_res, FTrainStorageView residual, FTrainStorageView h_post,
+                                          FTrainStorageView x, FTrainStorageView bias, FTrainStorageView output,
+                                          FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes,
+                                          FTrainStream stream);
+
+/** Execute HPostBdaBwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddHPostBdaBwd/ftrainArgsSetHPostBdaBwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainHPostBdaBwd(FTrainStorageView grad_output, FTrainStorageView residual,
+                                          FTrainStorageView x, FTrainStorageView bias, FTrainStorageView h_res,
+                                          FTrainStorageView h_post, FTrainStorageView grad_residual,
+                                          FTrainStorageView grad_x, FTrainStorageView grad_h_res,
+                                          FTrainStorageView grad_h_post, FTrainStorageView grad_bias,
+                                          FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes,
+                                          FTrainStream stream);
+
+/** Execute ProjRmsFwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddProjRmsFwd/ftrainArgsSetProjRmsFwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainProjRmsFwd(FTrainStorageView x, FTrainStorageView weight, FTrainStorageView proj,
+                                         FTrainStorageView r, FTrainStorageView eps, FTrainNumericType compute_type,
+                                         void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute ProjRmsBwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddProjRmsBwd/ftrainArgsSetProjRmsBwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainProjRmsBwd(FTrainStorageView grad_proj, FTrainStorageView grad_r, FTrainStorageView x,
+                                         FTrainStorageView weight, FTrainStorageView r, FTrainStorageView grad_x,
+                                         FTrainStorageView grad_weight, FTrainStorageView eps,
+                                         FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes,
+                                         FTrainStream stream);
+
+/** Execute ProjRmsComputeHFwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddProjRmsComputeHFwd/ftrainArgsSetProjRmsComputeHFwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainProjRmsComputeHFwd(FTrainStorageView x, FTrainStorageView weight,
+                                                 FTrainStorageView alpha_pre, FTrainStorageView alpha_post,
+                                                 FTrainStorageView alpha_res, FTrainStorageView bias,
+                                                 FTrainStorageView h_pre, FTrainStorageView h_post,
+                                                 FTrainStorageView h_res, FTrainStorageView r, FTrainStorageView proj,
+                                                 FTrainStorageView n, FTrainStorageView eps,
+                                                 FTrainStorageView compute_h_eps, FTrainNumericType compute_type,
+                                                 void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** Execute ProjRmsComputeHBwd through the staged selection/cache path.
+ * Ports have the same contract as ftrainPatternAddProjRmsComputeHBwd/ftrainArgsSetProjRmsComputeHBwd.
+ * Workspace and tensor memory must remain valid until stream completion.
+ * Returns INVALID_ARGUMENT for malformed ports or insufficient workspace,
+ * UNSUPPORTED if no implementation applies, otherwise the execution status.
+ */
+FTRAIN_API FTrainStatus ftrainProjRmsComputeHBwd(
+    FTrainStorageView grad_h_pre, FTrainStorageView grad_h_post, FTrainStorageView grad_h_res, FTrainStorageView grad_r,
+    FTrainStorageView h_pre, FTrainStorageView h_post, FTrainStorageView proj, FTrainStorageView r_ch,
+    FTrainStorageView x, FTrainStorageView weight, FTrainStorageView alpha_pre, FTrainStorageView alpha_post,
+    FTrainStorageView alpha_res, FTrainStorageView grad_x, FTrainStorageView grad_weight, FTrainStorageView grad_alpha,
+    FTrainStorageView grad_bias, FTrainStorageView n, FTrainStorageView eps, FTrainStorageView compute_h_eps,
+    FTrainNumericType compute_type, void* workspace, uint64_t workspace_bytes, FTrainStream stream);
+
+/** GDN forward. State views are [B,HV,K,V] fp32 when present, or rank-four
+ * zero-element views when absent: any single dimension being zero is
+ * sufficient to signal absence (the total element count is what is checked),
+ * so the other three dimensions of an absent view carry no meaning and are
+ * never read or validated -- callers may put any values there. No primitive
+ * is registered in this skeleton; structurally valid arguments return
+ * FTRAIN_STATUS_UNSUPPORTED. */
+FTRAIN_API FTrainStatus ftrainGdnForward(FTrainStorageView q, FTrainStorageView k, FTrainStorageView v,
+                                        FTrainStorageView g, FTrainStorageView beta, FTrainStorageView h0,
+                                        FTrainStorageView out, FTrainStorageView ht, float scale, void* workspace,
+                                        uint64_t workspace_bytes, FTrainStream stream);
+/** GDN backward. h0, dht and dh0 follow the same external state layout. */
+FTRAIN_API FTrainStatus ftrainGdnBackward(FTrainStorageView q, FTrainStorageView k, FTrainStorageView v,
+                                         FTrainStorageView g, FTrainStorageView beta, FTrainStorageView do_,
+                                         FTrainStorageView h0, FTrainStorageView dht, FTrainStorageView dq,
+                                         FTrainStorageView dk, FTrainStorageView dv, FTrainStorageView dg,
+                                         FTrainStorageView dbeta, FTrainStorageView dh0, float scale, void* workspace,
+                                         uint64_t workspace_bytes, FTrainStream stream);
+/** GDN2 forward, without state ports. The public chunk length is fixed to 64. */
+FTRAIN_API FTrainStatus ftrainGdn2Forward(FTrainStorageView q, FTrainStorageView k, FTrainStorageView v,
+                                         FTrainStorageView g, FTrainStorageView b, FTrainStorageView w,
+                                         FTrainStorageView out, float scale, void* workspace,
+                                         uint64_t workspace_bytes, FTrainStream stream);
+/** GDN2 backward, without state ports. The public chunk length is fixed to 64. */
+FTRAIN_API FTrainStatus ftrainGdn2Backward(FTrainStorageView q, FTrainStorageView k, FTrainStorageView v,
+                                          FTrainStorageView g, FTrainStorageView b, FTrainStorageView w,
+                                          FTrainStorageView do_, FTrainStorageView dq, FTrainStorageView dk,
+                                          FTrainStorageView dv, FTrainStorageView dg, FTrainStorageView db,
+                                          FTrainStorageView dw, float scale, void* workspace,
+                                          uint64_t workspace_bytes, FTrainStream stream);
 /**
  * @brief The Tensor ports of one KDA forward call (see ftrainPatternAddKdaForward).
  *

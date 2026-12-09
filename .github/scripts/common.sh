@@ -12,18 +12,34 @@ export PIP_DEFAULT_TIMEOUT=600 PIP_RETRIES=10 PIP_RESUME_RETRIES=10
 export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VER}/+simple/"
 export PIP_TRUSTED_HOST
 PIP_TRUSTED_HOST=$("$PYTHON" -c 'import os,urllib.parse; print(urllib.parse.urlparse(os.environ["PYPI_URL"]).hostname)')
+# Give Torch's LoadHIP.cmake explicit targets on the CPU-only runner.
+# Match FTRAIN_HYGON_HIP_ARCHS in the project's CMakeLists.txt.
 case "$DTK_VER" in
-  2604) export AICC_MAJOR_VERSION=1.0.0 ;;
-  2610) export AICC_MAJOR_VERSION=2.0.0 ;;
+  2610)
+    export AICC_MAJOR_VERSION=2.0.0
+    export PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH:-gfx936;gfx938}"
+    ;;
   2704)
     # The installer selects the AICC version for DTK 27.04.
     export AICC_MAJOR_VERSION=''
-    # Match the compiler selected by the DTK 27.04 Torch CMake package.
-    export FTRAIN_HIP_COMPILER="${FTRAIN_HIP_COMPILER:-$DTK_ROOT/llvm/bin/dcc}"
     # Include gfx946 alongside the existing targets for Torch and flash-train.
     export FTRAIN_HYGON_HIP_ARCHS="${FTRAIN_HYGON_HIP_ARCHS:-${PYTORCH_ROCM_ARCH:-gfx936;gfx938;gfx946}}"
     export PYTORCH_ROCM_ARCH="$FTRAIN_HYGON_HIP_ARCHS"
     ;;
   *) echo "Unsupported DTK: $DTK_VER" >&2; exit 1 ;;
 esac
+# Torch's LoadHIP.cmake re-enables HIP with ${HIP_CLANG_PATH}/dcc, and a
+# CMAKE_HIP_COMPILER that differs from it makes CMake discard the cache:
+# give both the same dcc wrapper around aicc. aicc reads HIP_CLANG_PATH
+# to locate clang++, so the variable is not exported here:
+# _build_hcu_wheel.sh hands it to the CMake configure alone, and the
+# wrapper drops it.
+aicc_exe="${FTRAIN_AICC:-$(command -v aicc || echo "$DTK_ROOT/bin/aicc")}"
+aicc_dcc_dir="${RUNNER_TEMP:?}/flash-train-aicc-dcc-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
+mkdir -p "$aicc_dcc_dir"
+printf '#!/bin/sh\nexec env -u HIP_CLANG_PATH "%s" "$@"\n' "$aicc_exe" > "$aicc_dcc_dir/dcc"
+chmod +x "$aicc_dcc_dir/dcc"
+ln -sf "$aicc_dcc_dir/dcc" "$aicc_dcc_dir/clang++"
+export FTRAIN_HIP_CLANG_PATH="$aicc_dcc_dir"
+export FTRAIN_HIP_COMPILER="$aicc_dcc_dir/dcc"
 mkdir -p "$CI_WORK_DIR" "$WHEEL_OUTPUT"

@@ -23,10 +23,17 @@ Flash Train（`flash-train`）是 HCU 上的新算子首发库：新 SOTA 模型
 |---|---|---|---|---|
 | GEMM（FP32） | — | 链路验证样例 | — | gfx938 |
 | KDA（Kimi Delta Attention，BF16，K=V=128，前向+反向，变长） | Kimi K3 | 可用 | ×216–327（前向+反向，T=4K–32K） | gfx936 |
+| [DSA（稀疏注意力、索引器、Top-K、CSA 与 THD 布局）](docs/usage.md#计算-dsa-deepseek-sparse-attention) | DeepSeek V4-Flash | 可用 | ×91.53（CSA + DSA 训练组合，BF16，4096 token，64 头，Top-512 + 窗口 128） | gfx936 |
+| [mHC（Sinkhorn、流聚合、残差更新与投影归一化，前向+反向）](docs/usage.md#计算-mhc-manifold-constrained-hyper-connections) | DeepSeek V4-Flash | 可用 | ×8.96（mHC 训练组合，BF16 激活 / FP32 权重，4096 token × 4 路 × 4096 隐藏维） | gfx936 |
+
+DSA 和 mHC 的数字来自同形状的前向、反向组合与 PyTorch 组合对比。 [计时范围、硬件与复现方法](docs/usage.md#复现-dsa--mhc-组合基准)
 
 HIP 实现可源码构建到全系列 HCU，本表只列出已完成正确性验证与性能调优的卡型。
 
 GEMM（FP32）当前用作接入层、选择引擎、缓存与 Plan 复用的全链路验证样例，正式算子落地后将让出示例位置并逐步退出。
+
+MoE 通信融合算子的原生源码接入、持久化 C API 与多卡验证方式见 [MoE 接入说明](docs/moe.md)。
+运行时、HIP 内核和汇编随本仓库构建，汇编代码对象嵌入库中，不依赖独立 `.co` 文件、外部算子包或 Torch；八卡性能 A/B 方法见接入说明。
 
 ## 性能
 

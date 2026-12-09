@@ -10,6 +10,12 @@ on:
       dtk_version:
         required: true
         type: string
+      artifact_pattern:
+        type: string
+        default: ''
+      artifact_suffix:
+        type: string
+        default: ''
     secrets:
       PYPI_PASSWORD:
         required: true
@@ -31,16 +37,29 @@ jobs:
       PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
       DTK_VER: ${{ inputs.dtk_ver }}
     steps:
+    - name: Mask internal endpoints
+      env:
+        HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+      run: |
+        for val in "${HARBOR_SITE:-}" "${PYPI_URL:-}" "${RESOURCE_SERVER_URL:-}" "${AICC_INSTALLER_URL:-}"; do
+          [[ -n "$val" ]] || continue
+          echo "::add-mask::$val"
+          host="${val#*://}"
+          host="${host%%/*}"
+          [[ -n "$host" ]] && echo "::add-mask::$host"
+          host_only="${host%%:*}"
+          [[ -n "$host_only" ]] && echo "::add-mask::$host_only"
+        done
     - name: Checkout integrated source
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         ref: ${{ github.sha }}
         fetch-depth: 0
         persist-credentials: false
     - name: Download repaired wheels
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
-        pattern: wheel-dtk${{ inputs.dtk_ver }}-*
+        pattern: ${{ inputs.artifact_pattern || format('wheel-dtk{0}-*', inputs.dtk_ver) }}
         path: output
         merge-multiple: true
     - name: Verify and publish nightly wheels
@@ -48,9 +67,9 @@ jobs:
         GITHUB_TOKEN: ${{ github.token }}
       run: bash .github/scripts/publish.sh
     - name: Upload published wheels
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: published-dtk${{ inputs.dtk_ver }}
+        name: published-dtk${{ inputs.dtk_ver }}${{ inputs.artifact_suffix }}
         path: publish_wheels/dtk${{ inputs.dtk_ver }}/*.whl
         if-no-files-found: error
         retention-days: 30

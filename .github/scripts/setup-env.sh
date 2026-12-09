@@ -20,7 +20,8 @@ if [[ -n "${CI_REPRO_DIR:-}" && -f "$CI_REPRO_DIR/manifest.json" ]]; then
   # Resolve the nightly selector once. Save its exact URL/checksum before
   # installing so an installation failure still leaves useful metadata.
   mkdir -p "$CI_WORK_DIR/aicc" "$CI_REPRO_DIR"
-  bash "$CI_WORK_DIR/hcu_llvm_installer.sh" "${aicc_args[@]}" --dry-run | tee "$CI_REPRO_DIR/aicc-selection.txt"
+  bash "$CI_WORK_DIR/hcu_llvm_installer.sh" "${aicc_args[@]}" \
+    --dry-run | tee "$CI_REPRO_DIR/aicc-selection.txt"
   mapfile -t aicc_selection < <("$PYTHON" - "$CI_REPRO_DIR/aicc-selection.txt" <<'PY'
 from pathlib import Path
 import re

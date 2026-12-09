@@ -204,6 +204,7 @@ def kda(q, k, v, g, beta, a_log, dt_bias, lower_bound, *, cu_seqlens=None):
 
 - **TP**：KDA 的 head 按 TP 切分，每卡 H = 总 head 数 / TP（K3 为 96/TP），flash-train 不感知 TP，按传入的 H 计算。
 - **packed sequence**：传 `cu_seqlens_q` 即可，各序列互不影响，长度不必是 64 的倍数；`cu_seqlens = [0, T]`（只有一条序列）会自动走更快的 dense kernel。
+- **packed + `torch.compile`**：packed 每个 step 的 shape 都不同，Megatron 默认的 dynamo 缓存上限（8）会让超出之后每步重新编译（实测每步 25～300 s）。跑 packed 时把 `DYNAMO_CACHE_SIZE_LIMIT` 调大（例如 512）；注意它只抬高上限，新配置首轮的冷编译仍在，首轮应当作 warmup。
 - **全层重算**（`--recompute-granularity full`）：Megatron 用可重入 checkpoint，第一次前向在 no_grad 下运行，flash-train 不保存任何东西；重算前向按上面的表保存，只活到这一层的反向结束。
 - **确定性**：固定顺序归约、不用原子操作，同样的输入多次运行结果逐位相同；与 hip_kda 的独立版本也逐位一致。
 
@@ -212,6 +213,19 @@ def kda(q, k, v, g, beta, a_log, dt_bias, lower_bound, *, cu_seqlens=None):
 支持 FLA 的 **chunkwise CP**（`fla.ops.cp.build_cp_context` 造出的 `cp_context`），接口与 FLA 的 `chunk_kda` 完全一致，所以第 2 步换掉 import 之后，CP 的开关、`--context-parallel-size`、调用点全都不用再动。Megatron-LM-k3 的 `kda.py` 在 `cp_size_chunkwise > 1` 时自己构造 `cp_context` 并传进来。`cp_context=None` 走普通路径，所以同一个 wheel CP = 1 和 CP > 1 都能用。
 
 **算法**：每个 rank 先把自己这段序列总结成 `[M | S_loc]`（`S_loc` 是从零状态出发的末状态，`M` 是把值项置零、从单位矩阵出发得到的转移矩阵），`all_gather` 后在 fp32 下把前面各 rank 的总结复合成本 rank 的起始状态 `h0`，再从 `h0` 跑正常递推；反向镜像这一过程（`dh0 = Mᵀ dht + D`），梯度照常穿过 rank 边界。总结复用主调用的前处理，不重复做前处理。首 rank 只算 `S_loc`（它的 `M` 没人用），末 rank 不算总结；中间 rank 的 `S_loc` 和 `M` 在同一趟递推里算出（状态为 `K × (V + K)`）。CP2 没有中间 rank，`all_gather` 只传 `S_loc`。
+
+**packed 变长序列（contiguous 布局）**：一个 rank 上可以有多条本地序列，其中只有第一条可能接着前面的 rank、只有最后一条可能延续到后面的 rank，中间整条落在本 rank 内的序列自成一体、不参与通信。所以总结取最后一条本地序列，`h0` 只加到第一条上；反向镜像：`D` 取第一条，合成出的 `dht` 只加到最后一条。链长用 `cp_context` 的 `pre_num_ranks` / `post_num_ranks`，不再是 rank 序号本身。转移矩阵 `M` 只在「整个 rank 都落在同一条序列内部」时才算，此时本 rank 只有一条本地序列。
+
+**与定长输入的兼容**：`cu_seqlens` 为 `None` 或 `[0, T_local]`（每 rank 一条本地序列）时会被自动置成 `None`，走原来的 dense kernel 实例——和支持 packed 之前是同一条代码路径，输出与各项梯度逐位相同，也没有 varlen 的额外开销。所以用不用 packed 由 `cu_seqlens` 自己决定，不需要额外开关。非 contiguous（zigzag）布局显式抛 `NotImplementedError`，不静默回退。
+
+**CP 开销**（每 rank 16K token、H = 24，前向+反向，机器空闲时重复 3～4 次取中位数，格内离散度 < 1%）：
+
+| | gfx936 定长 | gfx936 packed | gfx938 定长 | gfx938 packed |
+|---|---|---|---|---|
+| CP2 | +1.96 ms (15.3%) | +1.09 ms (8.8%) | +1.42 ms (13.5%) | +1.24 ms (11.9%) |
+| CP4 | +2.47 ms (19.3%) | +1.39 ms (11.2%) | +1.87 ms (17.9%) | +1.52 ms (14.7%) |
+
+packed 的 CP 开销低于定长：总结递推的并行度从 H 提到 H × nseq、串行链缩到 1/nseq。packed kernel 本身与 dense 的差距在 2% 以内（无 CP 基线 12.50 vs 12.79 ms / 10.42 vs 10.48 ms），所以整个调用算下来 packed 不比定长慢。
 
 **gfx938 上的专门处理**（只在 gfx938 上启用；耗时为 nmz5 / BW1102、每 rank 16K token 的实测）：
 
@@ -223,7 +237,7 @@ def kda(q, k, v, g, beta, a_log, dt_bias, lower_bound, *, cu_seqlens=None):
 
 **限制**（都会显式抛异常，不会静默回退）：
 
-- 每个 rank 一条本地序列：CP 下的 `cu_seqlens` 只能是 `[0, T_local]`，即 **CP 暂不支持 packed 变长序列**；对应地 `micro_batch_size` 需为 1（Megatron 的 `kda.py` 自己也有这个检查）。
+- 只支持 contiguous 布局（Megatron-LM-k3 的 chunkwise 路径进 KDA 前已转成 contiguous），不支持 zigzag 布局。
 - 只支持 chunkwise CP，不支持 headwise CP（`cp_size_headwise > 1`）。
 - 要求 `K == V`（K3 是 128 = 128）。
 - `cp_context` 与 `initial_state` / `output_final_state=True` 不能同时用。
@@ -294,6 +308,458 @@ FTRAIN_KDA_DEV=1 KDA_G2_S4_HF=0 python3 bench.py
 | dq, dk, dv, dg, dbeta, da_log, ddt_bias | — | 输出 | dq/dk/dg 在调用期间兼作临时空间，不得与任何输入重叠 |
 
 可选端口都是“前向写了、反向就用；传空内存就重算”，结果逐位一致。执行是异步的：返回后，所有张量和 workspace 必须保持有效，直到流上的计算完成。
+
+---
+
+### 计算 DSA（DeepSeek Sparse Attention）
+
+`flash_train.torch.DSA` 提供索引选择、注意力、辅助损失、CSA 压缩和 THD 布局接口。下面按训练数据流列出调用。完整的前向和反向示例见[组合基准](#复现-dsa--mhc-组合基准)。
+
+| 阶段 | Python 入口 | 输入和返回值 |
+|---|---|---|
+| 压缩 KV | `DSA.csa_compressor_forward_wrapper`、`DSA.csa_compressor_backward_wrapper` | `kv`、`score` 是 BF16 `[T,coff*D]`，`ape` 是 FP32 `[ratio,coff*D]`。传入 token 和压缩组的 INT32 前缀。前向返回 `out[total_comp,D]`，反向返回 `gkv, gs, gape`。V4-Flash 的 ratio-4 CSA 对注意力和索引器分别压缩，重叠输入使用 `coff=2`。 |
+| 定长索引器与 Top-K | `DSA.indexer_forward_wrapper`、`DSA.indexer_top_k_wrapper` | Q `[B,Sq,H,D]`、K `[B,Sk,1,D]`、权重 `[B,Sq,H]`。将 `scores[B,Sq,Sk]` 展平为 `[B*Sq,Sk]` 交给 Top-K，另传每行可见键数。返回 INT32 索引和可选 FP32 分数。 |
+| 变长索引器与 Top-K | `DSA.indexer_forward_wrapper`、`DSA.indexer_top_k_thd_wrapper`、`indexer_top_k_thd_chunked` | Q `[Tq,H,D]`、K `[Tk,1,D]`、权重 `[Tq,H]`，传入 `cu_seqlens_q/kv`、`max_seqlen_kv` 及可选 `q_causal_offsets`。分块入口按 `max_score_bytes` 限制中间分数张量。 |
+| 压紧与普通注意力 | `DSA.compactify_wrapper`、`sparse_attn_forward`、`DSA.sparse_attention_backward_wrapper` | 将全局 INT32 索引的有效项压紧，随后把 `indices, topk_length` 传给前反向。Q 与 KV 使用连续的展平 token 维。前向返回 `out, lse`，反向用它们计算 `dq, dkv, d_sink`。 |
+| 稀疏辅助损失 | `sparse_attn_fwd_indexer`、`DSA.sparse_attn_target`、`DSA.sparse_indexer_predict`、`DSA.indexer_backward_sparse` | 索引器候选占最前面的 `indexer_topk` 列，空位用 `-1`，随后接滑窗索引。前向额外返回 `max_logits, lse_indexer`。用 `lse_indexer` 及压缩候选生成教师分布，索引器预测与之对齐。反向把教师缓冲区覆盖为分数梯度并返回 Q、权重和 K 的梯度。 |
+| 密集辅助损失 | `DSA.dense_indexer_score`、`DSA.dense_attn_score`、`DSA.dense_indexer_backward_wrapper` | 前两项返回 FP32 的 `out, denom`。反向使用教师分数及 L1 范数、索引器 logits 及 LSE。BSHD 也可以直接调用 `DSA.indexer_backward_dense`。反向会覆盖 logits 缓冲区。 |
+
+稀疏注意力使用 Q `[Tq,H,D]`、共享 KV `[Tk,D]` 或 `[Tk,1,D]`、FP32 sink `[H]` 和 INT32 候选 `[Tq,K]`。输出的 value 维为 512。已有候选索引时可独立调用普通注意力。
+
+```python
+import torch
+import flash_train.torch as ft
+
+# q/kv: BF16 device tensors. indices: int32, global KV row IDs, -1 for padding.
+args = dict(softmax_scale=q.size(-1) ** -0.5)
+packed = ft.DSA.compactify_wrapper(indices)
+out, lse = ft.sparse_attn_forward(
+    q, kv, sink, packed["indices"], topk_length=packed["topk_length"], **args,
+)
+grads = ft.DSA.sparse_attention_backward_wrapper(
+    q, kv, out, torch.ones_like(out), lse, sink, packed["indices"],
+    topk_length=packed["topk_length"], **args,
+)
+```
+
+#### 变长索引器与密集辅助损失
+
+下面沿用已经展平的 packed batch。前缀分别按查询和压缩 KV 做累计。对于从序列中间开始的 CP shard，`q_causal_offsets` 表示该段查询的全局起点在本序列内的偏移。这里的 `teacher_lse` 对应教师注意力的归一化区域，`dense_indexer_score` 的 `denom` 是索引器 LSE。
+
+```python
+from flash_train.torch import DSA
+
+# index_q: [Tq,Hi,Di]; index_k: [Tk,Di]; index_weights: [Tq,Hi].
+# teacher_q: [Tq,H,D]; teacher_k: [Tk,D]; teacher_lse: [Tq,H].
+# cu_q/cu_k: int32 device prefixes of the same number of sequences.
+meta = dict(cu_seqlens_q=cu_q, cu_seqlens_kv=cu_k, max_seqlen_kv=max_k,
+            q_causal_offsets=offsets, ratio=4)
+index_scale = index_q.size(-1) ** -0.5
+logits = DSA.indexer_forward_wrapper(
+    index_q, index_k[:, None], index_weights, sm_scale=index_scale, **meta,
+)["scores"]
+selected = DSA.indexer_top_k_thd_wrapper(
+    logits, cu_q, cu_k, 4, 512, q_causal_offsets=offsets,
+)
+index_stats = DSA.dense_indexer_score(
+    index_q, index_k[:, None], index_weights, sm_scale=index_scale, **meta,
+)
+teacher_stats = DSA.dense_attn_score(
+    teacher_q, teacher_k[:, None], teacher_lse,
+    sm_scale=teacher_q.size(-1) ** -0.5, **meta,
+)
+grad = DSA.dense_indexer_backward_wrapper(
+    index_q, index_weights, index_k, teacher_stats["out"], teacher_stats["denom"],
+    index_stats["out"].clone(), index_stats["denom"], sm_scale=index_scale,
+    grad_loss=1.0, **meta,
+)
+```
+
+`selected["indices"]` 是各序列内的压缩行号。交给 flat attention 前需映射为全局 KV 行号。密集反向把最后一次传入的 logits 缓冲区覆盖为梯度，上例用 `clone()` 保留原值。BF16 等实现接受当前设备上的 FP32 `grad_loss` 标量时，可不做 host 读回。
+
+#### THD context parallel 布局
+
+以下示例用一个 rank 演示形状。多 rank 时，`start` 是本 rank 连续 token 区间的全局起点，`halo` 是调用方从左邻居收集的行，`capacity` 是每 rank 的压缩组槽位数。使用 rank-major KV 时，从压紧结果取 `rank_map` 并传给注意力布局。前向的压紧数据支持 autograd，反向梯度沿原位置回到本地行与 halo。
+
+```python
+import torch
+from flash_train.torch import DSA
+
+T, ratio, cp_size = 128, 4, 1
+start, halo_rows, capacity = 0, 0, T // ratio
+cu = torch.tensor([0, T], dtype=torch.int32, device="cuda")
+hidden = torch.randn(T, 32, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+halo = hidden.new_empty((halo_rows, 32), requires_grad=True)
+compact, group_ids, positions, local_cu, local_comp, global_comp, rank_map = (
+    DSA.CompressorInputCompact.apply(hidden, halo, cu, start, ratio, halo_rows, capacity, cp_size)
+)
+picked = torch.arange(8, dtype=torch.int32, device="cuda").expand(T, 8).contiguous()
+indices, lengths, _, _ = DSA.build_attention_indices(
+    cu, start, T, halo_rows, 32, ratio, 8, picked, global_comp, rank_map,
+    compressed_rows=capacity,
+)
+compact.sum().backward()
+```
+
+普通模式返回 `indices, topk_length, None, q_padding_mask`。使用 `for_indexer_loss=True` 时，压缩候选列前置，返回物理压缩行号和空的 `topk_length`。传入未补齐的前缀 `cu_seqlens_unpadded` 可得到 padding mask。预分配路径见 `DSA.build_attention_indices(..., out=...)`，以及 `DSA.compressor_input_compact_fwd/bwd`、`DSA.compressor_rank_row`。四个家族各有 C API，连续设备缓冲区的 workspace 为 0。
+
+### 计算 mHC（Manifold-Constrained Hyper-Connections）
+
+Megatron 风格的训练链先从残差流生成映射，再做 Sinkhorn 和输入聚合。子层输出经 `h_post` 扩展并与 `h_res` 混合后的残差相加。以下调用会由 PyTorch autograd 执行对应反向。
+
+```python
+import torch
+import flash_train.torch as ft
+
+# residual: [S,B,N,C], BF16; weight: [N*(N+2),N*C], usually FP32.
+# alpha_pre, alpha_post, alpha_res: [1]; mapping_bias: [N*(N+2)].
+S, B, N, C = residual.shape
+pre, post, logits, rms = ft.fused_proj_rms_compute_h(
+    residual.reshape(S * B, N * C), weight, alpha_pre, alpha_post, alpha_res, mapping_bias, N,
+)
+mix = ft.fused_sinkhorn(logits.view(S, B, N, N), num_iterations=20)
+pre, post, mix = (value.to(residual.dtype) for value in (pre, post, mix))
+aggregate = ft.fused_h_aggregate(residual, pre.view(S, B, N))
+update = torch.nn.functional.silu(aggregate)  # 这里可以接注意力或 MLP 子层。
+out = ft.fused_h_post_bda(mix, residual, post.view(S, B, N), update, output_bias)
+out.backward(torch.ones_like(out))
+```
+
+| 需要单独调用的阶段 | Python 入口 | 保存项和形状 |
+|---|---|---|
+| 投影与 RMS | `fused_proj_rms` 或 `proj_rms_fwd/bwd` | `proj, r = ft.fused_proj_rms(x, weight, eps=1e-6)`，`x[M,K]`、`weight[P,K]`。独立反向传入 `grad_proj, grad_r, x, weight, r` 及相同的 eps。 |
+| 投影与映射 | `fused_proj_rms_compute_h` 或 `proj_rms_compute_h_fwd/bwd` | `P=N²+2N`。独立反向使用前向保存的 `h_pre, h_post, proj, r`，以及输入和 alpha。混合精度可使用 FP32 映射、保存值与权重，X 和 weight 的梯度保留各自的输入类型。 |
+| Sinkhorn | `fused_sinkhorn` 或 `sinkhorn_fwd/bwd` | 独立前向额外返回 FP32 `m_init`，独立反向传入它以及相同的迭代次数和 eps。 |
+| 聚合 | `fused_h_aggregate`、`FusedHAggregateInto.apply` 或 `h_aggregate_fwd/bwd` | 输出 `[S,B,C]`。预分配形式 `ft.FusedHAggregateInto.apply(residual, pre.view(S,B,N), out_buffer)` 使用与输入不重叠的输出。 |
+| 残差更新 | `fused_h_post_bda` 或 `h_post_bda_fwd/bwd` | `h_res[S,B,N,N]`、`h_post[S,B,N]`、输入 `[S,B,C]`，输出 `[S,B,N,C]`。无 bias 时传 `None`。 |
+
+### 在 Megatron 中接入 DSA 与 mHC
+
+在训练进程的 Python 环境安装启用 HIP 和 Torch 绑定的 wheel。在每个 rank 切换后端前，可用 `python -c 'import flash_train.torch as ft; print(ft.__file__, ft.DSA._backend_name)'` 确认导入的是刚安装的库。Megatron-Bridge 仍按原配方负责模型、权重和分布式配置。以下接入点按 Megatron Core `fd1121b8` 的 DeepSeek V4 CSA 和 mHC 调用组织。 [DSA 分派源码](https://github.com/NVIDIA/Megatron-LM/blob/fd1121b8ff7e3a4f83a28d35aed172d7bc0260e1/megatron/core/transformer/experimental_attention_variant/dsa_kernels.py) · [Megatron Core V4 训练跟踪](https://github.com/NVIDIA/Megatron-LM/issues/4468) · [Megatron-Bridge V4 训练入口](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/examples/models/deepseek_v4)
+
+**已有 HIP 后端的 Megatron 分支。** 在原来选择 `hip_dsa` 的分支改为从 `flash_train.torch` 导入 `DSA`，从 `flash_train.torch.dsa_wrappers` 导入 `sparse_attn_forward` 和 `sparse_attn_fwd_indexer`，保留框架现有的 autograd 和 loss scaling。若 mHC 后端已按 Megatron 的 `fused_*` 签名加载，改为从 `flash_train.torch` 导入下面的五个函数。
+
+**使用 FlashMLA 和 cuDNN DSA 的 Megatron Core 分支。** 在 `megatron/core/transformer/experimental_attention_variant/dsa_kernels.py` 的 `_ensure_dsa_namespace()` 中，在检查已缓存的 `_DSA` 后给 HIP 分支绑定 `flash_train.torch.DSA`。在 `_dsa_fwd_flash_mla` 开头将 HIP 张量转到以下适配函数，保持 Megatron 的三项返回值。框架保存的 `out, lse` 会继续被原有 autograd 的反向读取。
+
+```python
+def flash_train_dsa_forward(q, kv, topk_idxs, softmax_scale, d_v=512,
+                            attn_sink=None, topk_length=None, indexer_topk=0):
+    import torch
+    from flash_train.torch.dsa_wrappers import sparse_attn_forward, sparse_attn_fwd_indexer
+
+    if indexer_topk > 0 and topk_length is not None:
+        raise ValueError("indexer-LSE requires un-compacted candidate columns")
+    if attn_sink is None:
+        attn_sink = torch.full((q.shape[1],), -torch.inf, device=q.device, dtype=torch.float32)
+    kwargs = dict(softmax_scale=softmax_scale, d_v=d_v, topk_length=topk_length)
+    if 0 < indexer_topk < topk_idxs.shape[-1]:
+        out, _, lse, indexer_lse = sparse_attn_fwd_indexer(
+            q, kv, attn_sink, topk_idxs, indexer_topk=indexer_topk, **kwargs,
+        )
+        return out, lse, indexer_lse
+    out, lse = sparse_attn_forward(q, kv, attn_sink, topk_idxs, **kwargs)
+    return out, lse, lse.clone() if indexer_topk > 0 else None
+```
+
+- 在 `transformer_config.py` 的 `apply_dsa_kernel_fusion` 路径按平台检查后端，HIP 分支检查 Flash Train 的绑定，CUDA 分支继续检查 FlashMLA、cuDNN 和 SM 能力。保留模型的 TP/CP、精度和 loss 模式约束。启用融合后，索引器、Top-K、辅助分数和反向由 `_DSA` 入口调用。
+- 在 CSA `Compressor` 的 gated pooling 调用点可采用上面的 `csa_compressor_forward_wrapper` 和 `csa_compressor_backward_wrapper`，用现有的 autograd Function 保存投影后的 `kv, score, ape`、前缀和压缩几何。压缩投影、RoPE 和通信留给模型原有代码。
+- packed THD CP 在对应版本的 `csa_cp_utils.py` 和 `csa_cp_layout_kernels.py` 接入布局调用。选用 `DSA.can_launch_thd_layout(tensor)` 进行 HIP 分派。适配返回元组时显式取用框架需要的压紧数据、全局组号、前缀、rank-map 和 padding mask。具有 `q_causal_offsets` 的路径应原样传递偏移。保留上游 halo 交换、KV all-gather 和梯度通信。
+- 在 `megatron/core/transformer/hyper_connection.py` 的 `HyperConnectionModule.__init__` 中，为 HIP 的 `use_fused_mhc` 分支绑定 `fused_proj_rms_compute_h`、`fused_proj_rms`、`fused_sinkhorn`、`fused_h_aggregate`、`fused_h_post_bda`，对应设置现有的五个 `self._*_op`。启用 `enable_hyper_connections` 和 `use_fused_mhc`，并使用 V4-Flash 配方中的流数和 Sinkhorn 迭代数。Megatron 的 checkpoint、通信和参数精度逻辑继续由框架管理。
+
+本页验证的是 HCU 上的算子链、THD 布局和上述前向适配函数。接入具体的 Megatron 训练分支时，用同一 microbatch 比较融合与 PyTorch 路径的 loss 和梯度，再启用该分支支持的并行配置。
+
+### 复现 DSA / mHC 组合基准
+
+形状采用 DeepSeek V4-Flash 的模型维度和一次 4096 token、batch 1 的训练样本。DSA 采用 ratio 4 的重叠压缩层，注意力为 64 头、头维 512，索引器为 64 头、头维 128。每个查询选择最多 512 个压缩候选，另加 128 行滑窗。mHC 使用 4 路残差、4096 隐藏维、宽度 16384 的映射输入以及 20 次 Sinkhorn。 [DeepSeek V4-Flash 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/config.json)
+
+| 前向 + 反向组合 | 精度 | PyTorch 组合 | Flash Train | 加速比 |
+|---|---|---:|---:|---:|
+| CSA 压缩、索引器与 Top-K、稀疏注意力、索引辅助 KL 及梯度 | BF16 主张量，FP32 分数和归约 | 1385.11 ms | 15.13 ms | ×91.53 |
+| compute-H 投影、Sinkhorn、流聚合、残差更新及梯度 | BF16 激活，FP32 映射权重 | 27.36 ms | 3.05 ms | ×8.96 |
+
+BW1000 64G（gfx936），DTK 26.04，Torch 2.10.0，普通模式。两边使用相同输入、上游梯度和训练算子链，先做一次数值对拍，再交替测 7 次，报告设备事件计时中位数。DSA 包含注意力与索引器的两路压缩，以及注意力、索引器和压缩反向，计时范围从压缩开始到输入梯度输出。mHC 两边用同一个 SiLU 连接聚合与残差更新，计时到反向梯度完成。数值验证比较输出和所有梯度，DSA 另比对 Top-K 选择和 KL 标量。
+
+从仓库根目录在装好 Flash Train Torch 绑定的环境中执行：
+
+```bash
+bench=$(mktemp --suffix=.py)
+awk '/^<!-- v4-flash-benchmark:begin -->$/{copy=1; next} /^<!-- v4-flash-benchmark:end -->$/{copy=0} copy && !/^```/{print}' docs/usage.md > "$bench"
+USE_DETERMINISTIC=0 PYTHONPATH="$PWD/benchmarks${PYTHONPATH:+:$PYTHONPATH}" python3 "$bench" dsa
+USE_DETERMINISTIC=0 PYTHONPATH="$PWD/benchmarks${PYTHONPATH:+:$PYTHONPATH}" python3 "$bench" mhc
+```
+
+<details>
+<summary>组合前向、反向、数值对拍和计时代码</summary>
+
+<!-- v4-flash-benchmark:begin -->
+```python
+import argparse
+import json
+from statistics import median
+
+import torch
+import flash_train.torch as ft
+from ftrain_bench.ops.csa_compressor_fwd import _torch_compressor
+from ftrain_bench.ops.proj_rms_compute_h_fwd import _torch_compute_h
+from ftrain_bench.ops.sinkhorn_fwd import _torch_sinkhorn
+
+S, R, K, W = 4096, 4, 512, 128
+H, D, IH, ID = 64, 512, 64, 128
+N, C, ITERS = 4, 4096, 20
+BF16, FP32 = torch.bfloat16, torch.float32
+device = "cuda"
+DSA = ft.DSA
+
+
+def data(*shape, dtype=BF16, scale=0.15):
+    return (torch.randn(shape, device=device) * scale).to(dtype)
+
+
+def dsa_inputs():
+    q, kv, sink = data(S, H, D), data(S, D), data(H, dtype=FP32)
+    iq, iw = data(S, IH, ID), data(S, IH, scale=0.5)
+    ca = (data(S, 2 * D), data(S, 2 * D), data(R, 2 * D, dtype=FP32))
+    ci = (data(S, 2 * ID), data(S, 2 * ID), data(R, 2 * ID, dtype=FP32))
+    return (q, kv, sink, iq, iw, *ca, *ci), data(S, H, D, scale=0.5)
+
+
+def dsa_step(inputs, dout, fused):
+    q, kv, sink, iq, iw, akv, ascore, aape, ikv, iscore, iape = inputs
+    prefix = torch.tensor([0, S], device=device, dtype=torch.int32)
+    comp_prefix = torch.tensor([0, S // R], device=device, dtype=torch.int32)
+    if fused:
+        ck = DSA.csa_compressor_forward_wrapper(
+            akv, ascore, aape, prefix, comp_prefix, R, D, 2, S // R
+        )["out"]
+        ik = DSA.csa_compressor_forward_wrapper(
+            ikv, iscore, iape, prefix, comp_prefix, R, ID, 2, S // R
+        )["out"]
+    else:
+        ck = _torch_compressor(akv, ascore, aape, R, D, 2).to(BF16)
+        ik = _torch_compressor(ikv, iscore, iape, R, ID, 2).to(BF16)
+    rows = torch.arange(S, dtype=torch.int32, device=device)
+    with torch.no_grad():
+        limits = (rows + 1) // R
+        if fused:
+            scores = DSA.indexer_forward_wrapper(
+                iq[None], ik[None, :, None], iw[None], ratio=R, sm_scale=ID**-0.5
+            )["scores"][0]
+            ids = DSA.indexer_top_k_wrapper(scores, limits, K, return_val=True)[
+                "indices"
+            ]
+        else:
+            # Chunk the query axis to bound the [Q, IH, S/R] temporary.
+            ik_fp32 = ik.float()
+            scores = torch.cat(
+                [
+                    (
+                        (
+                            torch.einsum("qhd,kd->qhk", a.float(), ik_fp32) * ID**-0.5
+                        ).relu()
+                        * b.float().unsqueeze(-1)
+                    ).sum(1)
+                    for a, b in zip(iq.split(256), iw.split(256), strict=True)
+                ]
+            )
+            valid_cols = torch.arange(S // R, device=device)[None, :] < limits[:, None]
+            vals, ids = scores.masked_fill(~valid_cols, -torch.inf).topk(K)
+            ids = ids.to(torch.int32).masked_fill(~vals.isfinite(), -1)
+        sliding = rows[:, None] - torch.arange(
+            W - 1, -1, -1, device=device, dtype=torch.int32
+        )
+        sliding = (sliding + S // R).masked_fill(sliding < 0, -1)
+        indices = torch.cat((ids, sliding), dim=1)
+    pool = torch.cat((ck, kv))
+    scale = D**-0.5
+    if fused:
+        out, _, lse, index_lse = ft.sparse_attn_fwd_indexer(
+            q, pool, sink, indices, softmax_scale=scale, indexer_topk=K
+        )
+        attn_grads = DSA.sparse_attention_backward_wrapper(
+            q, pool, out, dout, lse, sink, indices, softmax_scale=scale
+        )
+        target = DSA.sparse_attn_target(
+            q[None], ck[None], index_lse[None], ids[None], softmax_scale=scale
+        )["target"]
+        predict = DSA.sparse_indexer_predict(
+            iq[None], ik[None], iw[None], ids[None], softmax_scale=ID**-0.5
+        )["predict"]
+        loss = (
+            target * (target.clamp_min(1e-30).log() - predict.clamp_min(1e-30).log())
+        ).sum() / S
+        idx_grads = DSA.indexer_backward_sparse(
+            iq[None], iw[None], ik[None], target, predict, ids[None], sm_scale=ID**-0.5
+        )
+        dkv = attn_grads["dkv"]
+        ac = DSA.csa_compressor_backward_wrapper(
+            akv, ascore, aape, prefix, comp_prefix, dkv[: S // R], R, D, 2
+        )
+        ic = DSA.csa_compressor_backward_wrapper(
+            ikv, iscore, iape, prefix, comp_prefix, idx_grads["d_index_k"][0], R, ID, 2
+        )
+        grads = (
+            attn_grads["dq"],
+            dkv[S // R :],
+            attn_grads["d_sink"],
+            idx_grads["d_index_q"][0],
+            idx_grads["d_weights"][0],
+            *ac,
+            *ic,
+        )
+        return out, grads, ids, loss
+    all_out, all_targets, all_log_pred = [], [], []
+    pool_fp32, ik_fp32 = pool.float(), ik.float()
+    for begin in range(0, S, 256):
+        batch = slice(begin, begin + 256)
+        top = indices[batch]
+        keys = pool_fp32[top.long().clamp_min(0)]
+        logits = (
+            torch.einsum("thd,tkd->thk", q[batch].float(), keys) * scale
+        ).masked_fill(top[:, None] < 0, -torch.inf)
+        probs = torch.cat(
+            (logits, sink[None, :, None].expand(logits.shape[0], -1, -1)), dim=-1
+        ).softmax(-1)[..., :-1]
+        all_out.append(torch.einsum("thk,tkd->thd", probs, keys).to(BF16))
+        valid = top[:, :K] >= 0
+        compressed = logits[..., :K].detach().masked_fill(~valid[:, None], -1e30)
+        all_targets.append((compressed.softmax(-1) * valid[:, None]).mean(1))
+        keys_i = ik_fp32[top[:, :K].long().clamp_min(0)]
+        raw = (
+            torch.einsum("thd,tkd->thk", iq[batch].float(), keys_i) * ID**-0.5
+        ).relu()
+        score_i = (
+            (raw * iw[batch].float().unsqueeze(-1)).sum(1).masked_fill(~valid, -1e30)
+        )
+        all_log_pred.append(score_i.log_softmax(-1))
+    out = torch.cat(all_out)
+    target, log_pred = torch.cat(all_targets), torch.cat(all_log_pred)
+    loss = (target * (target.clamp_min(1e-30).log() - log_pred)).sum() / S
+    grads = torch.autograd.grad((out, loss), inputs, (dout, torch.ones_like(loss)))
+    return out, grads, ids, loss
+
+
+def mhc_inputs():
+    x = data(S, 1, N, C, scale=0.5)
+    weight = data(N * (N + 2), N * C, dtype=FP32, scale=0.01)
+    alphas = tuple(data(1, dtype=FP32, scale=0.1) for _ in range(3))
+    bias = data(N * (N + 2), dtype=FP32)
+    output_bias = data(C, dtype=FP32, scale=0.01)
+    return (x, weight, *alphas, bias, output_bias), data(S, 1, N, C)
+
+
+def mhc_step(inputs, dout, fused):
+    x, weight, ap, ao, ar, bias, output_bias = inputs
+    if fused:
+        pre, post, logits, _ = ft.fused_proj_rms_compute_h(
+            x.view(S, N * C), weight, ap, ao, ar, bias, N
+        )
+        mixing = ft.fused_sinkhorn(logits.view(S, 1, N, N), ITERS)
+        pre, post, mixing = (value.to(x.dtype) for value in (pre, post, mixing))
+        aggregate = ft.fused_h_aggregate(x, pre.view(S, 1, N))
+        out = ft.fused_h_post_bda(
+            mixing,
+            x,
+            post.view(S, 1, N),
+            torch.nn.functional.silu(aggregate),
+            output_bias,
+        )
+    else:
+        pre, post, logits, _, _ = _torch_compute_h(
+            x.view(S, N * C), weight, ap, ao, ar, bias, N, 1e-6, 1e-6
+        )
+        mixing, _ = _torch_sinkhorn(logits.view(S, 1, N, N), ITERS, 1e-6)
+        pre, post, mixing = (value.to(x.dtype) for value in (pre, post, mixing))
+        aggregate = (x.float() * pre.float().view(S, 1, N, 1)).sum(2).to(BF16)
+        update = torch.nn.functional.silu(aggregate)
+        out = (
+            torch.einsum("sbij,sbic->sbjc", mixing.float(), x.float())
+            + post.float().view(S, 1, N, 1)
+            * (update.float() + output_bias)[..., None, :]
+        ).to(BF16)
+    return out, torch.autograd.grad(out, inputs, dout), None, None
+
+
+def compare(actual, expected):
+    out, grads, ids, loss = actual
+    out_ref, grads_ref, ids_ref, loss_ref = expected
+    select = None
+    if ids is not None:
+        select = (ids.sort(-1).values == ids_ref.sort(-1).values).float().mean().item()
+        assert select >= 0.999, select
+        torch.testing.assert_close(loss, loss_ref, rtol=0.03, atol=1e-7)
+    errors = [
+        ((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12)).item()
+        for a, b in zip((out, *grads), (out_ref, *grads_ref), strict=True)
+    ]
+    assert max(errors) < 0.01, errors
+    return errors, select
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("case", choices=("dsa", "mhc"))
+    args = parser.parse_args()
+    torch.manual_seed(2026)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    inputs, dout = dsa_inputs() if args.case == "dsa" else mhc_inputs()
+    step = dsa_step if args.case == "dsa" else mhc_step
+    ref_inputs = tuple(t.detach().requires_grad_() for t in inputs)
+    fused_inputs = inputs if args.case == "dsa" else ref_inputs
+    got = step(fused_inputs, dout, True)
+    torch.cuda.synchronize()
+    print("Flash Train correctness run finished", flush=True)
+    ref = step(ref_inputs, dout, False)
+    errors, selected = compare(got, ref)
+    del got, ref
+    print(
+        json.dumps(
+            dict(case=args.case, relative_l2=errors, selection_agreement=selected)
+        ),
+        flush=True,
+    )
+    samples = {True: [], False: []}
+    for repeat in range(7):
+        for fused in (True, False) if repeat % 2 == 0 else (False, True):
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
+                enable_timing=True
+            )
+            start.record()
+            step(fused_inputs if fused else ref_inputs, dout, fused)
+            end.record()
+            end.synchronize()
+            samples[fused].append(start.elapsed_time(end))
+    print(
+        json.dumps(
+            dict(
+                case=args.case,
+                gfx=torch.cuda.get_device_properties(0).gcnArchName,
+                flash_train_ms=median(samples[True]),
+                torch_ms=median(samples[False]),
+                flash_train_samples_ms=samples[True],
+                torch_samples_ms=samples[False],
+            )
+        ),
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+<!-- v4-flash-benchmark:end -->
+
+</details>
+
+逐算子 L1–L4 使用原有基准入口。以下命令在 `benchmarks/` 下重测同样的查询头数和头维。L2–L4 需要已成功构建的 `ftrain_bench_c`。在 `upstream/zhipu` 的 `dc33244` 上，原生基准目标启用 gfx936 时会因缺少 GDN/GDN2 符号而链接失败。上面的 Python 组合基准只依赖 Torch 绑定。
+
+```bash
+result_dir=$(mktemp -d)
+python3 -m ftrain_bench run --op sparse_attn_fwd --precision bf16 --shapes 4096x64x512 --out "$result_dir"
+python3 -m ftrain_bench cbench --op sparse_attn_fwd --precision bf16 --shapes 4096x64x512 \
+    --bin ../build/bin/ftrain_bench_c --baseline "$result_dir"/sparse_attn_fwd-bf16-*.json --out "$result_dir"
+```
+
+各家族的 PyTorch 参考、固定样本和 `(rtol, atol)` 见 [benchmark 注册模块](../benchmarks/ftrain_bench/ops/)。压紧、rank-row 和注意力布局的离散结果按整数或布尔值精确比对。普通 Top-K 对拍检查分数、索引唯一性和回取值，同分次序以 API 契约为准。BF16 独立 compute-H 反向使用已舍入的前向保存值，与同样保存状态的 Torch 参考对拍可运行 [`torch_proj_rms_compute_h_bwd_test.py`](../tests/python/torch_proj_rms_compute_h_bwd_test.py)。C API 异步提交设备工作，设备缓冲区和 workspace 应保留到执行流完成。
 
 ---
 
@@ -372,3 +838,15 @@ ftrainPlanDestroy(plan);  ftrainArgsDestroy(args);  ftrainOpsDestroy(ops);
 | `FTRAIN_DISABLED_FINDERS` | 按名字禁用选择启发式 |
 | `FTRAIN_DISABLE_CACHE` | 关闭选择缓存（调试用） |
 | `FTRAIN_KDA_SAVE_QKN` / `FTRAIN_KDA_SAVE_H` / `FTRAIN_KDA_KEEP_STATE` / `FTRAIN_KDA_DEV` | KDA 调试开关，训练不需要，见第 1 节"KDA 调试开关" |
+| `FTRAIN_LOG_LEVEL` | 日志级别：OFF / ERROR / WARNING（默认）/ INFO / DEBUG / TRACE |
+
+日志级别按**记录频率**分层：
+
+| 级别 | 语义 | 典型内容 |
+|---|---|---|
+| ERROR / WARNING | 罕见故障与自动恢复 | 初始化失败、回退到次优实现 |
+| INFO | 生命周期关键决策 | 初始化配置、plan 选择结果 |
+| DEBUG | 偶发诊断细节 | cache 命中/未命中、候选淘汰原因 |
+| TRACE | 逐次调用详单 | 每次执行的 kernel 名、shape、耗时（高频，会明显拖慢执行） |
+
+输出到 stderr，格式 `[时间][ftrain][pid=N][tid=N][级别] 消息`；进程首次打日志时读取一次环境变量，之后不再重读。消息体为 printf 语法；自定义类型写一个 `toLogText(ftrain::log::Buffer&, const T&)` 重载（向 Buffer 写入，可多次、按序拼接，返回值忽略），即可在 `%s` 位置直接传入：`FTRAIN_LOG(Level::kInfo, "order=%s", order)`。

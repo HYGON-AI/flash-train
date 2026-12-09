@@ -35,10 +35,11 @@ struct ProblemPorts {
     FTrainNumericType compute_type = FTRAIN_NUMERIC_TYPE_FP32;
     FTrainIndexType a_index        = FTRAIN_INDEX_TYPE_CONTINUOUS;
 
-    static alignas(float) unsigned char kDefaultAMemory[8];
-    static alignas(float) unsigned char kDefaultBMemory[8];
-    static alignas(float) unsigned char kDefaultCMemory[16];
-    static alignas(float) unsigned char kDefaultDMemory[16];
+    // alignas leads the declaration: GCC 13 and aicc reject it after the storage class.
+    alignas(float) static unsigned char kDefaultAMemory[8];
+    alignas(float) static unsigned char kDefaultBMemory[8];
+    alignas(float) static unsigned char kDefaultCMemory[16];
+    alignas(float) static unsigned char kDefaultDMemory[16];
     static float kDefaultScalar;
 };
 
@@ -116,7 +117,7 @@ TEST(Fp32GemmTest, RejectsNonContinuousIndexTypes) {
 
 TEST(Fp32GemmTest, RejectsMisalignedAddressesButTreatsNullCAsNoAccumulation) {
     Fp32Gemm primitive;
-    static alignas(float) unsigned char misaligned[8];
+    alignas(float) static unsigned char misaligned[8];
 
     ProblemPorts misaligned_a;
     misaligned_a.a = misaligned + 1;

@@ -81,4 +81,49 @@
  */
 #define FTRAIN_KDA_DEV "FTRAIN_KDA_DEV"
 
+/**
+ * @brief Diagnostic level: OFF, ERROR, WARNING (default), INFO, DEBUG or TRACE.
+ *
+ * Case-insensitive, surrounding whitespace ignored. Empty means WARNING;
+ * invalid values use WARNING with one warning attempt. Read once at first
+ * logger use. Output goes to stderr; no files, device queries or synchronization.
+ *
+ * Levels are assigned by record frequency. ERROR/WARNING: rare failures and
+ * recoveries. INFO: lifecycle decisions such as plan selection results.
+ * DEBUG: occasional diagnostics such as cache hits or rejected candidates.
+ * TRACE: exhaustive per-invocation records such as kernel names, shapes and
+ * timings; expect high volume and a noticeable slowdown.
+ */
+#define FTRAIN_LOG_LEVEL "FTRAIN_LOG_LEVEL"
+
+/**
+ * @brief BF16 sparse-attention backward workspace policy.
+ *
+ * Unset, empty or "0": full workspace (default, high performance).
+ * "1": two query batches sharing scratch for the D=576, H=64,
+ * T=4096/4097, T_kv=4096, topk=2048 compact-values path.
+ * Other values return INVALID_ARGUMENT. Other precisions are unaffected.
+ * Sampled at Problem construction and encoded in the selection key.
+ * A configured Plan retains its policy even if the environment changes.
+ */
+#define DSA_BWD_WORKSPACE "DSA_BWD_WORKSPACE"
+
+/** @brief Cached BF16 sparse-backward path: unset/nonzero enables, atoi(value)==0 disables.
+ * Sampled at BF16 Problem construction and encoded in the selection key.
+ * A configured Plan retains its policy. Other precisions are unaffected.
+ */
+#define DSA_SAB2_CACHED "DSA_SAB2_CACHED"
+
+/** @brief Legacy upstream spelling retained for source compatibility.
+ * flash-train selects named Split1/2/4/8 Primitives with FTRAIN_ENABLED_PRIMITIVES;
+ * its projection launchers no longer read MHX_KS.
+ */
+#define MHX_KS "MHX_KS"
+
+/** @brief Legacy upstream spelling; use named projection Primitives instead. */
+#define MHX_NOV2 "MHX_NOV2"
+
+/** @brief Legacy upstream spelling; select V2 or V2ConflictFree by Primitive name. */
+#define MHX_CFREE "MHX_CFREE"
+
 #endif

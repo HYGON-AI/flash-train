@@ -181,9 +181,14 @@ def test_saved_h_skips_the_backward_recurrence():
     x = make_inputs(T, H, True, seed=7)
     d_o = make_d_o(T, H, seed=8)
     step = lambda: run(ft.kimi_delta_attention, x, d_o)
-    assert _with_env({"FTRAIN_KDA_SAVE_H": "auto"}, lambda: _recurrence_launches(step)) == 1
-    assert _with_env({"FTRAIN_KDA_SAVE_H": "0", "FTRAIN_KDA_KEEP_STATE": "0"},
-                     lambda: _recurrence_launches(step)) == 2
+    envs = (
+        {"FTRAIN_KDA_SAVE_H": "auto"},
+        {"FTRAIN_KDA_SAVE_H": "0", "FTRAIN_KDA_KEEP_STATE": "0"},
+    )
+    counts = [_with_env(env, lambda: _recurrence_launches(step)) for env in envs]
+    if any(c is None for c in counts):
+        counts = _recurrence_launches_subprocess("plain", envs)
+    assert counts == [1, 2], counts
 
 
 def test_no_grad_forward_saves_nothing(monkeypatch):
@@ -369,12 +374,88 @@ def test_chunk_kda_rejects_unsupported_arguments():
         ft.chunk_kda(*args, not_an_fla_argument=1, **k3)
 
 
+_RECURRENCE_SCRIPT = r"""
+import json, os, sys, torch
+import torch.utils.checkpoint as tuc
+from torch.profiler import ProfilerActivity, profile
+import flash_train.torch as ft
+
+kind, envs = sys.argv[1], json.loads(sys.argv[2])
+T, H = 512, 4
+gen = torch.Generator(device="cuda").manual_seed(7 if kind == "plain" else 5)
+r = lambda *s: torch.randn(*s, device="cuda", generator=gen)
+x = {
+    "q": (r(T, H, 128) * 0.3).bfloat16(),
+    "k": (r(T, H, 128) * 0.3).bfloat16(),
+    "v": (r(T, H, 128) * 0.3).bfloat16(),
+    "beta": r(T, H).sigmoid(),
+    "g": (r(T, H, 128) * 0.3).bfloat16(),
+    "A_log": torch.log(1.0 + 15.0 * torch.rand(H, device="cuda", generator=gen)),
+    "dt_bias": r(H * 128) * 0.1,
+}
+d_o = torch.randn(
+    T, H, 128, device="cuda",
+    generator=torch.Generator(device="cuda").manual_seed(8 if kind == "plain" else 6),
+).bfloat16()
+order = ("q", "k", "v", "g", "beta", "A_log", "dt_bias")
+
+
+def count(env):
+    old = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        leaves = {n: t.detach().clone().requires_grad_(True) for n, t in x.items()}
+        with profile(activities=[ProfilerActivity.CUDA]) as p:
+            if kind == "plain":
+                o = ft.kimi_delta_attention(
+                    leaves["q"], leaves["k"], leaves["v"], leaves["g"], leaves["beta"],
+                    A_log=leaves["A_log"], dt_bias=leaves["dt_bias"],
+                )
+                torch.autograd.grad(o, list(leaves.values()), d_o.to(o.dtype))
+            else:
+                f = lambda q, k, v, g, beta, a, dt: ft.kimi_delta_attention(
+                    q, k, v, g, beta, A_log=a, dt_bias=dt,
+                )
+                o = tuc.checkpoint(f, *(leaves[n] for n in order), use_reentrant=True)
+                o.backward(d_o)
+            torch.cuda.synchronize()
+        return sum(e.count for e in p.key_averages() if "g2_fwd_h_v8o" in e.key)
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+print(json.dumps([count(env) for env in envs]))
+"""
+
+
 def _recurrence_launches(fn):
     from torch.profiler import ProfilerActivity, profile
     with profile(activities=[ProfilerActivity.CUDA]) as p:
         fn()
         torch.cuda.synchronize()
-    return sum(e.count for e in p.key_averages() if "g2_fwd_h_v8o" in e.key)
+    events = p.key_averages()
+    # PyTorch 2.13 libkineto registers its process-global profiler once on the first profile()
+    # call; if an earlier test profiled CPU-only, GPU events stay disabled in this process and
+    # key_averages() is empty (not even hipDeviceSynchronize). Signal callers to retry in a
+    # fresh subprocess.
+    if not events:
+        return None
+    return sum(e.count for e in events if "g2_fwd_h_v8o" in e.key)
+
+
+def _recurrence_launches_subprocess(kind, envs):
+    import json
+    import subprocess
+    import sys
+    out = subprocess.run(
+        [sys.executable, "-c", _RECURRENCE_SCRIPT, kind, json.dumps(list(envs))],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return json.loads(out.strip().splitlines()[-1])
 
 
 def test_checkpoint_recompute_keeps_state():
@@ -399,11 +480,18 @@ def test_checkpoint_recompute_keeps_state():
         launches = _with_keep(mode, lambda: _recurrence_launches(step))
         return launches, leaves
 
-    for mode, want in (("auto", 2), ("0", 3)):
+    modes = (("auto", 2), ("0", 3))
+    counts = []
+    for mode, _ in modes:
         launches, leaves = ckpt(mode)
-        assert launches == want, (mode, launches)
+        counts.append(launches)
         for name in x:
             assert torch.equal(leaves[name].grad, plain[1][name]), (mode, name)
+    if any(c is None for c in counts):
+        envs = [{"FTRAIN_KDA_KEEP_STATE": mode, "FTRAIN_KDA_SAVE_H": "0"} for mode, _ in modes]
+        counts = _recurrence_launches_subprocess("ckpt", envs)
+    for (mode, want), launches in zip(modes, counts):
+        assert launches == want, (mode, launches)
 
 
 def make_h0(N, H, seed):

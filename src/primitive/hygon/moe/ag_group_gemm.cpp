@@ -563,7 +563,13 @@ __global__ void wait_signal_invalidate_kernel(const volatile int *signal,
         }
     }
     __syncthreads();
+#if defined(__gfx938__)
+    // AICC can crash while lowering this builtin on gfx938. Emit the same
+    // cache-invalidation instruction and retain its compiler memory barrier.
+    asm volatile("buffer_wbinvl1_vol" ::: "memory");
+#else
     __builtin_amdgcn_buffer_wbinvl1_vol();
+#endif
 }
 
 class AGGroupGemm::AGGroupGemmImpl

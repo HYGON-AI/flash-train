@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <string_view>
 #include <cstddef>
 #include <type_traits>
 
@@ -120,6 +121,27 @@ __global__ void __launch_bounds__(256) h_aggregate_fwd_wave_tile(
     }
     const T* streams = x + size_t(row) * 4 * channels + column;
     float acc[VEC] = {};
+#if defined(__gfx938__)
+    constexpr bool kAiccCompiler = std::string_view(__clang_version__).find("/dcu-aicc/") != std::string_view::npos;
+    if constexpr (kAiccCompiler && std::is_same_v<T, hip_bfloat16> && std::is_same_v<H, float>) {
+        // Issue the four independent 16-byte loads before consuming their values.
+        using Packet = float __attribute__((ext_vector_type(4)));
+        Packet packets[4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            packets[n] = *reinterpret_cast<const Packet*>(streams + size_t(n) * channels);
+        }
+        asm volatile("" :: "v"(packets[0]), "v"(packets[1]), "v"(packets[2]), "v"(packets[3]));
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const T* values = reinterpret_cast<const T*>(&packets[n]);
+#pragma unroll
+            for (int i = 0; i < VEC; ++i) acc[i] += weights[n] * to_float(values[i]);
+        }
+        mhc_store16<T, VEC>(out + size_t(row) * channels + column, acc);
+        return;
+    }
+#endif
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
         float values[VEC];

@@ -67,6 +67,36 @@ static __global__ void indexer_topk_bitonic_thd_kernel(const float* __restrict__
     bool in_lds = false;
     for (int k = 2; k <= N2; k <<= 1) {
         for (int j = k >> 1; j >= 1; j >>= 1) {
+#if defined(__gfx938__)
+            if constexpr (NTHREADS == 256 && VPT == 2) {
+                if (j < 64) {
+                    // The remaining compare-exchanges stay inside each wave.
+                    if (in_lds) {
+#pragma unroll
+                        for (int v = 0; v < VPT; ++v) {
+                            val[v] = s_val[v * NTHREADS + tid];
+                            idx[v] = s_idx[v * NTHREADS + tid];
+                        }
+                        __syncthreads();
+                        in_lds = false;
+                    }
+#pragma unroll
+                    for (int v = 0; v < VPT; ++v) {
+                        const int position = v * NTHREADS + tid;
+                        for (int delta = j; delta != 0; delta >>= 1) {
+                            const float peer = __shfl_xor(val[v], delta, 64);
+                            const int peer_index = __shfl_xor(idx[v], delta, 64);
+                            const bool want_larger = ((position & delta) == 0) == ((position & k) == 0);
+                            if (want_larger ? val[v] < peer : val[v] > peer) {
+                                val[v] = peer;
+                                idx[v] = peer_index;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+#endif
             if (j >= NTHREADS) {
                 if (in_lds) {
 #pragma unroll
@@ -338,8 +368,32 @@ static __global__ __launch_bounds__(256) void indexer_topk_wide_radix_kernel(
         }
     }
     __syncthreads();
+    int first_shift = 24;
+#if defined(__gfx938__)
+    if constexpr ((VPT == 4 || VPT == 8) && THD && ORDER_VALUES) {
+        if (n_cols == 1024 && top_k == 512 && k_eff == effective_len) {
+            // Selecting every visible score makes the minimum unsigned key
+            // the exact radix threshold, including nonfinite encodings.
+            unsigned minimum = 0xffffffffu;
+#    pragma unroll
+            for (int v = 0; v < VPT; ++v) {
+                if (v * 256 + tx < effective_len) minimum = min(minimum, keys[v]);
+            }
+#    pragma unroll
+            for (int delta = 32; delta > 0; delta >>= 1)
+                minimum = min(minimum, __shfl_xor(minimum, delta, 64));
+            if ((tx & 63) == 0) hist[0][tx >> 6] = minimum;
+            __syncthreads();
+            if (tx == 0) {
+                prefix = min(min(hist[0][0], hist[0][1]), min(hist[0][2], hist[0][3]));
+            }
+            __syncthreads();
+            first_shift = -8;
+        }
+    }
+#endif
     unsigned prefix_mask = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int shift = first_shift; shift >= 0; shift -= 8) {
 #pragma unroll
         for (int w = 0; w < 4; ++w) hist[w][tx] = 0;
         __syncthreads();
@@ -588,7 +642,15 @@ static void launch_topk_wide(hipStream_t stream, const float* input, const int* 
 #define WIDE_CASE(V)                                                                                                 \
     hipLaunchKernelGGL((indexer_topk_wide_radix_kernel<V, ORDER_VALUES, THD>), dim3(rows), 256, smem, stream, input, \
                        seq, cu_kv, offsets, indices, values, cols, k, n_seqs, next_n, sort_n)
-    WIDE_CASE(CAPACITY);
+    if constexpr (ORDER_VALUES && THD && CAPACITY == 8) {
+        if (cols == 1024 && k == 512) {
+            WIDE_CASE(4);
+        } else {
+            WIDE_CASE(CAPACITY);
+        }
+    } else {
+        WIDE_CASE(CAPACITY);
+    }
 #undef WIDE_CASE
     {
         const hipError_t status = hipGetLastError();

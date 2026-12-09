@@ -189,6 +189,14 @@ using idxb_floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 
 __device__ __forceinline__ static void idxb_atomic_add_mmac_row(float* row16, int g, float x0, float x1, float x2,
                                                                 float x3) {
+#if defined(__gfx92a__)
+    // Each accumulator lane owns four columns spaced four elements apart.
+    float* dst = row16 + g;
+    atomicAdd(dst, x0);
+    atomicAdd(dst + 4, x1);
+    atomicAdd(dst + 8, x2);
+    atomicAdd(dst + 12, x3);
+#else
     const float p0 = __shfl_xor(x0, 16, 64);
     const float p1 = __shfl_xor(x1, 16, 64);
     const float p2 = __shfl_xor(x2, 16, 64);
@@ -206,11 +214,8 @@ __device__ __forceinline__ static void idxb_atomic_add_mmac_row(float* row16, in
     v[1] = (g & 2) ? q3 : y1;
     v[2] = (g & 2) ? y2 : q0;
     v[3] = (g & 2) ? y3 : q1;
-#        if defined(__gfx938__)
-    __builtin_hcu_global_atomic_fadd_f32_x4(row16 + 4 * g, v);
-#        else
     __builtin_amdgcn_global_atomic_fadd_v4f32((idxb_floatx4*)(row16 + 4 * g), v);
-#        endif
+#endif
 }
 
 template<bool SCORE_GLOBAL = false>

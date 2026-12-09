@@ -62,7 +62,7 @@ static inline bool sparse_attn_fused_supported() { return sparse_mmac_supported(
 
 bool mixedFp32SparseAttnBwdLaunchFits(int width, int columns) {
     if (width != 512 && width != 576) return false;
-    return dsa_shared_memory_fits((16ULL * (width + 10) + 5120) * 4 + static_cast<std::size_t>(columns) * 4);
+    return dsa_shared_memory_fits((16ULL * (width + 10) + 4096) * sizeof(float) + static_cast<std::size_t>(columns) * 4);
 }
 
 bool mixedFp32SparseAttnBwdSparseAttnFusedSupported() { return sparse_attn_fused_supported(); }

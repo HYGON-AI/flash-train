@@ -1825,7 +1825,8 @@ bool launchBf16SparseIndexerPredict(FTrainStream stream, const void* q, const vo
                 constexpr int max_key_rows = std::numeric_limits<int32_t>::max() / (128 * sizeof(bf));
                 int device = 0;
                 hipDeviceProp_t props{};
-                if (!topk_indices_global && B == 1 && topk == 512 && Sq >= 4096 && Sk >= 16384 &&
+                const bool csa_4k = Sq == 4096 && (Sk == 1024 || Sk == 2048);
+                if (!topk_indices_global && B == 1 && topk == 512 && Sq >= 4096 && (csa_4k || Sk >= 16384) &&
                     Sk <= max_key_rows && hipGetDevice(&device) == hipSuccess &&
                     hipGetDeviceProperties(&props, device) == hipSuccess &&
                     std::strncmp(props.gcnArchName, "gfx938", 6) == 0 &&

@@ -50,6 +50,12 @@ __device__ __forceinline__ float dsa_from_float<float>(float value) {
 template<typename Compute>
 struct DsaMmacTraits {
     static constexpr int k               = sizeof(Compute) == 4 ? 8 : 16;
+#if defined(__gfx92a__) || defined(__gfx946__) || defined(__gfx948__)
+    // The launched tile dimensions use k on every architecture.
+    static constexpr int device_k = sizeof(Compute) == sizeof(float) ? 4 : k;
+#else
+    static constexpr int device_k = k;
+#endif
     static constexpr int vector_elements = 16 / sizeof(Compute);
     static constexpr int dense_dchunk    = sizeof(Compute) == 4 ? 64 : 128;
     static constexpr int sparse_chunk    = sizeof(Compute) == 4 ? 16 : 32;
@@ -182,6 +188,14 @@ using idxb_floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 
 __device__ __forceinline__ static void idxb_atomic_add_mmac_row(float* row16, int g, float x0, float x1, float x2,
                                                                 float x3) {
+#if defined(__gfx92a__)
+    // Each accumulator lane owns four columns spaced four elements apart.
+    float* dst = row16 + g;
+    atomicAdd(dst, x0);
+    atomicAdd(dst + 4, x1);
+    atomicAdd(dst + 8, x2);
+    atomicAdd(dst + 12, x3);
+#else
     const float p0 = __shfl_xor(x0, 16, 64);
     const float p1 = __shfl_xor(x1, 16, 64);
     const float p2 = __shfl_xor(x2, 16, 64);
@@ -199,11 +213,8 @@ __device__ __forceinline__ static void idxb_atomic_add_mmac_row(float* row16, in
     v[1] = (g & 2) ? q3 : y1;
     v[2] = (g & 2) ? y2 : q0;
     v[3] = (g & 2) ? y3 : q1;
-#        if defined(__gfx938__)
-    __builtin_hcu_global_atomic_fadd_f32_x4(row16 + 4 * g, v);
-#        else
     __builtin_amdgcn_global_atomic_fadd_v4f32((idxb_floatx4*)(row16 + 4 * g), v);
-#        endif
+#endif
 }
 
 template<bool SCORE_GLOBAL = false>
@@ -279,9 +290,9 @@ static __global__ void __launch_bounds__(IDXB_THREADS, 1)
     // This kernel belongs to one fixed family. Specialize its mathematical
     // mode at compile time while retaining all bounds and partial-tile guards.
     constexpr bool dense = false;
-    constexpr int KFRAG      = DsaMmacTraits<C>::k;
-    constexpr int FRAG_ELEMS = sizeof(C) == 4 ? 2 : 4;
-    constexpr int D          = NK * KFRAG;
+    constexpr int KFRAG      = DsaMmacTraits<C>::device_k;
+    constexpr int FRAG_ELEMS = KFRAG / 4;
+    constexpr int D          = NK * DsaMmacTraits<C>::k;
     constexpr int NOUT       = D / 16;
     constexpr int VEC        = DsaMmacTraits<C>::vector_elements;
     constexpr int PAD        = sizeof(C) == 4 ? 10 : 8;
@@ -345,7 +356,7 @@ static __global__ void __launch_bounds__(IDXB_THREADS, 1)
                              score, red, topk, col_limit, (loss_coeff / (float)rows) * scale_grad);
     }
 
-    DUFragment<accumulator, 16, 16, KFRAG, float> dqacc[NOUT];
+    DUFragment<accumulator, 16, 16, KFRAG, float> dqacc[NOUT > 0 ? NOUT : 1];
 #    pragma unroll
     for (int dc = 0; dc < NOUT; ++dc) du_fill_fragment(dqacc[dc], 0.0f);
     float dwacc = 0.0f;
@@ -376,7 +387,7 @@ static __global__ void __launch_bounds__(IDXB_THREADS, 1)
         for (int nt = 0; nt < 2; ++nt)
             if (nt < ntiles) du_fill_fragment(dot[nt], 0.0f);
 #    pragma unroll
-        for (int kk = 0; kk < NK; ++kk) {
+        for (int kk = 0; kk < D / KFRAG; ++kk) {
             DUFragment<matrix_a, 16, 16, KFRAG, C, row_major> qf;
 #    pragma unroll
             for (int e = 0; e < FRAG_ELEMS; ++e) {

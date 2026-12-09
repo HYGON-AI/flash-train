@@ -174,6 +174,14 @@ Result Bf16SparseAttnFwdBase<Implementation>::isApplicable(const SparseAttnFwdPr
         return Result(FTRAIN_STATUS_UNSUPPORTED, "MLA64 requires a supported DSA architecture");
     }
 
+    const auto keys = problem.getSelectionWidth();
+    const bool short_partial = problem.getHeadDim() == 512 && problem.getTokens() == 4096 &&
+        (keys == 128 || keys == 160 || keys == 640) &&
+        sparse_attn_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
+    const bool long_kpool = problem.getHeads() == 64 && problem.getHeadDim() == 512 && keys == 2560 &&
+        problem.getTokens() == 8192 && problem.getKvTokens() == 8192 &&
+        sparse_attn_fwd::isDeviceArch(constraints.getDeviceId(), {"gfx938"});
+
     if (!(Implementation::kFused ||
           ((problem.getKvTokens() > 0 && problem.getKvTokens() * problem.getHeadDim() * 2 <= 2147483647ULL &&
             problem.getTokens() <= 2147483647ULL) &&
@@ -188,7 +196,7 @@ Result Bf16SparseAttnFwdBase<Implementation>::isApplicable(const SparseAttnFwdPr
             (Implementation::kMlaMasked &&
              ((problem.getHeads() == 64 || problem.getHeads() == 128) && problem.getHeadDim() == 512 &&
               (problem.getSelectionWidth() == 1024 || problem.getSelectionWidth() == 1152 ||
-               problem.getSelectionWidth() == 2048 || problem.getSelectionWidth() == 2051))) ||
+               problem.getSelectionWidth() == 2048 || problem.getSelectionWidth() == 2051 || long_kpool))) ||
             (Implementation::kMlaTail160 && ((problem.getHeads() == 64 || problem.getHeads() == 128) &&
                                              problem.getHeadDim() == 512 && problem.getSelectionWidth() == 160)) ||
             (Implementation::kMlaTail256 &&
@@ -197,7 +205,7 @@ Result Bf16SparseAttnFwdBase<Implementation>::isApplicable(const SparseAttnFwdPr
             (Implementation::kMlaPartial2 &&
              ((problem.getHeads() == 8 || problem.getHeads() == 16 || problem.getHeads() == 32) &&
               (problem.getHeadDim() == 512 || problem.getHeadDim() == 576) &&
-              (problem.getSelectionWidth() == 2048 || problem.getSelectionWidth() == 2051))) ||
+              (problem.getSelectionWidth() == 2048 || problem.getSelectionWidth() == 2051 || short_partial))) ||
             (Implementation::kMlaPartial4 && (problem.getHeads() > 0 && problem.getHeads() < 64 &&
                                               problem.getHeadDim() == 576 && problem.getSelectionWidth() == 2048)) ||
             (Implementation::kShortTwoPass &&

@@ -36,7 +36,33 @@ struct SparseAttnBwdRegistrationOrderFinder final {
             if (long_ordered) return {"Bf16SparseAttnBwdLongOrdered", "Bf16SparseAttnBwdOrdered"};
             return {"Bf16SparseAttnBwdOrdered"};
         }
+        const bool glm_flash_tp = sparseAttnBwdCachedGlmFlashTp(problem, constraints.getDeviceId());
+        const bool glm_flash_h8 = problem.usesCachedBackward() &&
+            sparseAttnBwdGlmFlashH8Shape(T, H, D, problem.getValueDim(), S, K,
+                                        problem.getTopkLengthAddress() != nullptr,
+                                        problem.usesLowMemoryWorkspace()) &&
+            sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx938"});
+        const bool csa_low_memory = problem.usesCachedBackward() && problem.usesLowMemoryWorkspace() &&
+            sparseAttnBwdCsaLowMemoryShape(T, H, D, problem.getValueDim(), S, K) &&
+            sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"});
         const auto preferred = [&] {
+            if (glm_flash_tp || glm_flash_h8 || csa_low_memory) return std::string("Cached");
+            // The short SWA/HCA packed schedule avoids the generic fused fallback.
+            if (problem.usesCachedBackward() && problem.usesLowMemoryWorkspace() &&
+                T == 4096 && (H == 8 || H == 16 || H == 32) && D == 512 && problem.getValueDim() == 512 &&
+                ((K == 128 && S == T) || (K == 160 && S == T + 32)) &&
+                sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"})) {
+                return std::string("Packed");
+            }
+            // Small-head CSA uses the same packed split schedule in both workspace
+            // modes. The full-head low-memory launcher has a different tiling.
+            if (problem.usesCachedBackward() && problem.usesLowMemoryWorkspace() &&
+                T == 4096 && (H == 8 || H == 16 || H == 32) &&
+                D == 512 && problem.getValueDim() == 512 && K == 640 &&
+                (S == 5120 || S == 6144 || S == 8192) &&
+                sparse_attn_bwd::isDeviceArch(constraints.getDeviceId(), {"gfx936", "gfx938"})) {
+                return std::string("PackedSplit");
+            }
             if (problem.getHeadDim() == 512 && (problem.getHeads() == 64 || problem.getHeads() == 128) &&
                 problem.getTokens() >= 256 && problem.getKvTokens() > 0 &&
                 (problem.getSelectionWidth() == 128 || problem.getSelectionWidth() == 160)) {
@@ -51,7 +77,7 @@ struct SparseAttnBwdRegistrationOrderFinder final {
         // Refine the previously selected implementation into its old internal
         // schedule. Preserve the measured ordering among the original records.
         std::string schedule = preferred;
-        if (preferred == "Cached") {
+        if (preferred == "Cached" && !glm_flash_tp && !glm_flash_h8) {
             const bool split = D == 512 && (K >= 256 || (T >= 256 && K >= 128 && (H == 64 || H == 128)));
             const bool cached = (split && (H == 64 || H == 128)) ||
                                 (D == 576 && problem.getValueDim() == 512 && K >= 128 &&
@@ -87,7 +113,7 @@ struct SparseAttnBwdRegistrationOrderFinder final {
         std::vector<std::string> candidates{std::string(base) + schedule};
         if (schedule != preferred) candidates.emplace_back(std::string(base) + preferred);
         if (problem.prefersGlmOrderedBackward()) {
-            candidates.insert(candidates.begin(), "Bf16SparseAttnBwdOrdered");
+            candidates.insert(candidates.begin() + glm_flash_h8, "Bf16SparseAttnBwdOrdered");
         }
         if (long_ordered) {
             candidates.insert(candidates.begin(), "Bf16SparseAttnBwdLongOrdered");

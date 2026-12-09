@@ -126,6 +126,12 @@ __device__ __forceinline__ __hip_bfloat16 dsa_from_float<__hip_bfloat16>(float v
 template<typename Compute>
 struct DsaMmacTraits {
     static constexpr int k               = sizeof(Compute) == 4 ? 8 : 16;
+#if defined(__gfx92a__) || defined(__gfx946__) || defined(__gfx948__)
+    // The launched tile dimensions use k on every architecture.
+    static constexpr int device_k = sizeof(Compute) == sizeof(float) ? 4 : k;
+#else
+    static constexpr int device_k = k;
+#endif
     static constexpr int vector_elements = 16 / sizeof(Compute);
     static constexpr int dense_dchunk    = sizeof(Compute) == 4 ? 64 : 128;
     static constexpr int sparse_chunk    = sizeof(Compute) == 4 ? 16 : 32;
@@ -206,7 +212,7 @@ static __global__ void __launch_bounds__(256)
                                          const int* __restrict__ idxs, float* __restrict__ raw,
                                          int* __restrict__ row_count, int n_slices, int B, int Sq, int Sk, int Hq,
                                          int D, int topk, float scale, bool topk_indices_global) {
-    constexpr int KFRAG  = DsaMmacTraits<KernelStorage>::k;
+    constexpr int KFRAG  = DsaMmacTraits<KernelStorage>::device_k;
     constexpr int DCHUNK = DsaMmacTraits<KernelStorage>::dense_dchunk;
     constexpr int VEC    = DsaMmacTraits<KernelStorage>::vector_elements;
     constexpr int PAD    = sizeof(KernelStorage) == 4 ? 10 : 2;

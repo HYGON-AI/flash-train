@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <string_view>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -221,7 +222,25 @@ static __global__ void __launch_bounds__(256) h_post_bda_bias_merge_kernel(
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= channels) return;
     float sum = 0.f;
-    for (int tile = 0; tile < tiles; ++tile)
+    int tile = 0;
+#if defined(__gfx936__)
+    constexpr bool kAiccCompiler = std::string_view(__clang_version__).find("/dcu-aicc/") != std::string_view::npos;
+    if constexpr (kAiccCompiler && std::is_same_v<T, float>) {
+        // Load four rows together and preserve the sequential summation order.
+        for (; tile + 3 < tiles; tile += 4) {
+            const float* row = partial + static_cast<size_t>(tile) * channels + col;
+            float values[4];
+#pragma unroll
+            for (int lane = 0; lane < 4; ++lane) {
+                values[lane] = row[static_cast<size_t>(lane) * channels];
+            }
+            asm volatile("" :: "v"(values[0]), "v"(values[1]), "v"(values[2]), "v"(values[3]));
+#pragma unroll
+            for (int lane = 0; lane < 4; ++lane) sum += values[lane];
+        }
+    }
+#endif
+    for (; tile < tiles; ++tile)
         sum += partial[static_cast<size_t>(tile) * channels + col];
     grad_bias[col] = from_float<T>(sum);
 }

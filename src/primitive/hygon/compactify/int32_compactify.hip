@@ -53,6 +53,51 @@ static __global__ void compactify_large_kernel(const int* __restrict__ indices, 
     }
 }
 
+constexpr int kCompactifyCachedWidth = 640;
+
+static __global__ void compactify_k640_kernel(const int* __restrict__ indices, int* __restrict__ output,
+                                              int* __restrict__ topk_length) {
+    constexpr int kWaveSize = 64;
+    constexpr int kWaves = 4;
+    constexpr int kTiles = (kCompactifyCachedWidth / kWaveSize + kWaves - 1) / kWaves;
+    const int lane = threadIdx.x % kWaveSize;
+    const int wave = threadIdx.x / kWaveSize;
+    const std::size_t row = static_cast<std::size_t>(blockIdx.x) * kCompactifyCachedWidth;
+    __shared__ int counts[kWaves];
+    int values[kTiles];
+    unsigned long long masks[kTiles];
+    int count = 0;
+    // Reuse the loaded values and stable ballots after the block scan.
+#pragma unroll
+    for (int i = 0; i < kTiles; ++i) {
+        const int col = (wave * kTiles + i) * kWaveSize + lane;
+        values[i] = col < kCompactifyCachedWidth ? indices[row + col] : -1;
+        masks[i] = __ballot(values[i] >= 0);
+        count += __popcll(masks[i]);
+    }
+    if (lane == 0) counts[wave] = count;
+    __syncthreads();
+
+    int write_pos = 0;
+    int total = 0;
+    for (int w = 0; w < kWaves; ++w) {
+        if (w < wave) write_pos += counts[w];
+        total += counts[w];
+    }
+    if (threadIdx.x == 0) topk_length[blockIdx.x] = total;
+
+    const unsigned long long earlier_lanes = (1ULL << lane) - 1;
+#pragma unroll
+    for (int i = 0; i < kTiles; ++i) {
+        const int rank = __popcll(masks[i] & earlier_lanes);
+        if (values[i] >= 0) output[row + write_pos + rank] = values[i];
+        write_pos += __popcll(masks[i]);
+    }
+    for (int col = total + threadIdx.x; col < kCompactifyCachedWidth; col += blockDim.x) {
+        output[row + col] = -1;
+    }
+}
+
 static __global__ void compactify_kernel(const int* __restrict__ indices,  // (n_rows, topk)
                                          int* __restrict__ output,         // (n_rows, topk)
                                          int* __restrict__ topk_length,    // (n_rows,)
@@ -146,7 +191,11 @@ static void launch_compactify(hipStream_t stream, const int* indices, int* outpu
                               int* topk_length, int n_rows, int topk) {
     int threads = min(topk, 256);
     if constexpr ((Implementation::kLarge)) {
-        hipLaunchKernelGGL(compactify_large_kernel, n_rows, 256, 0, stream, indices, output, topk_length, topk);
+        if (topk == kCompactifyCachedWidth) {
+            hipLaunchKernelGGL(compactify_k640_kernel, n_rows, 256, 0, stream, indices, output, topk_length);
+        } else {
+            hipLaunchKernelGGL(compactify_large_kernel, n_rows, 256, 0, stream, indices, output, topk_length, topk);
+        }
     } else {
         hipLaunchKernelGGL(compactify_kernel, n_rows, threads, 0, stream, indices, output, topk_length, n_rows, topk);
     }

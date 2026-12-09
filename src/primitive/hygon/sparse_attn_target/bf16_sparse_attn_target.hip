@@ -758,6 +758,17 @@ __device__ __forceinline__ saf_f2 target_exp_pair_masked(saf_f2 x,const target_e
  }
  return z;
 }
+
+// Keep the exponent normal and the wave converged for the head reduction.
+__device__ __forceinline__ saf_f2 target_exp_pair_normal(
+    saf_f2 x, const target_exp_consts& constants, bool ok0, bool ok1) {
+    const bool normal0 = !ok0 || (x[0] >= -64.f && x[0] <= 64.f);
+    const bool normal1 = !ok1 || (x[1] >= -64.f && x[1] <= 64.f);
+    if (!__all(normal0 && normal1)) return target_exp_pair_masked(x, constants, ok0, ok1);
+    const saf_f2 exponent = saf_pk_mul(x, constants.hi);
+    return {ok0 ? __builtin_amdgcn_exp2f(exponent[0]) : 0.f,
+            ok1 ? __builtin_amdgcn_exp2f(exponent[1]) : 0.f};
+}
 #endif
 
 template<int MODE>
@@ -960,7 +971,7 @@ __global__ __launch_bounds__(NT, 1) static void target576(const bf* q, const bf*
 
     static_assert(D == 512 || D == 576);
 #if defined(__gfx938__)
-    constexpr bool two_slots = FixedWidth || (D == 512 && NT == 128);
+    constexpr bool two_slots = NT == 128 && (FixedWidth || D == 512);
 #else
     constexpr bool two_slots = D == 512 && NT == 128;
 #endif
@@ -1005,6 +1016,7 @@ __global__ __launch_bounds__(NT, 1) static void target576(const bf* q, const bf*
 #else
     constexpr bool fixed_width = false;
 #endif
+    constexpr bool hoisted_gather = fixed_width && H == 64 && NT == 256 && D == 576;
     const int selection_width = fixed_width ? 2048 : K;
     const int key_count = fixed_width ? 4096 : S;
     float total = 0;
@@ -1021,12 +1033,32 @@ __global__ __launch_bounds__(NT, 1) static void target576(const bf* q, const bf*
         // and score masks, with no assumptions about other query rows.
         int key     = __shfl(ix, row);
         int key2    = __shfl(ix, row + 32);
+        unsigned key_base = 0;
+        if constexpr (hoisted_gather) {
+            key_base = unsigned(key) < unsigned(key_count) ? unsigned(key) * (D * 2) + unsigned(col) * 2
+                                                          : 0x80000000u;
+            asm volatile("" : "+v"(key_base));
+        }
         auto fetchk = [&](int j) {
-            int off = (key >= 0 && key < key_count) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
-            ld(kd, off, sm + (j % STAGES) * 2048 + w * 512);
-            if constexpr (NT == 128) {
-                int off2 = (key2 >= 0 && key2 < key_count) ? key2 * (D * 2) + (j * 32 + col) * 2 : -1;
-                ld(kd, off2, sm + (j % STAGES) * 2048 + (w + 2) * 512);
+            bf* destination = sm + (j % STAGES) * 2048 + w * 512;
+            if constexpr (hoisted_gather) {
+                const unsigned stripe_offset = j * 64u;
+                if (j % STAGES == 0) {
+                    ld(kd, int(key_base + stripe_offset), destination);
+                } else {
+                    // The instruction applies the immediate to both global and LDS addresses.
+                    asm volatile("s_mov_b32 m0, %1\n\ts_nop 0\n\t"
+                                 "buffer_load_dwordx4 %0, %2, 0 offen offset:%3 lds"
+                                 :: "v"(key_base), "s"(unsigned(size_t(destination)) - stripe_offset),
+                                    "s"(kd), "n"(stripe_offset) : "m0", "memory");
+                }
+            } else {
+                const int off = (key >= 0 && key < key_count) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
+                ld(kd, off, destination);
+                if constexpr (NT == 128) {
+                    const int off2 = (key2 >= 0 && key2 < key_count) ? key2 * (D * 2) + (j * 32 + col) * 2 : -1;
+                    ld(kd, off2, sm + (j % STAGES) * 2048 + (w + 2) * 512);
+                }
             }
         };
         // Lane-only swizzled offsets for the four 16-dim fragment groups.  They do
@@ -1086,7 +1118,11 @@ __global__ __launch_bounds__(NT, 1) static void target576(const bf* q, const bf*
 #pragma unroll
           for(int hp=0;hp<((H + 63) / 64);hp++) {
             const bool head_ok=H%64==0 || h+hp*64<H;
-            const saf_f2 ex=target_exp_pair_masked(saf_pk_fma((saf_f2){sc[hp][k].x[z],sc[hp][k].x[z+1]},ec.scale,neg_lse[hp]),ec,ok0 && head_ok,ok1 && head_ok);
+            const saf_f2 exponent = saf_pk_fma(
+                (saf_f2){sc[hp][k].x[z], sc[hp][k].x[z + 1]}, ec.scale, neg_lse[hp]);
+            const saf_f2 ex = hoisted_gather
+                ? target_exp_pair_normal(exponent, ec, ok0 && head_ok, ok1 && head_ok)
+                : target_exp_pair_masked(exponent, ec, ok0 && head_ok, ok1 && head_ok);
             // ex is never -0, so +0+ex==ex bitwise; a single head slice needs no add.
             if constexpr(((H + 63) / 64)==1) v=ex; else v=saf_pk_add(v,ex);
           }
@@ -1373,8 +1409,16 @@ static bool launch_sparse_attn_target(hipStream_t stream, const void* q, const v
                 SPARSE_ATTN_TARGET_CHECKED_LAUNCH(target_check_finite_kv, dim3(128), 256, 0, stream,
                                                   static_cast<const uint4*>(k), row_count, Sk * D / 8);
             }
-            GLM_TARGET(64, 64, 256, 1, false);
-            if (private_k && Sq == 4096 && Sk == 4096 && topk == 2048) {
+            const bool fixed_geometry = private_k && Sq == 4096 && Sk == 4096 && topk == 2048;
+#if __clang_major__ >= 22
+            if (fixed_geometry && ftrain::sparse_attn_target::isDeviceArch(ftrain::getCurrentDeviceId(), {"gfx938"})) {
+                GLM_TARGET(64, 64, 256, 1, true);
+            } else
+#endif
+            {
+                GLM_TARGET(64, 64, 256, 1, false);
+            }
+            if (fixed_geometry) {
                 GLM_TARGET(32, 64, 128, 2, true);
             } else {
                 GLM_TARGET(32, 64, 128, 2, false);

@@ -198,10 +198,26 @@ typedef __hip_bfloat16 hbf16;
 #endif
 
 #if FTRAIN_DSA_SUPPORTED_DEVICE
+#if defined(__gfx92a__)
+template<typename Vec4>
+__device__ __forceinline__ static void idxb_atomic_add_contiguous(float* dst, Vec4 value) {
+    #pragma unroll
+    for (int element = 0; element < 4; ++element)
+        atomicAdd(dst + element, value[element]);
+}
+#endif
+
 using dm_floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 
 __device__ __forceinline__ static void dm_atomic_add_mmac_row(float* row16, int g, float x0, float x1, float x2,
                                                               float x3) {
+#if defined(__gfx92a__)
+    float* dst = row16 + g;
+    atomicAdd(dst, x0);
+    atomicAdd(dst + 4, x1);
+    atomicAdd(dst + 8, x2);
+    atomicAdd(dst + 12, x3);
+#else
     const float p0 = __shfl_xor(x0, 16, 64);
     const float p1 = __shfl_xor(x1, 16, 64);
     const float p2 = __shfl_xor(x2, 16, 64);
@@ -219,11 +235,8 @@ __device__ __forceinline__ static void dm_atomic_add_mmac_row(float* row16, int 
     v[1] = (g & 2) ? q3 : y1;
     v[2] = (g & 2) ? y2 : q0;
     v[3] = (g & 2) ? y3 : q1;
-#        if defined(__gfx938__)
-    __builtin_hcu_global_atomic_fadd_f32_x4(row16 + 4 * g, v);
-#        else
     __builtin_amdgcn_global_atomic_fadd_v4f32((dm_floatx4*)(row16 + 4 * g), v);
-#        endif
+#endif
 }
 
 __device__ __forceinline__ static void dm_load_k_from(hbf16* k_lds, const bf16* __restrict__ krow, int chunk, int ck,
@@ -597,7 +610,7 @@ using idxb_floatx4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 // four participating lanes into contiguous four-float groups before the
 // native x4 global atomic on the supported gfx936/gfx938 targets.
 __device__ __forceinline__ void idxb_atomic_add_mmac_row(float* row16, int g, float x0, float x1, float x2, float x3) {
-#if FTRAIN_DSA_SUPPORTED_DEVICE
+#if FTRAIN_DSA_SUPPORTED_DEVICE && !defined(__gfx92a__)
     const float p0 = __shfl_xor(x0, 16, 64);
     const float p1 = __shfl_xor(x1, 16, 64);
     const float p2 = __shfl_xor(x2, 16, 64);
@@ -630,7 +643,11 @@ __device__ __forceinline__ void idxb_atomic_add_sparse(float* row16, int g, floa
 #if FTRAIN_DSA_SUPPORTED_DEVICE
     if constexpr (SWIZZLED) {
         idxb_floatx4 v = {x0, x1, x2, x3};
+#if defined(__gfx92a__)
+        idxb_atomic_add_contiguous(row16 + 4 * g, v);
+#else
         __builtin_amdgcn_global_atomic_fadd_v4f32((idxb_floatx4*)(row16 + 4 * g), v);
+#endif
         return;
     }
 #endif
@@ -1210,12 +1227,20 @@ __global__ __launch_bounds__(256, 1) void dense_bwd_pair64_equal_kernel(
             uint64_t saved;
             // Source-backed no-return x4 atomic, probed on gfx936; no global-load
             // consumer follows until the explicit vmcnt(0) below.
+#if defined(__gfx92a__)
+            if ((live >> (threadIdx.x & 63)) & 1u) {
+                auto* dst = reinterpret_cast<float*>(address);
+                idxb_atomic_add_contiguous(dst, av[0]);
+                idxb_atomic_add_contiguous(dst + 64, av[1]);
+            }
+#else
             asm volatile("s_and_saveexec_b64 %[saved], %[live]\n\t"
                "global_atomic_add_f32_x4 %[addr], %[v0], off\n\t"
                "global_atomic_add_f32_x4 %[addr], %[v1], off offset:256\n\t"
                "s_mov_b64 exec, %[saved]"
       :[saved] "=&s"(saved)
       :[v0] "v"(av[0]),[v1] "v"(av[1]),[addr] "v"(address),[live] "s"(live):"exec","memory");
+#endif
             DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> adq[2];
 #    pragma unroll
             for (int hs = 0; hs < 2; hs++) {
@@ -1578,6 +1603,15 @@ __global__ __launch_bounds__(128, 1) void dense_bwd_two_wave_kernel(
             uint64_t saved;
             // Source-backed no-return x4 atomic, probed on gfx936; no global-load
             // consumer follows until the explicit vmcnt(0) below.
+#if defined(__gfx92a__)
+            if ((live >> (threadIdx.x & 63)) & 1u) {
+                auto* dst = reinterpret_cast<float*>(address);
+                idxb_atomic_add_contiguous(dst, av[0]);
+                idxb_atomic_add_contiguous(dst + 32, av[1]);
+                idxb_atomic_add_contiguous(dst + 64, av[2]);
+                idxb_atomic_add_contiguous(dst + 96, av[3]);
+            }
+#else
             asm volatile("s_and_saveexec_b64 %[saved], %[live]\n\t"
                    "global_atomic_add_f32_x4 %[addr], %[v0], off\n\t"
                    "global_atomic_add_f32_x4 %[addr], %[v1], off offset:128\n\t"
@@ -1586,6 +1620,7 @@ __global__ __launch_bounds__(128, 1) void dense_bwd_two_wave_kernel(
                    "s_mov_b64 exec, %[saved]"
           :[saved] "=&s"(saved)
           :[v0] "v"(av[0]),[v1] "v"(av[1]),[v2] "v"(av[2]),[v3] "v"(av[3]),[addr] "v"(address),[live] "s"(live):"exec","memory");
+#endif
         }
         DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> adq[2];
         typedef unsigned int mat4 __attribute__((ext_vector_type(4)));
@@ -1913,6 +1948,15 @@ __global__ __launch_bounds__(128, 1) void dense_bwd_pair32_kernel(
         uint64_t saved;
         // Source-backed no-return x4 atomic, probed on gfx936; no global-load
         // consumer follows until the explicit vmcnt(0) below.
+#if defined(__gfx92a__)
+        if ((live >> (threadIdx.x & 63)) & 1u) {
+            auto* dst = reinterpret_cast<float*>(address);
+            idxb_atomic_add_contiguous(dst, av[0]);
+            idxb_atomic_add_contiguous(dst + 32, av[1]);
+            idxb_atomic_add_contiguous(dst + 64, av[2]);
+            idxb_atomic_add_contiguous(dst + 96, av[3]);
+        }
+#else
         asm volatile("s_and_saveexec_b64 %[saved], %[live]\n\t"
                "global_atomic_add_f32_x4 %[addr], %[v0], off\n\t"
                "global_atomic_add_f32_x4 %[addr], %[v1], off offset:128\n\t"
@@ -1921,6 +1965,7 @@ __global__ __launch_bounds__(128, 1) void dense_bwd_pair32_kernel(
                "s_mov_b64 exec, %[saved]"
       :[saved] "=&s"(saved)
       :[v0] "v"(av[0]),[v1] "v"(av[1]),[v2] "v"(av[2]),[v3] "v"(av[3]),[addr] "v"(address),[live] "s"(live):"exec","memory");
+#endif
 #    pragma unroll
         for (int hs = 0; hs < 2; hs++) {
             DUFragment<matrix_a, 16, 16, 16, hbf16, row_major> adq;

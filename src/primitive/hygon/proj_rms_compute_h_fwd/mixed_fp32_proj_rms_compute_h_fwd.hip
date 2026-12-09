@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <math.h>
+#include <string_view>
 #include <type_traits>
 
 #include <hip/hip_bf16.h>
@@ -1283,3 +1284,12 @@ FTRAIN_INSTANTIATE_LAUNCH_SET_1(MixedFp32ProjRmsComputeHFwdV2FullK, FTRAIN_NUMER
 #undef FTRAIN_INSTANTIATE_STATE
 
 }  // namespace ftrain
+
+namespace ftrain::proj_rms_compute_h_fwd {
+
+bool isAiccBuild() noexcept {
+    constexpr std::string_view compiler_version = __clang_version__;
+    return compiler_version.find("/dcu-aicc/") != std::string_view::npos;
+}
+
+}  // namespace ftrain::proj_rms_compute_h_fwd

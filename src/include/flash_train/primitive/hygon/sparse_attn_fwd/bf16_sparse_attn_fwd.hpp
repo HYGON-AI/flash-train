@@ -17,11 +17,6 @@ namespace ftrain {
 const void* snapshotBf16SparseAttnKv(const Resources& resources, const void* kv,
                                     std::uint64_t workspace_bytes, std::uint64_t workspace_offset = 0);
 
-bool launchBf16SparseAttnMlaPrefix(FTrainStream stream, const void* q, const void* kv, const float* sink,
-                                const int* indices, const int* lengths, void* out, float* maximum, float* lse,
-                                float* prefix_lse, int prefix, int T, int H, int D, int S, int K, float scale,
-                                bool four_waves = false);
-
 bool bf16SparseAttnFwdLaunchFits(int width, int columns);
 
 bool bf16SparseAttnFwdSparseAttnFusedSupported();

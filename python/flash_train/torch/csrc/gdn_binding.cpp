@@ -12,16 +12,9 @@
 #include <tuple>
 #include <vector>
 
-namespace py = pybind11;
+#include <flash_train/flash_train.h>
 
-namespace flash_train_torch {
-void* prepareGdnPlan(int kind, const void* const* memory, const std::int64_t* const* dims,
-                     const std::uint8_t* ranks, const std::uint8_t* types, float scale,
-                     std::uint64_t* workspace_bytes, unsigned char* result);
-unsigned char executeGdnPlan(void* plan, void* workspace, std::uint64_t workspace_bytes, void* stream);
-void destroyGdnPlan(void* plan);
-const char* lastGdnMessage();
-}  // namespace flash_train_torch
+namespace py = pybind11;
 
 namespace {
 
@@ -29,9 +22,9 @@ struct Shape {
     std::int64_t b, s, h, hv, k, v;
 };
 
-void* currentStream() {
+FTrainStream currentStream() {
     py::object cuda = py::module_::import("torch").attr("cuda");
-    return reinterpret_cast<void*>(py::cast<std::uintptr_t>(cuda.attr("current_stream")().attr("cuda_stream")));
+    return reinterpret_cast<FTrainStream>(py::cast<std::uintptr_t>(cuda.attr("current_stream")().attr("cuda_stream")));
 }
 
 Shape checkQkv(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, bool fp32_allowed) {
@@ -68,16 +61,9 @@ float getScale(std::optional<double> scale, const Shape& shape) {
     return static_cast<float>(selected);
 }
 
-struct Plan {
-    void* handle = nullptr;
-    ~Plan() { flash_train_torch::destroyGdnPlan(handle); }
-};
-
 void run(int kind, const std::vector<at::Tensor>& ports, const at::Tensor& q, float scale) {
-    std::array<const void*, 14> memory{};
-    std::array<const std::int64_t*, 14> dims{};
+    std::array<FTrainStorageView, 14> views{};
     std::array<std::array<std::int64_t, 4>, 14> empty{};
-    std::array<std::uint8_t, 14> ranks{}, types{};
     for (std::size_t i = 0; i < ports.size(); ++i) {
         const auto& tensor = ports[i];
         if (tensor.defined()) {
@@ -86,29 +72,67 @@ void run(int kind, const std::vector<at::Tensor>& ports, const at::Tensor& q, fl
             TORCH_CHECK(tensor.dim() <= 4, "GDN port ", i, " has invalid rank");
             TORCH_CHECK(tensor.scalar_type() == at::kFloat || tensor.scalar_type() == at::kBFloat16,
                         "GDN port ", i, " has invalid dtype");
-            memory[i] = tensor.data_ptr();
-            dims[i] = tensor.sizes().data();
-            ranks[i] = static_cast<std::uint8_t>(tensor.dim());
-            types[i] = tensor.scalar_type() == at::kFloat ? 4 : 8;
+            views[i] = FTrainStorageView{tensor.data_ptr(), tensor.sizes().data(), nullptr,
+                                         static_cast<std::uint8_t>(tensor.dim()),
+                                         tensor.scalar_type() == at::kFloat ? FTRAIN_NUMERIC_TYPE_FP32
+                                                                            : FTRAIN_NUMERIC_TYPE_BF16,
+                                         FTRAIN_INDEX_TYPE_CONTINUOUS, false};
         } else {
+            // An absent optional state view: any single zero dimension is
+            // sufficient to signal absence (the element count is checked).
             empty[i] = {0, ports[2].size(2), q.size(3), ports[2].size(3)};
-            dims[i] = empty[i].data();
-            ranks[i] = 4;
-            types[i] = 4;
+            views[i] = FTrainStorageView{nullptr, empty[i].data(), nullptr, 4, FTRAIN_NUMERIC_TYPE_FP32,
+                                         FTRAIN_INDEX_TYPE_CONTINUOUS, false};
         }
     }
     std::uint64_t required = 0;
-    unsigned char status = 0;
-    Plan plan{flash_train_torch::prepareGdnPlan(kind, memory.data(), dims.data(), ranks.data(), types.data(),
-                                               scale, &required, &status)};
-    TORCH_CHECK(status == 0 && plan.handle, "GDN Plan: ", flash_train_torch::lastGdnMessage());
+    FTrainStatus status = FTRAIN_STATUS_SUCCESS;
+    switch (kind) {
+        case 0:
+            status = ftrainGdnForwardGetWorkspaceBytes(views[0], views[1], views[2], views[3], views[4], views[5],
+                                                       views[6], views[7], scale, &required);
+            break;
+        case 1:
+            status = ftrainGdnBackwardGetWorkspaceBytes(views[0], views[1], views[2], views[3], views[4], views[5],
+                                                        views[6], views[7], views[8], views[9], views[10],
+                                                        views[11], views[12], views[13], scale, &required);
+            break;
+        case 2:
+            status = ftrainGdn2ForwardGetWorkspaceBytes(views[0], views[1], views[2], views[3], views[4], views[5],
+                                                        views[6], scale, &required);
+            break;
+        default:
+            status = ftrainGdn2BackwardGetWorkspaceBytes(views[0], views[1], views[2], views[3], views[4], views[5],
+                                                         views[6], views[7], views[8], views[9], views[10],
+                                                         views[11], views[12], scale, &required);
+            break;
+    }
+    TORCH_CHECK(status == 0, "GDN workspace query: ", ftrainGetLastMessage());
     TORCH_CHECK(required <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
                 "GDN workspace size is too large");
     at::Tensor workspace;
     if (required) workspace = torch::empty({static_cast<std::int64_t>(required)}, q.options().dtype(at::kByte));
-    status = flash_train_torch::executeGdnPlan(plan.handle, required ? workspace.data_ptr() : nullptr,
-                                                required, currentStream());
-    TORCH_CHECK(status == 0, "GDN execution: ", flash_train_torch::lastGdnMessage());
+    switch (kind) {
+        case 0:
+            status = ftrainGdnForward(views[0], views[1], views[2], views[3], views[4], views[5], views[6], views[7],
+                                      scale, required ? workspace.data_ptr() : nullptr, required, currentStream());
+            break;
+        case 1:
+            status = ftrainGdnBackward(views[0], views[1], views[2], views[3], views[4], views[5], views[6],
+                                       views[7], views[8], views[9], views[10], views[11], views[12], views[13],
+                                       scale, required ? workspace.data_ptr() : nullptr, required, currentStream());
+            break;
+        case 2:
+            status = ftrainGdn2Forward(views[0], views[1], views[2], views[3], views[4], views[5], views[6], scale,
+                                       required ? workspace.data_ptr() : nullptr, required, currentStream());
+            break;
+        default:
+            status = ftrainGdn2Backward(views[0], views[1], views[2], views[3], views[4], views[5], views[6],
+                                        views[7], views[8], views[9], views[10], views[11], views[12], scale,
+                                        required ? workspace.data_ptr() : nullptr, required, currentStream());
+            break;
+    }
+    TORCH_CHECK(status == 0, "GDN execution: ", ftrainGetLastMessage());
 }
 
 std::tuple<at::Tensor, std::optional<at::Tensor>> gdnForward(

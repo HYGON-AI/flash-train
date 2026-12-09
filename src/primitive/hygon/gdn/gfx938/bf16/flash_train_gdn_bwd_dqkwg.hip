@@ -427,7 +427,7 @@ extern "C" int flash_train_gdn_bwd_dqkwg_bf16(const FlashTrainGDNBwdDqkwgArgs* a
     if (!a || !a->q || !a->k || !a->v_new || !a->do_ || !a->dv2 || !a->h || !a->dh || !a->gc || !a->dq ||
         !a->dk || !a->dw || !a->dg)
         return 1;
-    if (a->S % kC || a->HV % a->H || a->B <= 0 || a->S <= 0) return 2;
+    if (a->H <= 0 || a->HV <= 0 || a->S % kC || a->HV % a->H || a->B <= 0 || a->S <= 0) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((a->K / kKH) * (a->S / kC) * a->B * a->HV));
 #define L(KK, VV)                                                                                          \

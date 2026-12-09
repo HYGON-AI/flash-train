@@ -507,4 +507,23 @@ TEST(GdnApi, PlatformShapeMatrixPlanCoverage) {
     }
 }
 
+TEST(GdnApi, ForwardWorkspaceQuery) {
+    // The GetWorkspaceBytes queries build the same selection as the matching
+    // call and report primitive 0's required bytes without executing; a null
+    // output pointer is rejected as invalid input.
+    auto specs = ftrain_test::ports<ftrain::OperationKind::kGdnForward>();
+    std::array<FTrainStorageView, 8> views{};
+    for (std::size_t i = 0; i < specs.size(); ++i) views[i] = StagedCase<ftrain::OperationKind::kGdnForward>::view(specs[i]);
+    std::uint64_t bytes = 0;
+    ASSERT_EQ(ftrainGdnForwardGetWorkspaceBytes(views[0], views[1], views[2], views[3], views[4], views[5], views[6],
+                                                views[7], 0.5F, &bytes),
+              FTRAIN_STATUS_SUCCESS);
+    // The reported size is route and architecture dependent (the gfx938
+    // fused entry manages its own route workspace); only the null-check
+    // contract is asserted unconditionally here.
+    EXPECT_EQ(ftrainGdnForwardGetWorkspaceBytes(views[0], views[1], views[2], views[3], views[4], views[5], views[6],
+                                                views[7], 0.5F, nullptr),
+              FTRAIN_STATUS_INVALID_ARGUMENT);
+}
+
 }  // namespace

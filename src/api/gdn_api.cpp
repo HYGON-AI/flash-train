@@ -59,7 +59,7 @@ const GdnEntry<Kind>& entry() {
 
 template<OperationKind Kind>
 FTrainStatus run(const std::array<FTrainStorageView, GdnEntry<Kind>::kPorts>& views, float scale,
-                 void* workspace, std::uint64_t workspace_bytes, FTrainStream stream) {
+                 uint64_t* query_bytes, void* workspace, std::uint64_t workspace_bytes, FTrainStream stream) {
     const auto& role = entry<Kind>();
     if (role.status != FTRAIN_STATUS_SUCCESS) return role.status;
 
@@ -77,7 +77,9 @@ FTrainStatus run(const std::array<FTrainStorageView, GdnEntry<Kind>::kPorts>& vi
     }
     if (status == FTRAIN_STATUS_SUCCESS) status = ftrainPlanCreate(&plan, args);
     if (status == FTRAIN_STATUS_SUCCESS) {
-        status = ftrainPlanExecutePrimitive(plan, 0, workspace, workspace_bytes, stream);
+        status = query_bytes != nullptr
+                     ? ftrainPlanGetPrimitiveRequiredWorkspaceBytes(plan, 0, query_bytes)
+                     : ftrainPlanExecutePrimitive(plan, 0, workspace, workspace_bytes, stream);
     }
 
     const Result failure = status != FTRAIN_STATUS_SUCCESS ? getLastResult() : Result{};
@@ -95,8 +97,8 @@ extern "C" FTrainStatus ftrainGdnForward(FTrainStorageView q, FTrainStorageView 
                                         FTrainStorageView out, FTrainStorageView ht, float scale, void* workspace,
                                         uint64_t workspace_bytes, FTrainStream stream) {
     ftrain::ScopedTraceRange trace_range{"ftrainGdnForward"};
-    return ftrain::run<ftrain::OperationKind::kGdnForward>({q, k, v, g, beta, h0, out, ht}, scale, workspace,
-                                                          workspace_bytes, stream);
+    return ftrain::run<ftrain::OperationKind::kGdnForward>({q, k, v, g, beta, h0, out, ht}, scale, nullptr,
+                                                          workspace, workspace_bytes, stream);
 }
 
 extern "C" FTrainStatus ftrainGdnBackward(FTrainStorageView q, FTrainStorageView k, FTrainStorageView v,
@@ -107,7 +109,8 @@ extern "C" FTrainStatus ftrainGdnBackward(FTrainStorageView q, FTrainStorageView
                                          uint64_t workspace_bytes, FTrainStream stream) {
     ftrain::ScopedTraceRange trace_range{"ftrainGdnBackward"};
     return ftrain::run<ftrain::OperationKind::kGdnBackward>(
-        {q, k, v, g, beta, do_, h0, dht, dq, dk, dv, dg, dbeta, dh0}, scale, workspace, workspace_bytes, stream);
+        {q, k, v, g, beta, do_, h0, dht, dq, dk, dv, dg, dbeta, dh0}, scale, nullptr, workspace, workspace_bytes,
+        stream);
 }
 
 extern "C" FTrainStatus ftrainGdn2Forward(FTrainStorageView q, FTrainStorageView k, FTrainStorageView v,
@@ -115,7 +118,7 @@ extern "C" FTrainStatus ftrainGdn2Forward(FTrainStorageView q, FTrainStorageView
                                          FTrainStorageView out, float scale, void* workspace,
                                          uint64_t workspace_bytes, FTrainStream stream) {
     ftrain::ScopedTraceRange trace_range{"ftrainGdn2Forward"};
-    return ftrain::run<ftrain::OperationKind::kGdn2Forward>({q, k, v, g, b, w, out}, scale, workspace,
+    return ftrain::run<ftrain::OperationKind::kGdn2Forward>({q, k, v, g, b, w, out}, scale, nullptr, workspace,
                                                            workspace_bytes, stream);
 }
 
@@ -127,5 +130,67 @@ extern "C" FTrainStatus ftrainGdn2Backward(FTrainStorageView q, FTrainStorageVie
                                           uint64_t workspace_bytes, FTrainStream stream) {
     ftrain::ScopedTraceRange trace_range{"ftrainGdn2Backward"};
     return ftrain::run<ftrain::OperationKind::kGdn2Backward>(
-        {q, k, v, g, b, w, do_, dq, dk, dv, dg, db, dw}, scale, workspace, workspace_bytes, stream);
+        {q, k, v, g, b, w, do_, dq, dk, dv, dg, db, dw}, scale, nullptr, workspace, workspace_bytes, stream);
+}
+
+extern "C" FTrainStatus ftrainGdnForwardGetWorkspaceBytes(FTrainStorageView q, FTrainStorageView k,
+                                                          FTrainStorageView v, FTrainStorageView g,
+                                                          FTrainStorageView beta, FTrainStorageView h0,
+                                                          FTrainStorageView out, FTrainStorageView ht,
+                                                          float scale, uint64_t* workspace_bytes) {
+    ftrain::ScopedTraceRange trace_range{"ftrainGdnForwardGetWorkspaceBytes"};
+    if (workspace_bytes == nullptr) {
+        ftrain::setLastResult(FTRAIN_STATUS_INVALID_ARGUMENT, "GDN: workspace_bytes must not be null");
+        return FTRAIN_STATUS_INVALID_ARGUMENT;
+    }
+    return ftrain::run<ftrain::OperationKind::kGdnForward>({q, k, v, g, beta, h0, out, ht}, scale, workspace_bytes,
+                                                           nullptr, 0, nullptr);
+}
+
+extern "C" FTrainStatus ftrainGdnBackwardGetWorkspaceBytes(FTrainStorageView q, FTrainStorageView k,
+                                                           FTrainStorageView v, FTrainStorageView g,
+                                                           FTrainStorageView beta, FTrainStorageView do_,
+                                                           FTrainStorageView h0, FTrainStorageView dht,
+                                                           FTrainStorageView dq, FTrainStorageView dk,
+                                                           FTrainStorageView dv, FTrainStorageView dg,
+                                                           FTrainStorageView dbeta, FTrainStorageView dh0,
+                                                           float scale, uint64_t* workspace_bytes) {
+    ftrain::ScopedTraceRange trace_range{"ftrainGdnBackwardGetWorkspaceBytes"};
+    if (workspace_bytes == nullptr) {
+        ftrain::setLastResult(FTRAIN_STATUS_INVALID_ARGUMENT, "GDN: workspace_bytes must not be null");
+        return FTRAIN_STATUS_INVALID_ARGUMENT;
+    }
+    return ftrain::run<ftrain::OperationKind::kGdnBackward>(
+        {q, k, v, g, beta, do_, h0, dht, dq, dk, dv, dg, dbeta, dh0}, scale, workspace_bytes, nullptr, 0, nullptr);
+}
+
+extern "C" FTrainStatus ftrainGdn2ForwardGetWorkspaceBytes(FTrainStorageView q, FTrainStorageView k,
+                                                           FTrainStorageView v, FTrainStorageView g,
+                                                           FTrainStorageView b, FTrainStorageView w,
+                                                           FTrainStorageView out, float scale,
+                                                           uint64_t* workspace_bytes) {
+    ftrain::ScopedTraceRange trace_range{"ftrainGdn2ForwardGetWorkspaceBytes"};
+    if (workspace_bytes == nullptr) {
+        ftrain::setLastResult(FTRAIN_STATUS_INVALID_ARGUMENT, "GDN2: workspace_bytes must not be null");
+        return FTRAIN_STATUS_INVALID_ARGUMENT;
+    }
+    return ftrain::run<ftrain::OperationKind::kGdn2Forward>({q, k, v, g, b, w, out}, scale, workspace_bytes, nullptr,
+                                                            0, nullptr);
+}
+
+extern "C" FTrainStatus ftrainGdn2BackwardGetWorkspaceBytes(FTrainStorageView q, FTrainStorageView k,
+                                                            FTrainStorageView v, FTrainStorageView g,
+                                                            FTrainStorageView b, FTrainStorageView w,
+                                                            FTrainStorageView do_, FTrainStorageView dq,
+                                                            FTrainStorageView dk, FTrainStorageView dv,
+                                                            FTrainStorageView dg, FTrainStorageView db,
+                                                            FTrainStorageView dw, float scale,
+                                                            uint64_t* workspace_bytes) {
+    ftrain::ScopedTraceRange trace_range{"ftrainGdn2BackwardGetWorkspaceBytes"};
+    if (workspace_bytes == nullptr) {
+        ftrain::setLastResult(FTRAIN_STATUS_INVALID_ARGUMENT, "GDN2: workspace_bytes must not be null");
+        return FTRAIN_STATUS_INVALID_ARGUMENT;
+    }
+    return ftrain::run<ftrain::OperationKind::kGdn2Backward>(
+        {q, k, v, g, b, w, do_, dq, dk, dv, dg, db, dw}, scale, workspace_bytes, nullptr, 0, nullptr);
 }

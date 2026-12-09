@@ -182,7 +182,7 @@ __global__ __launch_bounds__(kThreads) void gdn_bwd_dv_local_kernel(
 
 extern "C" int flash_train_gdn_bwd_dv_local_bf16(const FlashTrainGDNBwdDvLocalArgs* a, void* stream) {
     if (!a || !a->q || !a->k || !a->do_ || !a->gc || !a->dv_local) return 1;
-    if (a->S % kC || a->HV % a->H || a->B <= 0 || a->S <= 0) return 2;
+    if (a->H <= 0 || a->HV <= 0 || a->S % kC || a->HV % a->H || a->B <= 0 || a->S <= 0) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((a->S / kC) * a->B * a->HV));
 #define L(KK, VV)                                                                                \

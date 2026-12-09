@@ -21,5 +21,5 @@ else:
     )
 
 from .das_train_ops_torch import TensorLayout
-from .das_train_ops_torch import AGDispatchGroupGemm, GroupGemmCombineRS, A2ADispatchGroupGemm, GroupGemmCombineRSA2A
+from .das_train_ops_torch import DispatchGroupGemm, GroupGemmCombine
 

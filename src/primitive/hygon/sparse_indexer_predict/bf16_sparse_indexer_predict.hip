@@ -378,10 +378,449 @@ __global__ __launch_bounds__(NT, 1) void index_score(const bf* q, const bf* kv, 
     }
 }
 
+#if defined(__gfx936__) || defined(__gfx938__)
+// Each wave owns 32 keys and computes both 16-head groups. The two waves
+// read and write disjoint LDS regions, so only wave-local waits are needed.
+__global__ __launch_bounds__(128, 1) void index_score_wave_local(
+    const bf* q, const bf* kv, const bf* weights, const int* indices, float* output,
+    int S, float scale, const int* shared_groups) {
+    constexpr int H = 32, D = 128, K = 2048, StripeSize = 1024;
+    constexpr int WaveStageSize = 1024, WaveLdsSize = 4 * WaveStageSize;
+    const int t = blockIdx.x;
+#if __clang_major__ >= 22 && (defined(__gfx938__) || defined(__gfx936__))
+    if (shared_groups) {
+        const int state = shared_groups[t / 4];
+        if ((state & 1) || (state & 12) == 12) return;
+    }
 #else
+    if (shared_groups && shared_groups[t / 4]) return;
+#endif
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int r = lane & 15, g = lane >> 4;
+    const auto* const row_indices = indices + size_t(t) * K;
+    auto* const row_scores = output + size_t(t) * K;
+    __shared__ __align__(16) bf sm[2 * WaveLdsSize];
+    bf* const wave_lds = sm + wave * WaveLdsSize;
+    auto* const sums = reinterpret_cast<float*>(wave_lds);
+    const unsigned long long ka = (unsigned long long)kv;
+    const Desc kd = {(int)ka, (int)((ka >> 32) | 0x40000000u), (int)0x80000000u, 0x00020000};
+    using U4 = unsigned int __attribute__((ext_vector_type(4)));
+
+    AF qf[2][D / 16];
+    float weight[2];
+#    pragma unroll
+    for (int h_group = 0; h_group < 2; ++h_group) {
+        const int h = h_group * 16 + r;
+#        pragma unroll
+        for (int j = 0; j < D / 32; ++j) {
+            U4 value = *reinterpret_cast<const U4*>(q + (size_t(t) * H + h) * D + j * 32 + g * 8);
+            asm volatile("" : "+v"(value)::"memory");
+            *reinterpret_cast<unsigned long long*>(&qf[h_group][j * 2].x[0]) =
+                reinterpret_cast<const unsigned long long*>(&value)[0];
+            *reinterpret_cast<unsigned long long*>(&qf[h_group][j * 2 + 1].x[0]) =
+                reinterpret_cast<const unsigned long long*>(&value)[1];
+        }
+        weight[h_group] = (float)weights[size_t(t) * H + h];
+    }
+
+    const int flat = lane * 8;
+    const int unswizzled = flat ^ ((flat >> 6 & 7) << 3);
+    const int load_row = unswizzled / 32, load_col = unswizzled % 32;
+    int frag_a[2];
+#    pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+        const int a = (tile * 16 + r) * 32 + g * 8;
+        frag_a[tile] = a ^ ((a >> 6 & 7) << 3);
+    }
+    asm volatile("" ::"v"(frag_a[0]), "v"(frag_a[1]) : "memory");
+
+    const int stripe_start = blockIdx.y * StripeSize;
+    for (int base = stripe_start; base < stripe_start + StripeSize; base += 64) {
+        const int position = base + wave * 32 + (lane & 31);
+        const int index = row_indices[position];
+        const bool valid = index >= 0 && index < S;
+        const unsigned valid_mask = (unsigned)__ballot(valid);
+        if (!valid_mask) {
+            if (lane < 32) row_scores[position] = -INFINITY;
+            continue;
+        }
+
+        const int key0 = __shfl(index, load_row);
+        const int key1 = __shfl(index, load_row + 16);
+        const int row_off0 = (key0 >= 0 && key0 < S) ? key0 * (D * 2) + load_col * 2 : -1;
+        const int row_off1 = (key1 >= 0 && key1 < S) ? key1 * (D * 2) + load_col * 2 : -1;
+#        pragma unroll
+        for (int j = 0; j < D / 32; ++j) {
+            ld(kd, row_off0 < 0 ? -1 : row_off0 + j * 64, wave_lds + j * WaveStageSize);
+            ld(kd, row_off1 < 0 ? -1 : row_off1 + j * 64, wave_lds + j * WaveStageSize + 512);
+        }
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+
+        CF scores[2][2];
+#        pragma unroll
+        for (int h_group = 0; h_group < 2; ++h_group) {
+#            pragma unroll
+            for (int tile = 0; tile < 2; ++tile) du_fill_fragment(scores[h_group][tile], 0.f);
+        }
+#        pragma unroll
+        for (int j = 0; j < D / 32; ++j) {
+#            pragma unroll
+            for (int tile = 0; tile < 2; ++tile) {
+                const U4 value = *reinterpret_cast<const U4*>(wave_lds + j * WaveStageSize + frag_a[tile]);
+                BC b0, b1;
+                *reinterpret_cast<unsigned long long*>(&b0.x[0]) =
+                    reinterpret_cast<const unsigned long long*>(&value)[0];
+                *reinterpret_cast<unsigned long long*>(&b1.x[0]) =
+                    reinterpret_cast<const unsigned long long*>(&value)[1];
+#                pragma unroll
+                for (int h_group = 0; h_group < 2; ++h_group) {
+                    auto& score = scores[h_group][tile];
+                    du_mma_sync(score, qf[h_group][j * 2], b0, score);
+                    du_mma_sync(score, qf[h_group][j * 2 + 1], b1, score);
+                }
+            }
+        }
+
+#        pragma unroll
+        for (int tile = 0; tile < 2; ++tile) {
+#            pragma unroll
+            for (int z = 0; z < 4; z += 2) {
+                const int slot0 = tile * 16 + g + 4 * z;
+                const int slot1 = slot0 + 4;
+                const bool valid0 = (valid_mask >> slot0) & 1u;
+                const bool valid1 = (valid_mask >> slot1) & 1u;
+                saf_f2 partial[2];
+#                pragma unroll
+                for (int h_group = 0; h_group < 2; ++h_group) {
+                    auto& v = partial[h_group];
+                    v = {0.f, 0.f};
+                    const float x = scores[h_group][tile].x[z] * scale;
+                    const float y = scores[h_group][tile].x[z + 1] * scale;
+                    const float vx = (x > 0 || isnan(x)) ? x : 0.f;
+                    const float vy = (y > 0 || isnan(y)) ? y : 0.f;
+                    v[0] += valid0 ? vx * weight[h_group] : 0.f;
+                    v[1] += valid1 ? vy * weight[h_group] : 0.f;
+#                    pragma unroll
+                    for (int offset = 8; offset; offset >>= 1)
+                        v = saf_pk_add(v, (saf_f2){target_xor<2>(v[0], offset), target_xor<2>(v[1], offset)});
+                }
+                const auto both_heads = saf_pk_add(partial[0], partial[1]);
+                if (r == 0) {
+                    sums[slot0] = both_heads[0];
+                    sums[slot1] = both_heads[1];
+                }
+            }
+        }
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        if (lane < 32) row_scores[position] = valid ? sums[lane] : -INFINITY;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    }
+}
+#else
+__global__ void index_score_wave_local(const bf*, const bf*, const bf*, const int*, float*, int, float, const int*) {}
+#endif
+
+#if __clang_major__ >= 22
+__global__ __launch_bounds__(512, 1) void index_score_bitmap_selected(
+    const bf* q, const bf* kv, const bf* weights, const int* indices, float* output, int* shared_groups) {
+#if defined(__gfx938__) || defined(__gfx936__)
+    constexpr int Heads = 32, Width = 128, Keys = 4096, Slots = 2048;
+    constexpr int WaveSize = 64, Rows = 8, StageSize = 2048;
+    const int group = 511 - blockIdx.x;
+    const int first_group = group * 2;
+    const int first_state = shared_groups[first_group];
+    const int second_state = shared_groups[first_group + 1];
+    if (first_state && second_state) return;
+    const int lane = threadIdx.x & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const bool needs_score = (wave < 4 ? first_state : second_state) == 0;
+    const int head = lane & 15, fragment_group = lane >> 4;
+    const int row = group * Rows + wave;
+    const int* row_indices = indices + size_t(row) * Slots;
+    float* row_scores = output + size_t(row) * Slots;
+
+    __shared__ unsigned members[Rows][Keys / 32];
+    __shared__ int limits[Rows];
+    __shared__ __align__(16) bf staging[4 * StageSize];
+
+    for (int word = lane; word < Keys / 32; word += WaveSize) members[wave][word] = 0;
+    __syncthreads();
+    int limit = 0;
+    bool duplicate = false;
+    for (int slot = lane; needs_score && slot < Slots; slot += WaveSize) {
+        const int key = row_indices[slot];
+        if (key >= 0 && key < Keys) {
+            const unsigned bit = 1u << (key & 31);
+            const unsigned previous = atomicOr(&members[wave][key >> 5], bit);
+            duplicate |= (previous & bit) != 0;
+            limit = max(limit, key + 1);
+        }
+    }
+    for (int offset = 32; offset; offset >>= 1) limit = max(limit, __shfl_xor(limit, offset));
+    const bool repeated = __any(duplicate);
+    if (lane == 0) limits[wave] = repeated || !needs_score ? -1 : limit;
+    __syncthreads();
+    const bool first_ready = (limits[0] | limits[1] | limits[2] | limits[3]) >= 0;
+    const bool second_ready = (limits[4] | limits[5] | limits[6] | limits[7]) >= 0;
+    if (!first_ready && !second_ready) return;
+    const int first_limit = max(max(limits[0], limits[1]), max(limits[2], limits[3]));
+    const int second_limit = max(max(limits[4], limits[5]), max(limits[6], limits[7]));
+    const int loop_limit = max(first_ready ? first_limit : 0, second_ready ? second_limit : 0);
+    const bool ready = wave < 4 ? first_ready : second_ready;
+    // Retire all reads before reusing limits for the final nonfinite flags.
+    // Nonempty tiles already synchronize before that reuse.
+    if (loop_limit == 0) __syncthreads();
+
+    const unsigned long long address = reinterpret_cast<unsigned long long>(kv);
+    const Desc descriptor = {(int)address, (int)((address >> 32) | 0x40000000u), (int)0x80000000u, 0x00020000};
+    using U4 = unsigned int __attribute__((ext_vector_type(4)));
+    BC query[2][Width / 16];
+    float weight[2][4];
+#pragma unroll
+    for (int hp = 0; hp < Heads / 16; ++hp) {
+        const int h = head + hp * 16;
+        const auto* vector_ptr = reinterpret_cast<const U4*>(q + (size_t(row) * Heads + h) * Width + fragment_group * 8);
+        U4 v0 = vector_ptr[0], v1 = vector_ptr[4], v2 = vector_ptr[8], v3 = vector_ptr[12];
+        asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3) :: "memory");
+        const U4 vectors[4] = {v0, v1, v2, v3};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            *reinterpret_cast<unsigned long long*>(&query[hp][2 * j].x[0]) =
+                reinterpret_cast<const unsigned long long*>(&vectors[j])[0];
+            *reinterpret_cast<unsigned long long*>(&query[hp][2 * j + 1].x[0]) =
+                reinterpret_cast<const unsigned long long*>(&vectors[j])[1];
+        }
+        const float local = (float)weights[size_t(row) * Heads + h];
+#pragma unroll
+        for (int z = 0; z < 4; ++z) weight[hp][z] = __shfl(local, fragment_group + 4 * z);
+    }
+    const int flat = lane * 8;
+    const int unswizzled = flat ^ ((flat >> 6 & 7) << 3);
+    const int load_row = wave * 16 + unswizzled / 32;
+    const int load_col = unswizzled % 32;
+    int fragments[4];
+#pragma unroll
+    for (int tile = 0; tile < 4; ++tile) {
+        const int offset = (tile * 16 + head) * 32 + fragment_group * 8;
+        fragments[tile] = offset ^ ((offset >> 6 & 7) << 3);
+    }
+    asm volatile("" :: "v"(fragments[0]), "v"(fragments[1]), "v"(fragments[2]), "v"(fragments[3]) : "memory");
+
+    bool exceptional = false;
+    unsigned written = 0;
+    for (int base = 0; base < loop_limit; base += WaveSize) {
+        if (wave < 4) {
+            const int source = base + load_row;
+#pragma unroll
+            for (int stage = 0; stage < 4; ++stage) {
+                const int offset = source < loop_limit ? source * (Width * 2) + stage * 64 + load_col * 2 : -1;
+                ld(descriptor, offset, staging + stage * StageSize + wave * 512);
+            }
+        }
+        waitn(0);
+        CF dots[2][4];
+#pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            du_fill_fragment(dots[0][tile], 0.f);
+            du_fill_fragment(dots[1][tile], 0.f);
+        }
+#pragma unroll
+        for (int stage = 0; stage < 4; ++stage) {
+#pragma unroll
+            for (int tile = 0; tile < 4; tile += 2) {
+                AF packed[2][2];
+#pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const auto vec = *reinterpret_cast<const U4*>(staging + stage * StageSize + fragments[tile + pair]);
+                    *reinterpret_cast<unsigned long long*>(&packed[pair][0].x[0]) =
+                        reinterpret_cast<const unsigned long long*>(&vec)[0];
+                    *reinterpret_cast<unsigned long long*>(&packed[pair][1].x[0]) =
+                        reinterpret_cast<const unsigned long long*>(&vec)[1];
+                }
+#pragma unroll
+                for (int half = 0; half < 2; ++half)
+#pragma unroll
+                    for (int pair = 0; pair < 2; ++pair)
+#pragma unroll
+                        for (int hp = 0; hp < 2; ++hp)
+                            du_mma_sync(dots[hp][tile + pair], packed[pair][half], query[hp][stage * 2 + half],
+                                        dots[hp][tile + pair]);
+            }
+        }
+        bar();
+        float* sums = reinterpret_cast<float*>(staging) + wave * 512;
+#pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            const int permuted_group = fragment_group ^ (head >> 3);
+            const int key_offset = (permuted_group >> 1) * 256 +
+                                   (tile * 16 + head) * 4 + (permuted_group & 1) * 2;
+            saf_f2 head_sums;
+#pragma unroll
+            for (int hp = 0; hp < 2; ++hp) {
+                saf_f2 a01, a23;
+#pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    const float a = dots[hp][tile].x[z], b = dots[hp][tile].x[z + 2];
+                    a01[z] = (a > 0 || isnan(a)) ? a : 0.f;
+                    a23[z] = (b > 0 || isnan(b)) ? b : 0.f;
+                }
+                const auto pair = saf_pk_add(
+                    saf_pk_mul(a01, (saf_f2){weight[hp][0], weight[hp][1]}),
+                    saf_pk_mul(a23, (saf_f2){weight[hp][2], weight[hp][3]}));
+                head_sums[hp] = pair[0] + pair[1];
+            }
+            *reinterpret_cast<saf_f2*>(sums + key_offset) = head_sums;
+        }
+        bar();
+        const unsigned low = __builtin_amdgcn_readfirstlane(members[wave][base >> 5]);
+        const unsigned high = __builtin_amdgcn_readfirstlane(members[wave][(base >> 5) + 1]);
+        const unsigned word = lane < 32 ? low : high;
+        if (ready && (word & (1u << (lane & 31)))) {
+            using Float4 = float __attribute__((ext_vector_type(4)));
+            const auto p0 = *reinterpret_cast<const Float4*>(sums + lane * 4);
+            const auto p1 = *reinterpret_cast<const Float4*>(sums + 256 + lane * 4);
+            const auto even = saf_pk_add((saf_f2){p0[0], p0[1]}, (saf_f2){p1[0], p1[1]});
+            const auto odd = saf_pk_add((saf_f2){p0[2], p0[3]}, (saf_f2){p1[2], p1[3]});
+            const auto heads = saf_pk_add(even, odd);
+            const float score = heads[0] + heads[1];
+            const unsigned rank = __builtin_amdgcn_mbcnt_hi(high, __builtin_amdgcn_mbcnt_lo(low, 0));
+            exceptional |= !isfinite(score);
+            row_scores[written + rank] = score;
+        }
+        written += __popc(low) + __popc(high);
+        bar();
+    }
+
+    const bool nonfinite = __any(exceptional);
+    if (lane == 0) limits[wave] = nonfinite;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (first_ready && !(limits[0] | limits[1] | limits[2] | limits[3])) shared_groups[first_group] = 12;
+        if (second_ready && !(limits[4] | limits[5] | limits[6] | limits[7])) shared_groups[first_group + 1] = 12;
+    }
+
+    {
+        const bool normalize = ready && !(
+            wave < 4 ? limits[0] | limits[1] | limits[2] | limits[3]
+                     : limits[4] | limits[5] | limits[6] | limits[7]);
+        int* offsets = reinterpret_cast<int*>(staging) + wave * (Keys / 32);
+
+        if (normalize) {
+            const unsigned low = __popc(members[wave][lane]);
+            const unsigned high = __popc(members[wave][lane + 64]);
+            unsigned low_prefix = low, high_prefix = high;
+#pragma unroll
+            for (int shift = 1; shift < WaveSize; shift <<= 1) {
+                const unsigned previous_low = __shfl_up(low_prefix, shift);
+                const unsigned previous_high = __shfl_up(high_prefix, shift);
+                if (lane >= shift) {
+                    low_prefix += previous_low;
+                    high_prefix += previous_high;
+                }
+            }
+            offsets[lane] = low_prefix - low;
+            offsets[lane + 64] = __shfl(low_prefix, 63) + high_prefix - high;
+        }
+        // Both the rank table and the compact logits must be visible to the gather.
+        waitn(0);
+
+        float scores[Slots / WaveSize];
+        unsigned valid = 0;
+        float peak = -INFINITY;
+        if (normalize) {
+#pragma unroll
+            for (int chunk = 0; chunk < Slots / WaveSize; ++chunk) {
+                const int key = row_indices[lane + chunk * WaveSize];
+                float score = -INFINITY;
+                if (key >= 0 && key < Keys) {
+                    const int word = key >> 5;
+                    const unsigned lower = (1u << (key & 31)) - 1;
+                    score = row_scores[offsets[word] + __popc(members[wave][word] & lower)];
+                    valid |= 1u << chunk;
+                }
+                scores[chunk] = score;
+                peak = fmaxf(peak, score);
+            }
+        }
+        // Every lane reads its logits before any original slot can be overwritten.
+        waitn(0);
+
+        if (normalize) {
+#pragma unroll
+            for (int shift = 32; shift; shift >>= 1) peak = fmaxf(peak, __shfl_xor(peak, shift));
+            float sum = 0.f;
+#pragma unroll
+            for (int chunk = 0; chunk < Slots / WaveSize; ++chunk) {
+                scores[chunk] = expf(scores[chunk] - peak);
+                sum += scores[chunk];
+            }
+#pragma unroll
+            for (int shift = 32; shift; shift >>= 1) sum += __shfl_xor(sum, shift);
+#pragma unroll
+            for (int chunk = 0; chunk < Slots / WaveSize; ++chunk) {
+                row_scores[lane + chunk * WaveSize] = (valid & (1u << chunk)) ? scores[chunk] / sum : 0.f;
+            }
+        }
+    }
+#endif
+}
+#endif
+
+
+// A stripe writes logits into the output rows, as in the original CTA.
+// Reuse the original first-wave reduction order once all stripes complete.
+// Each lane keeps its 32 positions in registers across both reductions.
+__global__ __launch_bounds__(64) void normalize_striped_scores(
+    const int* indices, float* output, int T, int S, const int* shared_groups) {
+    constexpr int K = 2048;
+
+    const int row = blockIdx.x, lane = threadIdx.x;
+#if __clang_major__ >= 22 && (defined(__gfx938__) || defined(__gfx936__))
+    if (shared_groups) {
+        const int state = shared_groups[(row / T) * ((T + 3) / 4) + (row % T) / 4];
+        if (state == 1 || state == 3 || state == 12) return;
+    }
+#else
+    if (shared_groups && shared_groups[(row / T) * ((T + 3) / 4) + (row % T) / 4]) return;
+#endif
+    auto* const row_scores = output + size_t(row) * K;
+    const auto* const row_indices = indices + size_t(row) * K;
+
+    float scores[K / 64];
+    float peak = -INFINITY;
+#    pragma unroll
+    for (int slot = 0; slot < K / 64; ++slot) {
+        scores[slot] = row_scores[lane + slot * 64];
+        peak = fmaxf(peak, scores[slot]);
+    }
+    for (int offset = 32; offset; offset >>= 1) peak = fmaxf(peak, __shfl_xor(peak, offset));
+
+    float sum = 0.f;
+#    pragma unroll
+    for (int slot = 0; slot < K / 64; ++slot) {
+        scores[slot] = expf(scores[slot] - peak);
+        sum += scores[slot];
+    }
+    for (int offset = 32; offset; offset >>= 1) sum += __shfl_xor(sum, offset);
+
+#    pragma unroll
+    for (int slot = 0; slot < K / 64; ++slot) {
+        const int position = lane + slot * 64;
+        const int index = row_indices[position];
+        row_scores[position] = (index < 0 || index >= S) ? 0.f : scores[slot] / sum;
+    }
+}
+
+#else
+__global__ void index_score_wave_local(const bf*, const bf*, const bf*, const int*, float*, int, float, const int*) {}
+#if __clang_major__ >= 22
+__global__ void index_score_bitmap_selected(const bf*, const bf*, const bf*, const int*, float*, int*) {}
+#endif
 template<int H, int MODE, int NT = 256, bool WideGlobal = false, bool LongLocal = false, bool GlobalShared = false>
 __global__ void index_score(const bf*, const bf*, const bf*, const int*, float*, float*, int, int, int, int, float,
                             const int* = nullptr) {}
+__global__ void normalize_striped_scores(const int*, float*, int, int, const int*) {}
 #endif
 }  // namespace hip_dsa_index_predict_single
 // Q-hoisted, ring-buffered dense teacher score. Derived from validated target576.
@@ -1834,6 +2273,34 @@ bool launchBf16SparseIndexerPredict(FTrainStream stream, const void* q, const vo
                     run_wide_scatter();
                     return true;
                 }
+            }
+        }
+
+        if constexpr (HEADS == 32) {
+            int device = 0;
+            hipDeviceProp_t properties{};
+            if (!topk_indices_global && B == 1 && Sq == 4096 && Sk == 4096 && topk == 2048 &&
+                hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&properties, device) == hipSuccess &&
+                (std::strncmp(properties.gcnArchName, "gfx936", 6) == 0 ||
+                 std::strncmp(properties.gcnArchName, "gfx938", 6) == 0) &&
+                (properties.gcnArchName[6] == '\0' || properties.gcnArchName[6] == ':')) {
+#if __clang_major__ >= 22
+                if (sm_scale == 1.f) {
+                    SPARSE_INDEXER_PREDICT_CHECKED_LAUNCH(
+                        index_score_bitmap_selected, dim3(Sq / 8), 512, 0, stream,
+                        static_cast<const bf*>(q), static_cast<const bf*>(k), static_cast<const bf*>(w),
+                        topk_idxs, predict, row_count);
+                }
+#endif
+                constexpr int stripes = 2;
+                SPARSE_INDEXER_PREDICT_CHECKED_LAUNCH(
+                    index_score_wave_local, dim3(Sq, stripes), 128, 0, stream,
+                    static_cast<const bf*>(q), static_cast<const bf*>(k), static_cast<const bf*>(w),
+                    topk_idxs, predict, Sk, sm_scale, row_count);
+                SPARSE_INDEXER_PREDICT_CHECKED_LAUNCH(
+                    normalize_striped_scores, dim3(Sq), 64, 0, stream,
+                    topk_idxs, predict, Sq, Sk, row_count);
+                return true;
             }
         }
 

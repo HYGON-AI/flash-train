@@ -5,6 +5,7 @@
 
 #include <array>
 #include <climits>
+#include <cmath>
 #include <ATen/hip/EmptyTensor.h>
 #include <ATen/hip/HIPContextLight.h>
 #include <ATen/MemoryOverlap.h>
@@ -1601,14 +1602,23 @@ std::vector<at::Tensor> indexerBwdSparse(const at::Tensor& index_q, const at::Te
     const auto workspace_shape = {static_cast<std::int64_t>(required)};
     const auto workspace_options = dq.options().dtype(at::kByte);
     // The ordered BF16 K512 primitive initializes its private workspace regions.
+    const bool ordered_private = (index_k.size(1) == 1024 || index_k.size(1) == 2048) && [&] {
+        const char* deterministic = std::getenv("USE_DETERMINISTIC");
+        const auto addresses = reinterpret_cast<std::uintptr_t>(index_q.data_ptr()) |
+                               reinterpret_cast<std::uintptr_t>(weights.data_ptr()) |
+                               reinterpret_cast<std::uintptr_t>(index_k.data_ptr());
+        return deterministic && std::strcmp(deterministic, "1") == 0 &&
+            std::isfinite(static_cast<float>(sm_scale)) && (addresses & 15) == 0;
+    }();
     const bool compact_bf16_indexer = index_q.scalar_type() == at::kBFloat16 &&
         weights.scalar_type() == at::kBFloat16 && index_k.scalar_type() == at::kBFloat16 &&
         index_q.size(0) == 1 && index_q.size(1) == 4096 && index_q.size(2) == 64 &&
-        index_q.size(3) == 128 && index_k.size(1) == 1024 && topk_indices.size(2) == 512 &&
+        index_q.size(3) == 128 && (index_k.size(1) == 1024 || ordered_private) && topk_indices.size(2) == 512 &&
         !topk_indices_global;
     const bool use_private_workspace = compact_bf16_indexer && [&] {
         const char* arch = at::cuda::getDeviceProperties(index_q.get_device())->gcnArchName;
-        return std::strncmp(arch, "gfx936", 6) == 0 && (arch[6] == '\0' || arch[6] == ':');
+        return (std::strncmp(arch, "gfx936", 6) == 0 ||
+                (ordered_private && std::strncmp(arch, "gfx938", 6) == 0)) && (arch[6] == '\0' || arch[6] == ':');
     }();
     const at::Tensor workspace = use_private_workspace
         ? allocatePrivateKernelBuffer(workspace_shape, workspace_options)

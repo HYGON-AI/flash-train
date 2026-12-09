@@ -439,6 +439,12 @@ __global__ __launch_bounds__(NT, 1) void index_score(const bf* q, const bf* kv, 
     const int lane = threadIdx.x & 63, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), r = lane & 15,
               g = lane >> 4;
     int group = blockIdx.x, qbase = blockIdx.y * T, kbase = blockIdx.y * S, offset = 0;
+#if defined(__gfx938__) && __clang_major__ >= 22
+    if constexpr (H == 32 && MODE == 1 && NT == 256 && !THD && !FAST_UNIT_SCALE) {
+        // Launch the longer causal prefixes first.
+        if (T == 4096 && S == 4096 && K == 4096 && ratio == 1) group = 1023 - group;
+    }
+#endif
     if constexpr (THD) {
         int lo = 0, hi = nseq;
         while (lo + 1 < hi) {

@@ -6,6 +6,9 @@
 #include <cstring>
 #include <type_traits>
 #include <hipcub/block/block_radix_sort.hpp>
+#if __clang_major__ >= 22 && __has_include(<rocprim/block/block_radix_rank.hpp>)
+#include <rocprim/block/block_radix_rank.hpp>
+#endif
 #include <math.h>
 
 #include <hip/hip_runtime.h>
@@ -785,11 +788,11 @@ static __global__ __launch_bounds__(256) void indexer_topk_wide_radix_kernel(
 // Sort the shared value keys and retain original indices so NaN payloads are
 // copied from the input rather than reconstructed from the canonical NaN key.
 #if defined(__HIP_DEVICE_COMPILE__)
-template<int ITEMS, bool MaskNonfinite = false, bool WarpStriped = false, bool BlockedIndices = false>
+template<int ITEMS, bool MaskNonfinite = false, bool WarpStriped = false, bool BlockedIndices = false, int Threads = 256>
 __device__ __forceinline__ void topk_ordered_uint_row(const float* input, int* output_indices, float* output_values,
                                                       int row, int n_cols, int effective_len, int top_k, int k_eff,
                                                       char* storage) {
-    using Sort = hipcub::BlockRadixSort<unsigned int, 256, ITEMS, int>;
+    using Sort = hipcub::BlockRadixSort<unsigned int, Threads, ITEMS, int>;
     unsigned keys[ITEMS];
     int ids[ITEMS];
 #    pragma unroll
@@ -821,14 +824,14 @@ __device__ __forceinline__ void topk_ordered_uint_row(const float* input, int* o
             }
             *reinterpret_cast<IndexVector*>(row_indices + first) = packed;
         }
-        for (int pos = threadIdx.x + 256 * ITEMS; pos < output_width; pos += 256) {
+        for (int pos = threadIdx.x + Threads * ITEMS; pos < output_width; pos += Threads) {
             row_indices[pos] = -1;
         }
         return;
     }
 #if __has_include(<rocprim/block/config.hpp>)
     if constexpr (WarpStriped) {
-        using StripedSort = rocprim::block_radix_sort<unsigned int, 256, ITEMS, int>;
+        using StripedSort = rocprim::block_radix_sort<unsigned int, Threads, ITEMS, int>;
         static_assert(sizeof(typename StripedSort::storage_type) == sizeof(typename Sort::TempStorage));
         // The wave-striped input enumerates the same ascending columns
         // while skipping rocPRIM's initial blocked-to-striped LDS exchange.
@@ -841,7 +844,7 @@ __device__ __forceinline__ void topk_ordered_uint_row(const float* input, int* o
     }
 #    pragma unroll
     for (int u = 0; u < ITEMS; u++) {
-        const int pos = u * 256 + threadIdx.x;
+        const int pos = u * Threads + threadIdx.x;
         if (pos < top_k) {
             bool valid = pos < k_eff && ids[u] >= 0;
             if constexpr (MaskNonfinite) {
@@ -856,7 +859,7 @@ __device__ __forceinline__ void topk_ordered_uint_row(const float* input, int* o
             }
         }
     }
-    for (int pos = threadIdx.x + 256 * ITEMS; pos < top_k; pos += 256) {
+    for (int pos = threadIdx.x + Threads * ITEMS; pos < top_k; pos += Threads) {
         output_indices[(size_t)row * top_k + pos] = -1;
         if (output_values) output_values[(size_t)row * top_k + pos] = -INFINITY;
     }
@@ -1337,6 +1340,62 @@ __device__ __forceinline__ int ordered_row_exclusive_scan(int value, int* wave_s
     return inclusive - value;
 }
 
+#if __clang_major__ >= 22 && __has_include(<rocprim/block/block_radix_rank.hpp>)
+__device__ __forceinline__ unsigned ordered_row_bank_offset(unsigned slot) {
+    // Permute the eight slots in each thread's block across the LDS banks.
+    return slot ^ ((slot >> 4) & 7);
+}
+
+__device__ __forceinline__ void ordered_row_sort_packed(const float* input, int* indices, float* values,
+                                                        char* storage) {
+    constexpr int items = kOrderedRowCandidates / kStreamingThreads;
+    constexpr unsigned radix_bits = 4;
+    using Rank = rocprim::block_radix_rank<kStreamingThreads, radix_bits,
+                                          rocprim::block_radix_rank_algorithm::basic_memoize>;
+    static_assert(sizeof(typename Rank::storage_type) <= kOrderedRowSharedBytes);
+
+    const int tid = threadIdx.x;
+    const auto* keys = reinterpret_cast<const unsigned*>(storage);
+    const auto* ids = reinterpret_cast<const unsigned*>(keys + kOrderedRowCandidates);
+    uint64_t pairs[items];
+#    pragma unroll
+    for (int item = 0; item < items; ++item) {
+        const int slot = tid * items + item;
+        pairs[item] = (static_cast<uint64_t>(keys[slot]) << 32) | ids[slot];
+    }
+    __syncthreads();
+
+    auto& rank_storage = *reinterpret_cast<typename Rank::storage_type*>(storage);
+    auto* ordered = reinterpret_cast<uint64_t*>(storage);
+    for (unsigned shift = 0; shift < 32; shift += radix_bits) {
+        unsigned ranks[items];
+        Rank().rank_keys_desc(pairs, ranks, rank_storage, [shift](uint64_t pair) {
+            return (static_cast<unsigned>(pair >> 32) >> shift) & ((1u << radix_bits) - 1);
+        });
+        __syncthreads();
+#    pragma unroll
+        for (int item = 0; item < items; ++item)
+            ordered[ordered_row_bank_offset(ranks[item])] = pairs[item];
+        __syncthreads();
+        const bool last = shift == 32 - radix_bits;
+#    pragma unroll
+        for (int item = 0; item < items; ++item) {
+            const int slot = last ? item * kStreamingThreads + tid : tid * items + item;
+            pairs[item] = ordered[ordered_row_bank_offset(slot)];
+        }
+        __syncthreads();
+    }
+
+#    pragma unroll
+    for (int item = 0; item < items; ++item) {
+        const int slot = item * kStreamingThreads + tid;
+        const unsigned index = static_cast<unsigned>(pairs[item]);
+        indices[slot] = index;
+        values[slot] = itk_value(static_cast<unsigned>(pairs[item] >> 32), input, index);
+    }
+}
+#endif
+
 template<int Items, bool MaskNonfinite, int SortItems
 #if __clang_major__ >= 22
          , bool SwizzleHistogram = false
@@ -1445,6 +1504,12 @@ __device__ __forceinline__ void ordered_row_select(const float* input, int* indi
         ties_seen += tie;
     }
     __syncthreads();
+#if __clang_major__ >= 22 && __has_include(<rocprim/block/block_radix_rank.hpp>)
+    if constexpr (SwizzleHistogram) {
+        static_assert(!MaskNonfinite && SortItems == 8);
+        ordered_row_sort_packed(input, indices, values, storage);
+    } else
+#endif
     if constexpr (SortItems == 0) {
         for (int slot = tid; slot < k; slot += kStreamingThreads) {
             if constexpr (MaskNonfinite) {
@@ -1531,7 +1596,160 @@ __global__ __launch_bounds__(kStreamingThreads) void indexer_topk_ordered_rows(
 #endif
 }
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
+#if defined(__gfx938__) && __clang_major__ >= 22 && __has_include(<rocprim/block/config.hpp>)
+template<int Items, int Threads = kStreamingThreads>
+__device__ __forceinline__ bool topk_ordered_prefix_row(
+    const float* input, int* indices, float* values, int row, int cols, int length, int top_k, char* storage) {
+    using Sort = rocprim::block_radix_sort<unsigned, Threads, Items, int>;
+    constexpr int capacity = Threads * Items;
+    constexpr int max_run = 24;
+    static_assert(sizeof(typename Sort::storage_type) >= sizeof(unsigned) * capacity);
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 63;
+    const int warp_start = (tid - lane) * Items + lane;
+    const auto* const row_input = input + static_cast<size_t>(row) * cols;
+    unsigned keys[Items];
+    int columns[Items];
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        const int column = warp_start + item * 64;
+        const bool live = column < length;
+        keys[item] = live ? streaming_topk_key(row_input[column]) : 0u;
+        columns[item] = live ? column : -1;
+    }
+
+    // Order by the upper half, preserving ascending source columns within
+    // each run. The remaining rank repair uses the full integer key.
+    Sort().sort_desc_warp_striped_to_striped(
+        keys, columns, *reinterpret_cast<typename Sort::storage_type*>(storage), 16, 32);
+    auto* const key_exchange = reinterpret_cast<unsigned*>(storage);
+    __syncthreads();
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        key_exchange[tid + item * Threads] = keys[item];
+    }
+    __syncthreads();
+
+    const int selected = min(top_k, length);
+    bool long_run = false;
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        const int position = tid + item * Threads;
+        if (position < selected && position + max_run < length) {
+            long_run |= (keys[item] >> 16) == (key_exchange[position + max_run] >> 16);
+        }
+    }
+    // Protect the baseline's LDS view from peers still checking the cap.
+    if (__syncthreads_or(long_run)) return false;
+
+    auto* const row_indices = indices + static_cast<size_t>(row) * top_k;
+    auto* const row_values = values + static_cast<size_t>(row) * top_k;
+#pragma unroll
+    for (int item = 0; item < Items; ++item) {
+        const int position = tid + item * Threads;
+        if (position >= length || position >= selected + max_run - 1) continue;
+        const unsigned key = keys[item];
+        const unsigned prefix = key >> 16;
+        if (position >= selected && prefix != (key_exchange[selected - 1] >> 16)) continue;
+        int destination = position;
+        // Equal keys do not cross. Earlier positions have smaller source columns.
+        for (int p = position - 1; p >= 0; --p) {
+            const unsigned neighbor = key_exchange[p];
+            if ((neighbor >> 16) != prefix) break;
+            destination -= neighbor < key;
+        }
+        for (int p = position + 1; p < length; ++p) {
+            const unsigned neighbor = key_exchange[p];
+            if ((neighbor >> 16) != prefix) break;
+            destination += neighbor > key;
+        }
+        if (destination < selected) {
+            const unsigned bits = ordered_topk_score_bits(key);
+            const bool finite = (bits & 0x7f800000u) != 0x7f800000u;
+            row_indices[destination] = finite ? columns[item] : -1;
+            row_values[destination] = finite ? __uint_as_float(bits) : -INFINITY;
+        }
+    }
+    for (int slot = tid + selected; slot < top_k; slot += Threads) {
+        row_indices[slot] = -1;
+        row_values[slot] = -INFINITY;
+    }
+    return true;
+}
+#endif
+
+#if __clang_major__ >= 22 && __has_include(<rocprim/block/config.hpp>)
+template<int Items>
+__global__ __launch_bounds__(kStreamingThreads) void indexer_topk_ordered_prefix_rows(
+    const float* input, PackedTopKLengths lengths, int* indices, float* values, int cols, int k,
+    int batches, int ratio) {
+#if defined(__gfx938__)
+    const int row = blockIdx.x;
+    const int length = lengths(row, cols, batches, ratio);
+    extern __shared__ __align__(16) char storage[];
+    const int selected = min(k, length);
+    if (!length) {
+        const size_t offset = static_cast<size_t>(row) * k;
+        for (int slot = threadIdx.x; slot < k; slot += kStreamingThreads) {
+            indices[offset + slot] = -1;
+            values[offset + slot] = -INFINITY;
+        }
+    } else if (length <= 256) {
+        topk_ordered_uint_row<1, true>(input, indices, values, row, cols, length, k, selected, storage);
+    } else if (length <= 512) {
+        if (!topk_ordered_prefix_row<2>(input, indices, values, row, cols, length, k, storage)) {
+            topk_ordered_uint_row<2, true, true>(input, indices, values, row, cols, length, k, selected, storage);
+        }
+    } else if (length <= 1024 || Items == 4) {
+        if (!topk_ordered_prefix_row<4>(input, indices, values, row, cols, length, k, storage)) {
+            topk_ordered_uint_row<4, true, true>(input, indices, values, row, cols, length, k, selected, storage);
+        }
+    } else if constexpr (Items == 8) {
+        if (!topk_ordered_prefix_row<8>(input, indices, values, row, cols, length, k, storage)) {
+            topk_ordered_uint_row<8, true, true>(input, indices, values, row, cols, length, k, selected, storage);
+        }
+    }
+#endif
+}
+
+template<int Threads>
+__global__ __launch_bounds__(Threads) void indexer_topk_thd_narrow(
+    const float* input, PackedTopKLengths lengths, int* indices, float* values, int cols, int ratio) {
+#if defined(__gfx938__)
+    // Interleave the two halves and present the longer prefixes first.
+    const int row = (blockIdx.x & 1) * 2048 + 2047 - (blockIdx.x >> 1);
+    const int length = lengths(row, cols, 2, ratio);
+    constexpr int top_k = 512;
+    extern __shared__ __align__(16) char storage[];
+    const int selected = min(top_k, length);
+    if (!length) {
+        const size_t offset = static_cast<size_t>(row) * top_k;
+        for (int slot = threadIdx.x; slot < top_k; slot += Threads) {
+            indices[offset + slot] = -1;
+            values[offset + slot] = -INFINITY;
+        }
+        return;
+    }
+
+    // Keep the same stable prefix repair with fewer waves for these shorter rows.
+    const auto run = [&](auto items) {
+        constexpr int count = decltype(items)::value;
+        if (!topk_ordered_prefix_row<count, Threads>(input, indices, values, row, cols, length, top_k, storage))
+            topk_ordered_uint_row<count, true, true, false, Threads>(
+                input, indices, values, row, cols, length, top_k, selected, storage);
+    };
+    if (length <= Threads) run(std::integral_constant<int, 1>{});
+    else if (length <= Threads * 2) run(std::integral_constant<int, 2>{});
+    else if (length <= Threads * 4) run(std::integral_constant<int, 4>{});
+    else if (length <= Threads * 8) run(std::integral_constant<int, 8>{});
+    else if constexpr (Threads == 64) run(std::integral_constant<int, 16>{});
+#endif
+}
+
+#endif
+
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || (defined(__gfx938__) && __clang_major__ >= 22))
 __device__ __forceinline__ uint64_t topk_thd_exchange(uint64_t value, int lanes) {
     int low = static_cast<uint32_t>(value);
     int high = static_cast<uint32_t>(value >> 32);
@@ -1649,9 +1867,14 @@ __device__ __forceinline__ void topk_thd_wave_sort_row(const float* input, int* 
 template<bool Vectorized>
 __global__ __launch_bounds__(kStreamingThreads) void indexer_topk_thd_wave_sort(
     const float* input, PackedTopKLengths lengths, int* indices, float* values, int rows) {
-#if HIP_DSA_SUPPORTED_DEVICE && defined(__gfx936__)
+#if HIP_DSA_SUPPORTED_DEVICE && (defined(__gfx936__) || (defined(__gfx938__) && __clang_major__ >= 22))
     const int lane = threadIdx.x % 64;
-    const int row = blockIdx.x * kStreamingWaves + threadIdx.x / 64;
+    #if defined(__gfx938__) && __clang_major__ >= 22
+    const int group = (blockIdx.x & 1) * 512 + 511 - (blockIdx.x >> 1);
+#else
+    const int group = blockIdx.x;
+#endif
+    const int row = group * kStreamingWaves + threadIdx.x / 64;
     if (row >= rows) return;
     const int length = lengths(row, 512, 2, 4);
     const size_t offset = static_cast<size_t>(row) * 512;
@@ -2089,7 +2312,7 @@ void launchOrderedIndexerTopKBshd(FTrainStream stream, const float* input, const
             throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered IndexerTopK blocked: %s", hipGetErrorString(status));
         return;
     }
-#if __clang_major__ >= 22
+#if __clang_major__ >= 22 && __has_include(<rocprim/block/block_radix_rank.hpp>)
     if (values && rows == 4096 && cols == 4096 && k == 2048 && next_n == 1 &&
         topk_gfx_supported<'6'>()) {
         hipLaunchKernelGGL(
@@ -2098,7 +2321,7 @@ void launchOrderedIndexerTopKBshd(FTrainStream stream, const float* input, const
             input, BatchedTopKLengths{seq_lens}, indices, values, cols, k, batches, next_n);
         const auto status = hipGetLastError();
         if (status != hipSuccess)
-            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered IndexerTopK histogram: %s", hipGetErrorString(status));
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered IndexerTopK histogram and packed sort: %s", hipGetErrorString(status));
         return;
     }
 #endif
@@ -2111,7 +2334,8 @@ void launchOrderedIndexerTopKThd(FTrainStream stream, const float* input, const 
                                  int rows, int cols, int k, int sequences, int ratio) {
     const PackedTopKLengths lengths{cu_seqlens_q, cu_seqlens_kv, q_causal_offsets};
     if (values && rows == 4096 && cols == 512 && k == 512 &&
-        sequences == 2 && ratio == 4 && topk_gfx_supported<'6'>()) {
+        sequences == 2 && ratio == 4 &&
+        (topk_gfx_supported<'6'>() || (__clang_major__ >= 22 && topk_gfx_supported<'8'>()))) {
         const auto addresses = reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(indices) |
                                reinterpret_cast<uintptr_t>(values);
         const dim3 blocks((rows + kStreamingWaves - 1) / kStreamingWaves);
@@ -2130,6 +2354,38 @@ void launchOrderedIndexerTopKThd(FTrainStream stream, const float* input, const 
     const bool csa_cp2 = rows == 2048 && cols == 1024 && sequences == 1 && ratio == 4 && q_causal_offsets;
     const bool csa_thd = rows == 4096 && sequences == 2 &&
                          ((cols == 512 && ratio == 4) || (cols == 1024 && ratio == 2));
+#if __clang_major__ >= 22
+    if (values && k == 512 && csa_thd && cols == 1024 && topk_gfx_supported<'8'>()) {
+        constexpr int threads = 128;
+        using Sort = hipcub::BlockRadixSort<unsigned, threads, 1024 / threads, int>;
+        hipLaunchKernelGGL((indexer_topk_thd_narrow<threads>), dim3(rows), threads,
+                           sizeof(typename Sort::TempStorage), stream,
+                           input, lengths, indices, values, cols, ratio);
+        const auto status = hipGetLastError();
+        if (status != hipSuccess)
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "narrow IndexerTopK THD K512: %s",
+                            hipGetErrorString(status));
+        return;
+    }
+    if (values && ((cols == 2048 && k == 2048) || (csa_cp2 && k == 512)) && topk_gfx_supported<'8'>()) {
+        if (csa_cp2) {
+            using Sort = hipcub::BlockRadixSort<unsigned, kStreamingThreads, 4, int>;
+            hipLaunchKernelGGL(indexer_topk_ordered_prefix_rows<4>, dim3(rows), kStreamingThreads,
+                               sizeof(typename Sort::TempStorage), stream,
+                               input, lengths, indices, values, cols, k, sequences, ratio);
+        } else {
+            using Sort = hipcub::BlockRadixSort<unsigned, kStreamingThreads, 8, int>;
+            hipLaunchKernelGGL(indexer_topk_ordered_prefix_rows<8>, dim3(rows), kStreamingThreads,
+                               sizeof(typename Sort::TempStorage), stream,
+                               input, lengths, indices, values, cols, k, sequences, ratio);
+        }
+        const auto status = hipGetLastError();
+        if (status != hipSuccess)
+            throw Exception(FTRAIN_STATUS_INTERNAL_ERROR, "ordered prefix IndexerTopK THD: %s",
+                            hipGetErrorString(status));
+        return;
+    }
+#endif
     if (values && k == 512 && (csa_cp2 || csa_thd) && topk_gfx_supported<'8'>()) {
         using Sort = hipcub::BlockRadixSort<unsigned, kStreamingThreads, 4, int>;
         hipLaunchKernelGGL((indexer_topk_ordered_rows<4, true, 8, PackedTopKLengths, true>), dim3(rows),

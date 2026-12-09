@@ -1076,7 +1076,11 @@ void dense_score_paired_queries(const bf* q, const bf* kv, const float* ls, floa
     const Desc descriptor = {int(ka), int((ka >> 32) | 0x40000000u), int(0x80000000u), 0x00020000};
     for (int base = 0; base < valid[Queries - 1]; base += 64) {
         const int key_row = base + read_row;
-        const int key = key_row < valid[Queries - 1] ? key_row : -1;
+        // An offset at or above the descriptor's byte bound remains out of
+        // bounds after adding any 32-channel stripe in this tile.
+        const unsigned key_offset = key_row < valid[Queries - 1]
+            ? static_cast<unsigned>((key_row * TileWidth + column) * sizeof(bf))
+            : 0x80000000u;
         CF scores[Queries][4];
 #pragma unroll
         for (int qi = 0; qi < Queries; ++qi)
@@ -1085,8 +1089,8 @@ void dense_score_paired_queries(const bf* q, const bf* kv, const float* ls, floa
                 du_fill_fragment(scores[qi][key_group], 0.f);
 
         auto fetch = [&](int stripe) {
-            const int off = key >= 0 ? (key * TileWidth + stripe * 32 + column) * 2 : -1;
-            ld(descriptor, off, sm + (stripe % Stages) * 2048 + wave * 512);
+            const unsigned offset = key_offset + stripe * 32 * sizeof(bf);
+            ld(descriptor, static_cast<int>(offset), sm + (stripe % Stages) * 2048 + wave * 512);
         };
 #pragma unroll
         for (int part = 0; part < StripesPerBatch; ++part) fetch(part);
@@ -1119,38 +1123,46 @@ void dense_score_paired_queries(const bf* q, const bf* kv, const float* ls, floa
             if (batch + StripesPerBatch < Stripes) waitn(0);
         }
 
+        const auto publish = [&](auto full_tile) {
+            constexpr bool Full = decltype(full_tile)::value;
 #pragma unroll
-        for (int qi = 0; qi < Queries; ++qi) {
+            for (int qi = 0; qi < Queries; ++qi) {
 #pragma unroll
-            for (int key_group = 0; key_group < 4; ++key_group) {
+                for (int key_group = 0; key_group < 4; ++key_group) {
 #pragma unroll
-                for (int z = 0; z < 4; z += 2) {
-                    const int slot = key_group * 16 + group + 4 * z;
-                    const auto& score = scores[qi][key_group];
-                    const saf_f2 shifted = {fmaf(score.x[z], scale, -lse[qi]), fmaf(score.x[z + 1], scale, -lse[qi])};
-                    const saf_f2 ex = saf_exp_pair(shifted);
-                    saf_f2 v = {base + slot < valid[qi] ? 0.f + ex[0] : 0.f,
-                                base + slot + 4 < valid[qi] ? 0.f + ex[1] : 0.f};
-                    v = sum_head_row(v);
-                    if (row == 15) {
-                        sums[qi * 256 + wave * 64 + slot] = v[0];
-                        sums[qi * 256 + wave * 64 + slot + 4] = v[1];
+                    for (int z = 0; z < 4; z += 2) {
+                        const int slot = key_group * 16 + group + 4 * z;
+                        const auto& score = scores[qi][key_group];
+                        const saf_f2 shifted = {fmaf(score.x[z], scale, -lse[qi]), fmaf(score.x[z + 1], scale, -lse[qi])};
+                        const saf_f2 ex = saf_exp_pair(shifted);
+                        saf_f2 v = {Full || base + slot < valid[qi] ? 0.f + ex[0] : 0.f,
+                                    Full || base + slot + 4 < valid[qi] ? 0.f + ex[1] : 0.f};
+                        v = sum_head_row(v);
+                        if (row == 15) {
+                            sums[qi * 256 + wave * 64 + slot] = v[0];
+                            sums[qi * 256 + wave * 64 + slot + 4] = v[1];
+                        }
                     }
                 }
             }
-        }
-        bar();
-        if (wave == 0) {
-            const int pos = base + lane;
+            bar();
+            if (wave == 0) {
+                const int pos = base + lane;
 #pragma unroll
-            for (int qi = 0; qi < Queries; ++qi) {
-                if (pos < valid[qi]) {
-                    const auto* values = sums + qi * 256 + lane;
-                    const float value = values[0] + values[64] + values[128] + values[192];
-                    out[static_cast<size_t>(query + qi) * S + pos] = value;
-                    totals[qi] += value;
+                for (int qi = 0; qi < Queries; ++qi) {
+                    if (Full || pos < valid[qi]) {
+                        const auto* values = sums + qi * 256 + lane;
+                        const float value = values[0] + values[64] + values[128] + values[192];
+                        out[static_cast<size_t>(query + qi) * S + pos] = value;
+                        totals[qi] += value;
+                    }
                 }
             }
+        };
+        if (base + 64 <= valid[0]) {
+            publish(std::true_type{});
+        } else {
+            publish(std::false_type{});
         }
     }
     if (wave == 0) {

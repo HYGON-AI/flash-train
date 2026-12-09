@@ -327,7 +327,14 @@ Bf16SparseAttnBwdOrderedWorkspace getBf16SparseAttnBwdOrderedWorkspace(
     plan.wide_key_tiles = native_dkv || (wide_shape && (glm_wide || (wide_k1024 && gfx938)));
     if (native_dkv && short_heads) group_rows = 32;
     if (short_grouped) {
+        plan.short_grouped = true;
         group_rows = 128;
+        if (low_memory) {
+            constexpr std::uint64_t partial_budget = 256ULL << 20;
+            const auto max_groups = std::max<std::uint64_t>(1, partial_budget / row_bytes);
+            const auto min_rows = (tokens + max_groups - 1) / max_groups;
+            group_rows = static_cast<int>(std::max<std::uint64_t>(128, (min_rows + 31) & ~31ULL));
+        }
         plan.bitmap_rows_per_group = group_rows;
     } else if ((gfx938 && (csa2 || short_window)) || short_bitmap) {
         const auto allowed_groups = std::max<std::uint64_t>(1, short_partial_budget / row_bytes);
@@ -343,7 +350,8 @@ Bf16SparseAttnBwdOrderedWorkspace getBf16SparseAttnBwdOrderedWorkspace(
         (plan.wide_key_tiles && !low_memory && query_groups <= native_group_limit))
         ? query_groups : std::min((std::uint64_t(tokens) + 31) / 32, group_budget));
     const std::uint64_t edges = std::uint64_t(tokens) * topk;
-    plan.stats = add(edges * heads * sizeof(std::uint32_t));
+    const auto stats_bytes = edges * heads * sizeof(std::uint32_t);
+    plan.stats = add(stats_bytes);
     const int inverse_width = gfx938 && csa2 && csa2_hash_shape(tokens, kv_tokens) ? Csa2HashWords : kv_tokens;
     plan.inverse = add(std::uint64_t(tokens) * inverse_width * sizeof(int));
     // The fused GLM producer computes the packed operand address from the
@@ -366,6 +374,19 @@ Bf16SparseAttnBwdOrderedWorkspace getBf16SparseAttnBwdOrderedWorkspace(
         if (plan.bitmap_rows_per_group > 0) {
             plan.bitmap = add(((std::uint64_t(kv_tokens) + keys - 1) / keys) *
                               ((std::uint64_t(tokens) + 31) / 32) * sizeof(unsigned));
+        }
+    } else if (!low_memory && has_lengths && value_dim == 512 && head_dim == 512 &&
+               heads == 32 && topk == 2051 && tokens == 8193 && kv_tokens == tokens &&
+               sparse_attn_bwd::isDeviceArch(getCurrentDeviceId(), {"gfx936", "gfx938"})) {
+        const auto stats_end = plan.stats + stats_bytes;
+        const auto activity_bytes = std::uint64_t(plan.groups) * ((kv_tokens + 63) / 64) * sizeof(int);
+        if (stats_end + 2 * sizeof(int) <= plan.inverse && activity_bytes <= edges * sizeof(int)) {
+            // Take the guard from alignment padding, keeping the established group count and capacity.
+            plan.guard = stats_end;
+            // After inverse construction the native owner and reduction use activity only
+            // when the guard is clear. The guarded fallback is the sole reader of links.
+            plan.activity = plan.links;
+            plan.wide_key_tiles = true;
         }
     }
     const bool short_h32 = tokens == 4096 && heads == 32 &&

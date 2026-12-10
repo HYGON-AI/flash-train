@@ -21,5 +21,5 @@ else:
     )
 
 from .flash_train_torch import TensorLayout
-from .flash_train_torch import DispatchGroupGemm, GroupGemmCombine
+from .flash_train_torch import ag_group_gemm, group_gemm_combine_rs
 

@@ -73,6 +73,21 @@ enum {
     FTRAIN_INDEX_TYPE_COUNT,
 };
 
+/**
+ * @brief Dimension order of a tensor's axes, outermost first.
+ *
+ * E is the expert count, M the row count, K the input width and N the output
+ * width.
+ */
+typedef enum {
+    FTRAIN_TENSOR_LAYOUT_EKN = 0,
+    FTRAIN_TENSOR_LAYOUT_ENK = 1,
+    FTRAIN_TENSOR_LAYOUT_MK  = 2,
+    FTRAIN_TENSOR_LAYOUT_KM  = 3,
+    FTRAIN_TENSOR_LAYOUT_MN  = 4,
+    FTRAIN_TENSOR_LAYOUT_NM  = 5,
+} FTrainTensorLayout;
+
 /* Storage descriptions. */
 
 /**

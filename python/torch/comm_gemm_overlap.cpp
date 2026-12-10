@@ -247,17 +247,14 @@ class DescribedTensors final {
     std::array<std::vector<int64_t>, Count> dimensions_{};
 };
 
-// Dimension order of a tensor, outermost first: E experts, M tokens, K input features, N output features.
-enum class FTrainTensorLayout { EKN, ENK, MK, KM, MN, NM };
-
 std::string layoutName(FTrainTensorLayout layout) {
     switch (layout) {
-        case FTrainTensorLayout::EKN: return "EKN";
-        case FTrainTensorLayout::ENK: return "ENK";
-        case FTrainTensorLayout::MK: return "MK";
-        case FTrainTensorLayout::KM: return "KM";
-        case FTrainTensorLayout::MN: return "MN";
-        case FTrainTensorLayout::NM: return "NM";
+        case FTRAIN_TENSOR_LAYOUT_EKN: return "EKN";
+        case FTRAIN_TENSOR_LAYOUT_ENK: return "ENK";
+        case FTRAIN_TENSOR_LAYOUT_MK: return "MK";
+        case FTRAIN_TENSOR_LAYOUT_KM: return "KM";
+        case FTRAIN_TENSOR_LAYOUT_MN: return "MN";
+        case FTRAIN_TENSOR_LAYOUT_NM: return "NM";
     }
     return "";
 }
@@ -275,7 +272,7 @@ struct MoeDims {
     int64_t topk                     = 0;
     int64_t k_dim                    = 0;
     int64_t n_dim                    = 0;
-    FTrainTensorLayout weight_layout = FTrainTensorLayout::EKN;
+    FTrainTensorLayout weight_layout = FTRAIN_TENSOR_LAYOUT_EKN;
 
     bool operator==(const MoeDims& other) const {
         return std::tie(num_experts, topk, k_dim, n_dim, weight_layout) ==
@@ -286,7 +283,7 @@ struct MoeDims {
 // The experts, the layout and N of a weight [E,K,N] (EKN) or [E,N,K] (ENK) for the GEMM whose K is the width
 // of input.
 MoeDims weightDims(const at::Tensor& weight, int64_t k_dim, const std::optional<FTrainTensorLayout>& weight_layout) {
-    checkLayout(weight_layout, "weight_layout", FTrainTensorLayout::EKN, FTrainTensorLayout::ENK);
+    checkLayout(weight_layout, "weight_layout", FTRAIN_TENSOR_LAYOUT_EKN, FTRAIN_TENSOR_LAYOUT_ENK);
     MoeDims dims;
     dims.num_experts     = checkInteger(weight.size(0), "the expert count, weight.shape[0]");
     dims.k_dim           = k_dim;
@@ -294,21 +291,21 @@ MoeDims weightDims(const at::Tensor& weight, int64_t k_dim, const std::optional<
     const int64_t third  = weight.size(2);
     if (weight_layout) {
         dims.weight_layout     = *weight_layout;
-        dims.n_dim             = *weight_layout == FTrainTensorLayout::EKN ? third : second;
-        const int64_t weight_k = *weight_layout == FTrainTensorLayout::EKN ? second : third;
+        dims.n_dim             = *weight_layout == FTRAIN_TENSOR_LAYOUT_EKN ? third : second;
+        const int64_t weight_k = *weight_layout == FTRAIN_TENSOR_LAYOUT_EKN ? second : third;
         if (weight_k != k_dim) {
             throw py::value_error(
                 "weight_layout is TensorLayout." + layoutName(*weight_layout) + ", which puts K at weight.shape[" +
-                (*weight_layout == FTrainTensorLayout::EKN ? "1" : "2") + "] = " + std::to_string(weight_k) +
+                (*weight_layout == FTRAIN_TENSOR_LAYOUT_EKN ? "1" : "2") + "] = " + std::to_string(weight_k) +
                 ", but input has " + std::to_string(k_dim) + " columns");
         }
     } else if (second == k_dim && third == k_dim) {
         throw py::value_error(kSquareWeight);
     } else if (second == k_dim) {
-        dims.weight_layout = FTrainTensorLayout::EKN;
+        dims.weight_layout = FTRAIN_TENSOR_LAYOUT_EKN;
         dims.n_dim         = third;
     } else if (third == k_dim) {
-        dims.weight_layout = FTrainTensorLayout::ENK;
+        dims.weight_layout = FTRAIN_TENSOR_LAYOUT_ENK;
         dims.n_dim         = second;
     } else {
         throw py::value_error("neither weight.shape[1] nor weight.shape[2] is the " + std::to_string(k_dim) +
@@ -573,7 +570,7 @@ class AGGroupGemm final {
   private:
     // Every AG route of the existing SDK takes operator topk == 1, and the NT chunk routes need 8 ranks.
     static std::string routeFor(const MoeDims& dims, int64_t world_size) {
-        if (dims.weight_layout == FTrainTensorLayout::EKN) { return "ag_nn_ring_chunk"; }
+        if (dims.weight_layout == FTRAIN_TENSOR_LAYOUT_EKN) { return "ag_nn_ring_chunk"; }
         return world_size == 8 ? "ag_nt_ring_chunk" : "ag_nt_a2a";
     }
 
@@ -676,7 +673,7 @@ class GroupGemmCombineRS final {
   private:
     void create(int64_t capacity_m, const std::vector<int64_t>& sizes) {
         const auto handle = reinterpret_cast<FTrainStream>(c10::cuda::getCurrentCUDAStream(device_.index()).stream());
-        const std::string sdk_route = dims_.weight_layout == FTrainTensorLayout::EKN ? "rs_nn" : "rs_nt";
+        const std::string sdk_route = dims_.weight_layout == FTRAIN_TENSOR_LAYOUT_EKN ? "rs_nn" : "rs_nt";
         FTrainMoEReduceRSConfig config{};
         context_.check(ftrainMoEReduceRSConfigInit(&config));
         config.m_dim            = static_cast<int32_t>(capacity_m);
@@ -726,10 +723,10 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
     // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
     const at::Device device = input.device();
     if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
-    checkLayout(input_layout, "input_layout", FTrainTensorLayout::MK, FTrainTensorLayout::KM);
-    checkLayout(output_layout, "output_layout", FTrainTensorLayout::MN, FTrainTensorLayout::NM);
-    if (input_layout == FTrainTensorLayout::KM) { throw py::value_error(kInputKM); }
-    if (output_layout == FTrainTensorLayout::NM) { throw py::value_error(kOutputNM); }
+    checkLayout(input_layout, "input_layout", FTRAIN_TENSOR_LAYOUT_MK, FTRAIN_TENSOR_LAYOUT_KM);
+    checkLayout(output_layout, "output_layout", FTRAIN_TENSOR_LAYOUT_MN, FTRAIN_TENSOR_LAYOUT_NM);
+    if (input_layout == FTRAIN_TENSOR_LAYOUT_KM) { throw py::value_error(kInputKM); }
+    if (output_layout == FTRAIN_TENSOR_LAYOUT_NM) { throw py::value_error(kOutputNM); }
     if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
     if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
     if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
@@ -775,10 +772,10 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
     // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
     const at::Device device = input.device();
     if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
-    checkLayout(input_layout, "input_layout", FTrainTensorLayout::MK, FTrainTensorLayout::KM);
-    checkLayout(output_layout, "output_layout", FTrainTensorLayout::MN, FTrainTensorLayout::NM);
-    if (input_layout == FTrainTensorLayout::KM) { throw py::value_error(kInputKM); }
-    if (output_layout == FTrainTensorLayout::NM) { throw py::value_error(kOutputNM); }
+    checkLayout(input_layout, "input_layout", FTRAIN_TENSOR_LAYOUT_MK, FTRAIN_TENSOR_LAYOUT_KM);
+    checkLayout(output_layout, "output_layout", FTRAIN_TENSOR_LAYOUT_MN, FTRAIN_TENSOR_LAYOUT_NM);
+    if (input_layout == FTRAIN_TENSOR_LAYOUT_KM) { throw py::value_error(kInputKM); }
+    if (output_layout == FTRAIN_TENSOR_LAYOUT_NM) { throw py::value_error(kOutputNM); }
     if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
     if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
     if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
@@ -815,12 +812,12 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
 void bindMoe(py::module_& module) {
     py::native_enum<FTrainTensorLayout>(module, "TensorLayout", "enum.Enum",
                                         "Dimension order of a tensor, outermost first.")
-        .value("EKN", FTrainTensorLayout::EKN)
-        .value("ENK", FTrainTensorLayout::ENK)
-        .value("MK", FTrainTensorLayout::MK)
-        .value("KM", FTrainTensorLayout::KM)
-        .value("MN", FTrainTensorLayout::MN)
-        .value("NM", FTrainTensorLayout::NM)
+        .value("EKN", FTRAIN_TENSOR_LAYOUT_EKN)
+        .value("ENK", FTRAIN_TENSOR_LAYOUT_ENK)
+        .value("MK", FTRAIN_TENSOR_LAYOUT_MK)
+        .value("KM", FTRAIN_TENSOR_LAYOUT_KM)
+        .value("MN", FTRAIN_TENSOR_LAYOUT_MN)
+        .value("NM", FTRAIN_TENSOR_LAYOUT_NM)
         .finalize();
     module.def("ag_group_gemm", &agGroupGemm, py::arg("input"), py::arg("weight"), py::arg("routing"), py::kw_only(),
                py::arg("etp_group") = py::none(), py::arg("capacity_m") = py::none(),

@@ -532,7 +532,7 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_o_kernel(const uint16_t* _
 
 extern "C" int flash_train_gdn_intra_bf16(const FlashTrainGDNIntraArgs* a, void* stream) {
     if (!a || !a->k || !a->v || !a->g || !a->beta || !a->w || !a->u || !a->gc) return 1;
-    if (a->S % kC || a->HV % a->H) return 2;
+    if (a->H <= 0 || a->HV <= 0 || a->S % kC || a->HV % a->H) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     dim3 grid(a->S / kC, a->B * a->HV);
 #define L(KK, VV)                                                                                                    \
@@ -558,7 +558,7 @@ extern "C" int flash_train_gdn_intra_bf16(const FlashTrainGDNIntraArgs* a, void*
 
 extern "C" int flash_train_gdn_chunk_o_bf16(const FlashTrainGDNChunkOArgs* a, void* stream) {
     if (!a || !a->q || !a->k || !a->v_new || !a->h || !a->gc || !a->o) return 1;
-    if (a->S % kC || a->V % (kCoVB * 2) || a->HV % a->H) return 2;
+    if (a->H <= 0 || a->HV <= 0 || a->S % kC || a->V % (kCoVB * 2) || a->HV % a->H) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     // Whole-V blocks when V allows it (q / k / P done once per chunk-head), else half-V.
     const bool wide = a->V % (kCoVB * kCoNP) == 0;

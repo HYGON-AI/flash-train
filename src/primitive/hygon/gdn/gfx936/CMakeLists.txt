@@ -16,3 +16,16 @@ ftrain_add_hygon_operator_target(
   bf16/flash_train_gdn_bwd_parallel.hip
   bf16/flash_train_gdn_bwd_wy.hip
   bf16/state_transpose.hip)
+
+# Host-side wrappers for this architecture (live in the parent gdn/
+# directory and in the sibling gdn2/ directory), plus the generic
+# per-architecture availability macro consumed by family registration
+# (src/family/gdn/family.cpp) and the public Finder (finder.hpp).
+target_sources(
+  flash_train_impl PRIVATE
+  ../fused_forward.cpp
+  ../four_forward.cpp
+  ../chunk_backward.cpp
+  ../../gdn2/chunk_forward.cpp
+  ../../gdn2/chunk_backward.cpp)
+target_compile_definitions(flash_train_impl PUBLIC FTRAIN_HAS_GFX936=1)

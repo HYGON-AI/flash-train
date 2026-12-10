@@ -6,7 +6,7 @@ local/
 build-local
 __pycache__/
 *.pyc
-dist/
+dist*/
 docs/benchmarks/*.png
 build-*/
 build-wheel/

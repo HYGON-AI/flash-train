@@ -18,6 +18,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -32,38 +33,33 @@ constexpr int64_t kInt32Max = 2147483647;
 
 constexpr const char* kInputKM  = "a KM input (a [K, rows] tensor) is not supported; pass an MK input, [rows, K]";
 constexpr const char* kOutputNM = "an NM output (an [N, rows] tensor) is not supported";
-constexpr const char* kCreateDoc =
-    "Collective on every rank: allocates the buffer on the current device.\n\n"
-    "capacity_m bounds the token count of the whole group and grows when a call exceeds it. This rank computes "
-    "num_local_experts experts starting at first_local_expert, all of them by default.";
-constexpr const char* kAGForwardDoc =
-    "Collective on every rank: a changed M updates the partition, a larger M grows the buffer.\n\n"
+constexpr const char* kSquareWeight =
+    "a square weight needs weight_layout: TensorLayout.EKN for [E,K,N] or TensorLayout.ENK for [E,N,K]";
+constexpr const char* kSquareInput =
+    "a square input needs input_layout: TensorLayout.MK for [rows,K] or TensorLayout.KM for [K,rows]";
+constexpr const char* kSquareOutput =
+    "a square out needs output_layout: TensorLayout.MN for [rows,N] or TensorLayout.NM for [N,rows]";
+constexpr const char* kConcurrent = "concurrent access to one MoE operator is not supported";
+constexpr const char* kAGDoc =
+    "Collective on every rank: AllGather + grouped GEMM.\n\n"
     "input is this rank's tokens [rows,K] and routing is its [rows,topk] expert ids, -1 for a dropped choice. "
-    "Returns [M*topk,N] whose row t*topk+c is token t's c-th choice, t counted over the whole group in rank "
-    "order. rank_m_sizes lists each rank's token count, the same on every rank; omitted means an equal count "
-    "on every rank.";
-constexpr const char* kRSForwardDoc =
-    "Collective on every rank: a changed M updates the partition, a larger M grows the buffer.\n\n"
-    "input is [M*topk,K_local] in the row order of AGDispatchGroupGemm; routing and expert_weight are this "
-    "rank's [rows,topk]. Returns this rank's [rows,N].";
-constexpr const char* kAGClassDoc =
-    "AllGather + dispatch + grouped GEMM over the process group; EKN weights [E_local,K,N], ENK weights "
-    "[E_local,N,K].";
-constexpr const char* kRSClassDoc =
-    "Grouped GEMM + weighted combine + ReduceScatter over the process group; EKN [E_local,K_local,N], ENK "
-    "[E_local,N,K_local].";
-constexpr const char* kA2ADispatchClassDoc =
-    "All-to-All dispatch + grouped GEMM: a token goes to every rank that holds its expert.\n\n"
-    "Group ranks r // etp_size form a position and share the num_experts // (world_size // etp_size) experts "
-    "starting at that position's index. EKN weights [E_local,K,N], ENK weights [E_local,N,K].";
-constexpr const char* kA2ADispatchForwardDoc =
-    "Not implemented yet. Collective on every rank: input is this rank's tokens [rows,K] and routing is its "
-    "[rows,topk] expert ids. Returns the received rows [rows,N], a count that depends on routing.";
-constexpr const char* kA2ACombineClassDoc =
-    "Grouped GEMM + weighted combine + ReduceScatter within a position + All-to-All back to the ranks that "
-    "hold the tokens; EKN [E_local,K_local,N], ENK [E_local,N,K_local].";
-constexpr const char* kA2ACombineForwardDoc =
-    "Not implemented yet. Collective on every rank: returns this rank's [rows,N].";
+    "weight is the first GEMM of every expert, EKN [E,K,N_local] or ENK [E,N_local,K]. Returns [M*topk,N_local] "
+    "whose row t*topk+c is token t's c-th choice, t counted over the whole group in rank order. rank_m_sizes "
+    "lists each rank's token count, the same on every rank; omitted means an equal count on every rank.\n\n"
+    "Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight or "
+    "a square activation. etp_group is the default process group when omitted. The calls on one ETP group share "
+    "a buffer on the device of input; capacity_m is its initial token capacity, taken from the first call when "
+    "omitted, and it grows when a call exceeds it.";
+constexpr const char* kRSDoc =
+    "Collective on every rank: grouped GEMM + weighted combine + ReduceScatter.\n\n"
+    "input is [M*topk,K_local] in the row order of ag_group_gemm and weight is the second GEMM of every expert, "
+    "EKN [E,K_local,N] or ENK [E,N,K_local]; routing and expert_weight are this rank's [rows,topk]. Returns this "
+    "rank's [rows,N]. rank_m_sizes lists each rank's token count, the same on every rank; omitted means an equal "
+    "count on every rank.\n\n"
+    "Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight or "
+    "a square activation. etp_group is the default process group when omitted. The calls on one ETP group share "
+    "a buffer on the device of input; capacity_m is its initial token capacity, taken from the first call when "
+    "omitted, and it grows when a call exceeds it.";
 
 // Keeps an imported module alive for the process lifetime: static destruction can run after the
 // interpreter is gone.
@@ -109,7 +105,7 @@ class HipStreamGuard final {
 class OperatorLock final {
   public:
     explicit OperatorLock(std::mutex& mutex) : lock_(mutex, std::try_to_lock) {
-        if (!lock_.owns_lock()) { throw std::runtime_error("concurrent access to one MoE operator is not supported"); }
+        if (!lock_.owns_lock()) { throw std::runtime_error(kConcurrent); }
     }
 
   private:
@@ -217,7 +213,7 @@ at::Tensor checkOutput(const at::Tensor& out, at::IntArrayRef shape, const std::
 
 c10::Stream selectStream(std::optional<c10::Stream> stream, at::Device device) {
     const c10::Stream selected = stream ? *stream : c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    if (selected.device() != device) { throw py::value_error("stream must belong to the operator's device"); }
+    if (selected.device() != device) { throw py::value_error("stream must belong to the device of input"); }
     return selected;
 }
 
@@ -281,47 +277,46 @@ struct MoeDims {
     int64_t n_dim                    = 0;
     FTrainTensorLayout weight_layout = FTrainTensorLayout::EKN;
 
-    std::vector<int64_t> weightShape() const {
-        return weight_layout == FTrainTensorLayout::EKN ? std::vector<int64_t>{num_experts, k_dim, n_dim}
-                                                        : std::vector<int64_t>{num_experts, n_dim, k_dim};
+    bool operator==(const MoeDims& other) const {
+        return std::tie(num_experts, topk, k_dim, n_dim, weight_layout) ==
+               std::tie(other.num_experts, other.topk, other.k_dim, other.n_dim, other.weight_layout);
     }
 };
 
-MoeDims checkDims(int64_t num_experts, int64_t topk, int64_t k_dim, int64_t n_dim, FTrainTensorLayout weight_layout) {
+// The experts, the layout and N of a weight [E,K,N] (EKN) or [E,N,K] (ENK) for the GEMM whose K is the width
+// of input.
+MoeDims weightDims(const at::Tensor& weight, int64_t k_dim, const std::optional<FTrainTensorLayout>& weight_layout) {
     checkLayout(weight_layout, "weight_layout", FTrainTensorLayout::EKN, FTrainTensorLayout::ENK);
     MoeDims dims;
-    dims.num_experts   = checkInteger(num_experts, "num_experts");
-    dims.topk          = checkInteger(topk, "topk");
-    dims.k_dim         = checkInteger(k_dim, "k_dim");
-    dims.n_dim         = checkInteger(n_dim, "n_dim");
-    dims.weight_layout = weight_layout;
-    if (dims.topk > dims.num_experts) { throw py::value_error("topk must not exceed num_experts"); }
+    dims.num_experts     = checkInteger(weight.size(0), "the expert count, weight.shape[0]");
+    dims.k_dim           = k_dim;
+    const int64_t second = weight.size(1);
+    const int64_t third  = weight.size(2);
+    if (weight_layout) {
+        dims.weight_layout     = *weight_layout;
+        dims.n_dim             = *weight_layout == FTrainTensorLayout::EKN ? third : second;
+        const int64_t weight_k = *weight_layout == FTrainTensorLayout::EKN ? second : third;
+        if (weight_k != k_dim) {
+            throw py::value_error(
+                "weight_layout is TensorLayout." + layoutName(*weight_layout) + ", which puts K at weight.shape[" +
+                (*weight_layout == FTrainTensorLayout::EKN ? "1" : "2") + "] = " + std::to_string(weight_k) +
+                ", but input has " + std::to_string(k_dim) + " columns");
+        }
+    } else if (second == k_dim && third == k_dim) {
+        throw py::value_error(kSquareWeight);
+    } else if (second == k_dim) {
+        dims.weight_layout = FTrainTensorLayout::EKN;
+        dims.n_dim         = third;
+    } else if (third == k_dim) {
+        dims.weight_layout = FTrainTensorLayout::ENK;
+        dims.n_dim         = second;
+    } else {
+        throw py::value_error("neither weight.shape[1] nor weight.shape[2] is the " + std::to_string(k_dim) +
+                              " columns of input, for an EKN [E,K,N] or an ENK [E,N,K] weight; got shape " +
+                              shapeString(weight.sizes()));
+    }
+    checkInteger(dims.n_dim, "the output width of weight");
     return dims;
-}
-
-int64_t checkLocalExperts(int64_t num_experts, const std::optional<int64_t>& num_local_experts,
-                          int64_t first_local_expert) {
-    checkInteger(first_local_expert, "first_local_expert", 0);
-    if (!num_local_experts) {
-        if (first_local_expert != 0) { throw py::value_error("first_local_expert requires num_local_experts"); }
-        return num_experts;
-    }
-    const int64_t count = checkInteger(*num_local_experts, "num_local_experts");
-    if (first_local_expert + count > num_experts) {
-        throw py::value_error("first_local_expert + num_local_experts must not exceed num_experts");
-    }
-    if (count != num_experts) {
-        notImplemented("computing part of the experts is not implemented yet; leave num_local_experts unset");
-    }
-    return count;
-}
-
-void checkEtpSize(int64_t etp_size, int64_t world_size, int64_t num_experts) {
-    checkInteger(etp_size, "etp_size");
-    if (world_size % etp_size != 0) { throw py::value_error("etp_size must divide the world size"); }
-    if (num_experts % (world_size / etp_size) != 0) {
-        throw py::value_error("num_experts must be divisible by the number of expert positions");
-    }
 }
 
 class MoeContext final {
@@ -332,10 +327,10 @@ class MoeContext final {
         const bool initialized        = py::cast<bool>(distributed.attr("is_initialized")());
         if (!available || !initialized) {
             throw std::runtime_error(
-                "initialize torch.distributed with a Gloo process group before creating MoE operators");
+                "initialize torch.distributed with a Gloo process group before calling the MoE operators");
         }
         if (py::cast<std::string>(distributed.attr("get_backend")(py::arg("group") = process_group_)) != "gloo") {
-            throw py::value_error("process_group must use Gloo for CPU bootstrap metadata");
+            throw py::value_error("etp_group must use Gloo for CPU bootstrap metadata");
         }
         rank_       = py::cast<int64_t>(distributed.attr("get_rank")(py::arg("group") = process_group_));
         world_size_ = py::cast<int64_t>(distributed.attr("get_world_size")(py::arg("group") = process_group_));
@@ -346,6 +341,7 @@ class MoeContext final {
 
     int64_t rank() const { return rank_; }
     int64_t worldSize() const { return world_size_; }
+    const py::object& processGroup() const { return process_group_; }
 
     // Every rank hands in a CPU tensor of one shape and gets all of them back, in rank order.
     std::vector<at::Tensor> gather(const at::Tensor& source) const {
@@ -410,11 +406,6 @@ class MoeContext final {
     std::string callback_error_;
 };
 
-at::Device currentDevice() {
-    return at::Device(at::kCUDA,
-                      static_cast<at::DeviceIndex>(py::cast<int64_t>(cudaModule().attr("current_device")())));
-}
-
 // The SDK and every peer run with this rank's rank_m_sizes, so the ranks must agree on the tokens held.
 void checkTokenCounts(const MoeContext& context, const std::vector<int64_t>& sizes) {
     const at::TensorOptions options      = at::TensorOptions().device(at::kCPU).dtype(at::kLong);
@@ -423,7 +414,7 @@ void checkTokenCounts(const MoeContext& context, const std::vector<int64_t>& siz
     for (int64_t peer = 0; peer < context.worldSize(); ++peer) {
         if (theirs[static_cast<size_t>(peer)].item<int64_t>() != sizes[static_cast<size_t>(peer)]) {
             throw py::value_error(
-                "a rank holds another token count than rank_m_sizes says; pass the same " "rank_m_sizes on every rank");
+                "a rank holds another token count than rank_m_sizes says; pass the same rank_m_sizes on every rank");
         }
     }
 }
@@ -456,83 +447,119 @@ at::Tensor toDevice(const at::Tensor& host, at::Device device) {
     return result;
 }
 
-class AGDispatchGroupGemm final {
-  public:
-    AGDispatchGroupGemm(py::object process_group, int64_t capacity_m, int64_t num_experts, int64_t topk, int64_t k_dim,
-                        int64_t n_dim, FTrainTensorLayout weight_layout, std::optional<int64_t> num_local_experts,
-                        int64_t first_local_expert)
-        : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m")),
-          dims_(checkDims(num_experts, topk, k_dim, n_dim, weight_layout)),
-          local_experts_(checkLocalExperts(dims_.num_experts, num_local_experts, first_local_expert)) {
-        if (capacity_m_ < context_.worldSize()) { throw py::value_error("capacity_m must be at least the world size"); }
-        device_ = currentDevice();
-        create(capacity_m_, balanced(capacity_m_, context_.worldSize()));
+// One operator per process group, device and shapes.
+struct OperatorKey {
+    bool operator==(const OperatorKey& other) const {
+        return group.is(other.group) && device == other.device && dims == other.dims;
     }
 
-    ~AGDispatchGroupGemm() {
+    py::object group;
+    at::DeviceIndex device = 0;
+    MoeDims dims;
+};
+
+// The operators of one function in a process, from the first call that needs each of them to the end of the
+// process. The calls hold no object, so none is destroyed: only a larger capacity replaces an operator's
+// buffers.
+template<typename Operator>
+class OperatorRegistry final {
+  public:
+    OperatorRegistry()                                   = default;
+    OperatorRegistry(const OperatorRegistry&)            = delete;
+    OperatorRegistry& operator=(const OperatorRegistry&) = delete;
+
+    // The operator of the key. make() builds it on this rank and its peers when this is the call that needs it
+    // first; a thread that needs the same operator while it is being built is turned away.
+    template<typename Make>
+    Operator& get(const OperatorKey& key, Make&& make) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (const Entry* entry = find(key)) {
+                if (!entry->instance) { throw std::runtime_error(kConcurrent); }
+                return *entry->instance;
+            }
+            entries_.push_back(Entry{key, nullptr});
+        }
+        // Building is a collective, so it runs without the lock: a thread waiting for its peers must not hold
+        // back the threads that build this process's other operators.
         try {
-            destroy();
+            std::unique_ptr<Operator> built = make();
+            const std::lock_guard<std::mutex> lock(mutex_);
+            Entry* entry    = find(key);  // the entries may have moved while the lock was released
+            entry->instance = std::move(built);
+            return *entry->instance;
         }
         catch (...) {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                          [&](const Entry& entry) { return entry.key == key && !entry.instance; }),
+                           entries_.end());
+            throw;
         }
     }
 
-    int64_t capacityM() const { return capacity_m_; }
+  private:
+    struct Entry {
+        OperatorKey key;
+        std::unique_ptr<Operator> instance;
+    };
 
+    Entry* find(const OperatorKey& key) {
+        const auto found =
+            std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) { return entry.key == key; });
+        return found == entries_.end() ? nullptr : &*found;
+    }
+
+    std::mutex mutex_;
+    std::vector<Entry> entries_;
+};
+
+// Created on first use and never destroyed, like an imported module: its destructor must not run after the
+// interpreter is gone.
+template<typename Operator>
+OperatorRegistry<Operator>& operators() {
+    static OperatorRegistry<Operator>* const registry = new OperatorRegistry<Operator>();
+    return *registry;
+}
+
+class AGGroupGemm final {
+  public:
+    AGGroupGemm(const MoeContext& context, const MoeDims& dims, at::Device device, int64_t capacity_m)
+        : context_(context), dims_(dims), device_(device) {
+        create(capacity_m, balanced(capacity_m, context_.worldSize()));
+    }
+
+    // sizes and m_dim are this call's tokens over the whole group; required_m is the capacity it asks for.
     at::Tensor forward(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
-                       const std::optional<FTrainTensorLayout>& input_layout,
-                       const std::optional<FTrainTensorLayout>& output_layout,
-                       const std::optional<std::vector<int64_t>>& rank_m_sizes, std::optional<at::Tensor> out,
-                       std::optional<c10::Stream> stream) {
+                       const std::vector<int64_t>& sizes, int64_t m_dim, int64_t required_m,
+                       const std::optional<at::Tensor>& out, c10::Stream selected) {
         OperatorLock lock(mutex_);
-        checkLayout(input_layout, "input_layout", FTrainTensorLayout::MK, FTrainTensorLayout::KM);
-        checkLayout(output_layout, "output_layout", FTrainTensorLayout::MN, FTrainTensorLayout::NM);
-        if (input_layout == FTrainTensorLayout::KM) { throw py::value_error(kInputKM); }
-        if (output_layout == FTrainTensorLayout::NM) { throw py::value_error(kOutputNM); }
-        if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
-        if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
-        if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
-        // A [K, rows] input where [rows, K] is due.
-        if (input.size(0) == dims_.k_dim && input.size(1) != dims_.k_dim) { throw py::value_error(kInputKM); }
-        // Everything that can fail on this rank alone is checked before the collective steps below.
-        const int64_t rows = checkInteger(input.size(0), "input rows");
-        const std::vector<int64_t> sizes =
-            tokenCounts(rows, "input", rank_m_sizes, context_.rank(), context_.worldSize());
-        const int64_t m_dim = checkInteger(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}), "M");
-        std::vector<at::Tensor> values;
-        values.push_back(checkTensor(input, "input", {rows, dims_.k_dim}, {at::kBFloat16}, device_));
-        values.push_back(checkTensor(weight, "weight", dims_.weightShape(), {at::kBFloat16}, device_));
-        values.push_back(checkTensor(routing, "routing", {rows, dims_.topk}, {at::kInt, at::kLong}, device_));
-        checkNoGrad(values);
-        at::Tensor output;
-        if (out) { output = checkOutput(*out, {m_dim * dims_.topk, dims_.n_dim}, values, device_); }
-        const c10::Stream selected = selectStream(stream, device_);
-        const auto handle          = reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream());
         HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
+        const auto handle      = reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream());
         const at::Tensor local = routing.to(at::kCPU);
         checkTokenCounts(context_, sizes);
         const at::Tensor group = gatherGroupRows(context_, local, sizes);
         checkRouting(group, dims_.num_experts);
         const at::Tensor ids = toDevice(group, device_);
-        if (m_dim > capacity_m_) {
+        if (required_m > capacity_m_) {
             context_.quiesce(device_);
             destroy();
-            create(m_dim, sizes);
-        } else if (sizes != rank_m_sizes_) {
+            create(required_m, balanced(required_m, context_.worldSize()));
+        }
+        if (sizes != rank_m_sizes_) {
             context_.check(runNative(device_, [&] {
                 return ftrainAGGroupGemmSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
                                                       static_cast<uint32_t>(sizes.size()));
             }));
             rank_m_sizes_ = sizes;
         }
-        if (!out) {
-            output =
-                at::empty({m_dim * dims_.topk, dims_.n_dim}, at::TensorOptions().dtype(at::kBFloat16).device(device_));
-        }
+        at::Tensor output = out ? *out
+                                : at::empty({m_dim * dims_.topk, dims_.n_dim},
+                                            at::TensorOptions().dtype(at::kBFloat16).device(device_));
         const std::array<Binding, 4> bindings{
             {{input, 0}, {weight, tensorVersion(weight)}, {ids, ++gather_version_}, {output, 0}}
         };
-        const DescribedTensors described(bindings, selected);
+        const DescribedTensors<4> described(bindings, selected);
         const FTrainStatus status = runNative(device_, [&] {
             return ftrainAGGroupGemmExecute(op_, described.native[0], described.native[1], described.native[2],
                                             described.native[3], handle);
@@ -559,7 +586,7 @@ class AGDispatchGroupGemm final {
         config.capacity_m       = static_cast<int32_t>(capacity_m);
         config.n_dim            = static_cast<int32_t>(dims_.n_dim);
         config.k_dim            = static_cast<int32_t>(dims_.k_dim);
-        config.num_experts      = static_cast<int32_t>(local_experts_);
+        config.num_experts      = static_cast<int32_t>(dims_.num_experts);
         config.topk             = static_cast<int32_t>(dims_.topk);
         config.rank_m_sizes     = sizes.data();
         config.num_rank_m_sizes = static_cast<uint32_t>(sizes.size());
@@ -582,7 +609,6 @@ class AGDispatchGroupGemm final {
     MoeContext context_;
     int64_t capacity_m_ = 0;
     MoeDims dims_;
-    int64_t local_experts_ = 0;
     at::Device device_{at::kCUDA, 0};
     std::vector<int64_t> rank_m_sizes_;
     // A gathered tensor is new on every call, so its own version and even its address can repeat.
@@ -594,59 +620,18 @@ class AGDispatchGroupGemm final {
 
 class GroupGemmCombineRS final {
   public:
-    GroupGemmCombineRS(py::object process_group, int64_t capacity_m, int64_t num_experts, int64_t topk, int64_t k_dim,
-                       int64_t n_dim, FTrainTensorLayout weight_layout, std::optional<int64_t> num_local_experts,
-                       int64_t first_local_expert)
-        : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m")),
-          dims_(checkDims(num_experts, topk, k_dim, n_dim, weight_layout)),
-          local_experts_(checkLocalExperts(dims_.num_experts, num_local_experts, first_local_expert)) {
-        if (capacity_m_ < context_.worldSize()) { throw py::value_error("capacity_m must be at least the world size"); }
-        device_ = currentDevice();
-        create(capacity_m_, balanced(capacity_m_, context_.worldSize()));
+    GroupGemmCombineRS(const MoeContext& context, const MoeDims& dims, at::Device device, int64_t capacity_m)
+        : context_(context), dims_(dims), device_(device) {
+        create(capacity_m, balanced(capacity_m, context_.worldSize()));
     }
 
-    ~GroupGemmCombineRS() {
-        try {
-            destroy();
-        }
-        catch (...) {
-        }
-    }
-
-    int64_t capacityM() const { return capacity_m_; }
-
+    // sizes and m_dim are this call's tokens over the whole group; required_m is the capacity it asks for.
     at::Tensor forward(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
-                       const at::Tensor& expert_weight, const std::optional<FTrainTensorLayout>& input_layout,
-                       const std::optional<FTrainTensorLayout>& output_layout,
-                       const std::optional<std::vector<int64_t>>& rank_m_sizes, std::optional<at::Tensor> out,
-                       std::optional<c10::Stream> stream) {
+                       const at::Tensor& expert_weight, const std::vector<int64_t>& sizes, int64_t m_dim,
+                       int64_t required_m, const std::optional<at::Tensor>& out, c10::Stream selected) {
         OperatorLock lock(mutex_);
-        checkLayout(input_layout, "input_layout", FTrainTensorLayout::MK, FTrainTensorLayout::KM);
-        checkLayout(output_layout, "output_layout", FTrainTensorLayout::MN, FTrainTensorLayout::NM);
-        if (input_layout == FTrainTensorLayout::KM) { throw py::value_error(kInputKM); }
-        if (output_layout == FTrainTensorLayout::NM) { throw py::value_error(kOutputNM); }
-        if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
-        if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
-        if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
-        if (expert_weight.dim() != 2) { throw py::value_error("expert_weight must be a 2-D tensor"); }
-        // A [K, rows] input where [rows, K] is due.
-        if (input.size(0) == dims_.k_dim && input.size(1) != dims_.k_dim) { throw py::value_error(kInputKM); }
-        // Everything that can fail on this rank alone is checked before the collective steps below.
-        const int64_t rows = checkInteger(routing.size(0), "routing rows");
-        const std::vector<int64_t> sizes =
-            tokenCounts(rows, "routing", rank_m_sizes, context_.rank(), context_.worldSize());
-        const int64_t m_dim = checkInteger(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}), "M");
-        std::vector<at::Tensor> values;
-        values.push_back(checkTensor(input, "input", {m_dim * dims_.topk, dims_.k_dim}, {at::kBFloat16}, device_));
-        values.push_back(checkTensor(weight, "weight", dims_.weightShape(), {at::kBFloat16}, device_));
-        values.push_back(checkTensor(routing, "routing", {rows, dims_.topk}, {at::kInt, at::kLong}, device_));
-        values.push_back(checkTensor(expert_weight, "expert_weight", {rows, dims_.topk}, {at::kBFloat16}, device_));
-        checkNoGrad(values);
-        at::Tensor output;
-        if (out) { output = checkOutput(*out, {rows, dims_.n_dim}, values, device_); }
-        const c10::Stream selected = selectStream(stream, device_);
-        const auto handle          = reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream());
         HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
+        const auto handle              = reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream());
         const at::Tensor local_ids     = routing.to(at::kCPU);
         const at::Tensor local_weights = expert_weight.to(at::kCPU);
         checkTokenCounts(context_, sizes);
@@ -655,18 +640,21 @@ class GroupGemmCombineRS final {
         checkRouting(group_ids, dims_.num_experts);
         const at::Tensor ids     = toDevice(group_ids, device_);
         const at::Tensor weights = toDevice(group_weights, device_);
-        if (m_dim > capacity_m_) {
+        if (required_m > capacity_m_) {
             context_.quiesce(device_);
             destroy();
-            create(m_dim, sizes);
-        } else if (sizes != rank_m_sizes_) {
+            create(required_m, balanced(required_m, context_.worldSize()));
+        }
+        if (sizes != rank_m_sizes_) {
             context_.check(runNative(device_, [&] {
                 return ftrainMoEReduceRSSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
                                                       static_cast<uint32_t>(sizes.size()));
             }));
             rank_m_sizes_ = sizes;
         }
-        if (!out) { output = at::empty({rows, dims_.n_dim}, at::TensorOptions().dtype(at::kBFloat16).device(device_)); }
+        at::Tensor output =
+            out ? *out
+                : at::empty({routing.size(0), dims_.n_dim}, at::TensorOptions().dtype(at::kBFloat16).device(device_));
         const std::array<Binding, 5> bindings{
             {{input, 0},
              {weight, tensorVersion(weight)},
@@ -674,7 +662,7 @@ class GroupGemmCombineRS final {
              {weights, ++gather_version_},
              {output, 0}}
         };
-        const DescribedTensors described(bindings, selected);
+        const DescribedTensors<5> described(bindings, selected);
         const FTrainStatus status = runNative(device_, [&] {
             return ftrainMoEReduceRSExecute(op_, described.native[0], described.native[1], described.native[2],
                                             described.native[3], described.native[4], handle);
@@ -695,7 +683,7 @@ class GroupGemmCombineRS final {
         config.capacity_m       = static_cast<int32_t>(capacity_m);
         config.n_dim            = static_cast<int32_t>(dims_.n_dim);
         config.k_dim            = static_cast<int32_t>(dims_.k_dim);
-        config.num_experts      = static_cast<int32_t>(local_experts_);
+        config.num_experts      = static_cast<int32_t>(dims_.num_experts);
         config.topk             = static_cast<int32_t>(dims_.topk);
         config.rank_m_sizes     = sizes.data();
         config.num_rank_m_sizes = static_cast<uint32_t>(sizes.size());
@@ -719,7 +707,6 @@ class GroupGemmCombineRS final {
     MoeContext context_;
     int64_t capacity_m_ = 0;
     MoeDims dims_;
-    int64_t local_experts_ = 0;
     at::Device device_{at::kCUDA, 0};
     std::vector<int64_t> rank_m_sizes_;
     uint64_t gather_version_ = 0;
@@ -728,70 +715,99 @@ class GroupGemmCombineRS final {
     FTrainMoEReduceRS op_ = nullptr;
 };
 
-class A2ADispatchGroupGemm final {
-  public:
-    A2ADispatchGroupGemm(py::object process_group, int64_t capacity_m, int64_t etp_size, int64_t num_experts,
-                         int64_t topk, int64_t k_dim, int64_t n_dim, FTrainTensorLayout weight_layout)
-        : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m")) {
-        const int64_t experts = checkDims(num_experts, topk, k_dim, n_dim, weight_layout).num_experts;
-        checkEtpSize(etp_size, context_.worldSize(), experts);
+at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
+                       py::object etp_group, const std::optional<int64_t>& capacity_m,
+                       const std::optional<FTrainTensorLayout>& weight_layout,
+                       const std::optional<FTrainTensorLayout>& input_layout,
+                       const std::optional<FTrainTensorLayout>& output_layout,
+                       const std::optional<std::vector<int64_t>>& rank_m_sizes, const std::optional<at::Tensor>& out,
+                       std::optional<c10::Stream> stream) {
+    MoeContext context(std::move(etp_group));
+    // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
+    const at::Device device = input.device();
+    if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
+    checkLayout(input_layout, "input_layout", FTrainTensorLayout::MK, FTrainTensorLayout::KM);
+    checkLayout(output_layout, "output_layout", FTrainTensorLayout::MN, FTrainTensorLayout::NM);
+    if (input_layout == FTrainTensorLayout::KM) { throw py::value_error(kInputKM); }
+    if (output_layout == FTrainTensorLayout::NM) { throw py::value_error(kOutputNM); }
+    if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
+    if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
+    if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
+    // Everything that can fail on this rank alone is checked before the collective steps below.
+    const int64_t rows  = checkInteger(input.size(0), "input rows");
+    const int64_t k_dim = checkInteger(input.size(1), "the input width, input.shape[1]");
+    if (routing.size(0) != rows) {
+        throw py::value_error("routing must hold one row per input row: input has " + std::to_string(rows) +
+                              " rows and routing has " + std::to_string(routing.size(0)));
     }
-
-    int64_t capacityM() const { return capacity_m_; }
-
-    at::Tensor forward(const at::Tensor&, const at::Tensor&, const at::Tensor&, std::optional<at::Tensor>,
-                       std::optional<c10::Stream>) {
-        notImplemented("A2ADispatchGroupGemm is not implemented yet");
+    if (rows == k_dim && !input_layout) { throw py::value_error(kSquareInput); }
+    MoeDims dims = weightDims(weight, k_dim, weight_layout);
+    dims.topk    = checkInteger(routing.size(1), "topk, routing.shape[1]");
+    if (dims.topk > dims.num_experts) { throw py::value_error("topk must not exceed num_experts"); }
+    const std::vector<int64_t> sizes = tokenCounts(rows, "input", rank_m_sizes, context.rank(), context.worldSize());
+    const int64_t m_dim              = checkInteger(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}), "M");
+    std::vector<at::Tensor> values;
+    values.push_back(checkTensor(input, "input", {rows, k_dim}, {at::kBFloat16}, device));
+    values.push_back(checkTensor(weight, "weight", weight.sizes(), {at::kBFloat16}, device));
+    values.push_back(checkTensor(routing, "routing", {rows, dims.topk}, {at::kInt, at::kLong}, device));
+    checkNoGrad(values);
+    if (out) {
+        if (m_dim * dims.topk == dims.n_dim && !output_layout) { throw py::value_error(kSquareOutput); }
+        checkOutput(*out, {m_dim * dims.topk, dims.n_dim}, values, device);
     }
-
-  private:
-    MoeContext context_;
-    int64_t capacity_m_ = 0;
-};
-
-class GroupGemmCombineRSA2A final {
-  public:
-    GroupGemmCombineRSA2A(py::object process_group, int64_t capacity_m, int64_t etp_size, int64_t num_experts,
-                          int64_t topk, int64_t k_dim, int64_t n_dim, FTrainTensorLayout weight_layout)
-        : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m")) {
-        const int64_t experts = checkDims(num_experts, topk, k_dim, n_dim, weight_layout).num_experts;
-        checkEtpSize(etp_size, context_.worldSize(), experts);
-    }
-
-    int64_t capacityM() const { return capacity_m_; }
-
-    at::Tensor forward(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                       std::optional<at::Tensor>, std::optional<c10::Stream>) {
-        notImplemented("GroupGemmCombineRSA2A is not implemented yet");
-    }
-
-  private:
-    MoeContext context_;
-    int64_t capacity_m_ = 0;
-};
-
-template<typename Operator, typename Function, typename... Extra>
-void bindForward(py::class_<Operator>& cls, Function function, const Extra&... extra) {
-    cls.def("forward", function, extra...);
-    cls.def("__call__", function, extra...);
+    const c10::Stream selected = selectStream(stream, device);
+    const int64_t required_m   = std::max(m_dim, capacity_m ? checkInteger(*capacity_m, "capacity_m") : 0);
+    AGGroupGemm& group_gemm =
+        operators<AGGroupGemm>().get(OperatorKey{context.processGroup(), device.index(), dims},
+                                     [&] { return std::make_unique<AGGroupGemm>(context, dims, device, required_m); });
+    return group_gemm.forward(input, weight, routing, sizes, m_dim, required_m, out, selected);
 }
 
-template<typename Operator>
-void bindAGRSOperator(py::class_<Operator>& cls) {
-    cls.def(py::init<py::object, int64_t, int64_t, int64_t, int64_t, int64_t, FTrainTensorLayout,
-                     std::optional<int64_t>, int64_t>(),
-            py::kw_only(), py::arg("process_group") = py::none(), py::arg("capacity_m"), py::arg("num_experts"),
-            py::arg("topk"), py::arg("k_dim"), py::arg("n_dim"), py::arg("weight_layout"),
-            py::arg("num_local_experts") = py::none(), py::arg("first_local_expert") = int64_t(0), kCreateDoc)
-        .def_property_readonly("capacity_m", &Operator::capacityM);
-}
-
-template<typename Operator>
-void bindA2AOperator(py::class_<Operator>& cls) {
-    cls.def(py::init<py::object, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, FTrainTensorLayout>(),
-            py::kw_only(), py::arg("process_group") = py::none(), py::arg("capacity_m"), py::arg("etp_size"),
-            py::arg("num_experts"), py::arg("topk"), py::arg("k_dim"), py::arg("n_dim"), py::arg("weight_layout"))
-        .def_property_readonly("capacity_m", &Operator::capacityM);
+at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
+                              const at::Tensor& expert_weight, py::object etp_group,
+                              const std::optional<int64_t>& capacity_m,
+                              const std::optional<FTrainTensorLayout>& weight_layout,
+                              const std::optional<FTrainTensorLayout>& input_layout,
+                              const std::optional<FTrainTensorLayout>& output_layout,
+                              const std::optional<std::vector<int64_t>>& rank_m_sizes,
+                              const std::optional<at::Tensor>& out, std::optional<c10::Stream> stream) {
+    MoeContext context(std::move(etp_group));
+    // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
+    const at::Device device = input.device();
+    if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
+    checkLayout(input_layout, "input_layout", FTrainTensorLayout::MK, FTrainTensorLayout::KM);
+    checkLayout(output_layout, "output_layout", FTrainTensorLayout::MN, FTrainTensorLayout::NM);
+    if (input_layout == FTrainTensorLayout::KM) { throw py::value_error(kInputKM); }
+    if (output_layout == FTrainTensorLayout::NM) { throw py::value_error(kOutputNM); }
+    if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
+    if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
+    if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
+    if (expert_weight.dim() != 2) { throw py::value_error("expert_weight must be a 2-D tensor"); }
+    // Everything that can fail on this rank alone is checked before the collective steps below.
+    const int64_t rows  = checkInteger(routing.size(0), "routing rows");
+    const int64_t k_dim = checkInteger(input.size(1), "the input width, input.shape[1]");
+    MoeDims dims        = weightDims(weight, k_dim, weight_layout);
+    dims.topk           = checkInteger(routing.size(1), "topk, routing.shape[1]");
+    if (dims.topk > dims.num_experts) { throw py::value_error("topk must not exceed num_experts"); }
+    const std::vector<int64_t> sizes = tokenCounts(rows, "routing", rank_m_sizes, context.rank(), context.worldSize());
+    const int64_t m_dim              = checkInteger(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}), "M");
+    if (m_dim * dims.topk == k_dim && !input_layout) { throw py::value_error(kSquareInput); }
+    std::vector<at::Tensor> values;
+    values.push_back(checkTensor(input, "input", {m_dim * dims.topk, k_dim}, {at::kBFloat16}, device));
+    values.push_back(checkTensor(weight, "weight", weight.sizes(), {at::kBFloat16}, device));
+    values.push_back(checkTensor(routing, "routing", {rows, dims.topk}, {at::kInt, at::kLong}, device));
+    values.push_back(checkTensor(expert_weight, "expert_weight", {rows, dims.topk}, {at::kBFloat16}, device));
+    checkNoGrad(values);
+    if (out) {
+        if (rows == dims.n_dim && !output_layout) { throw py::value_error(kSquareOutput); }
+        checkOutput(*out, {rows, dims.n_dim}, values, device);
+    }
+    const c10::Stream selected = selectStream(stream, device);
+    const int64_t required_m   = std::max(m_dim, capacity_m ? checkInteger(*capacity_m, "capacity_m") : 0);
+    GroupGemmCombineRS& reduce = operators<GroupGemmCombineRS>().get(
+        OperatorKey{context.processGroup(), device.index(), dims},
+        [&] { return std::make_unique<GroupGemmCombineRS>(context, dims, device, required_m); });
+    return reduce.forward(input, weight, routing, expert_weight, sizes, m_dim, required_m, out, selected);
 }
 
 }  // namespace
@@ -806,25 +822,15 @@ void bindMoe(py::module_& module) {
         .value("MN", FTrainTensorLayout::MN)
         .value("NM", FTrainTensorLayout::NM)
         .finalize();
-    py::class_<AGDispatchGroupGemm> ag(module, "AGDispatchGroupGemm", kAGClassDoc);
-    py::class_<GroupGemmCombineRS> rs(module, "GroupGemmCombineRS", kRSClassDoc);
-    py::class_<A2ADispatchGroupGemm> a2a(module, "A2ADispatchGroupGemm", kA2ADispatchClassDoc);
-    py::class_<GroupGemmCombineRSA2A> a2a_rs(module, "GroupGemmCombineRSA2A", kA2ACombineClassDoc);
-    bindAGRSOperator(ag);
-    bindAGRSOperator(rs);
-    bindA2AOperator(a2a);
-    bindA2AOperator(a2a_rs);
-    bindForward(ag, &AGDispatchGroupGemm::forward, py::arg("input"), py::arg("weight"), py::arg("routing"),
-                py::kw_only(), py::arg("input_layout") = py::none(), py::arg("output_layout") = py::none(),
-                py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(), py::arg("stream") = py::none(),
-                kAGForwardDoc);
-    bindForward(rs, &GroupGemmCombineRS::forward, py::arg("input"), py::arg("weight"), py::arg("routing"),
-                py::arg("expert_weight"), py::kw_only(), py::arg("input_layout") = py::none(),
-                py::arg("output_layout") = py::none(), py::arg("rank_m_sizes") = py::none(),
-                py::arg("out") = py::none(), py::arg("stream") = py::none(), kRSForwardDoc);
-    bindForward(a2a, &A2ADispatchGroupGemm::forward, py::arg("input"), py::arg("weight"), py::arg("routing"),
-                py::kw_only(), py::arg("out") = py::none(), py::arg("stream") = py::none(), kA2ADispatchForwardDoc);
-    bindForward(a2a_rs, &GroupGemmCombineRSA2A::forward, py::arg("input"), py::arg("weight"), py::arg("routing"),
-                py::arg("expert_weight"), py::kw_only(), py::arg("out") = py::none(), py::arg("stream") = py::none(),
-                kA2ACombineForwardDoc);
+    module.def("ag_group_gemm", &agGroupGemm, py::arg("input"), py::arg("weight"), py::arg("routing"), py::kw_only(),
+               py::arg("etp_group") = py::none(), py::arg("capacity_m") = py::none(),
+               py::arg("weight_layout") = py::none(), py::arg("input_layout") = py::none(),
+               py::arg("output_layout") = py::none(), py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(),
+               py::arg("stream") = py::none(), kAGDoc);
+    module.def("group_gemm_combine_rs", &groupGemmCombineRS, py::arg("input"), py::arg("weight"), py::arg("routing"),
+               py::arg("expert_weight"), py::kw_only(), py::arg("etp_group") = py::none(),
+               py::arg("capacity_m") = py::none(), py::arg("weight_layout") = py::none(),
+               py::arg("input_layout") = py::none(), py::arg("output_layout") = py::none(),
+               py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(), py::arg("stream") = py::none(),
+               kRSDoc);
 }

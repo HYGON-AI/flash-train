@@ -37,7 +37,7 @@ def ag_group_gemm(
 
     Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight or
     a square activation. etp_group is the default process group when omitted. The calls on one ETP group share
-    a buffer on the current device; capacity_m is its initial token capacity, taken from the first call when
+    a buffer on the device of input; capacity_m is its initial token capacity, taken from the first call when
     omitted, and it grows when a call exceeds it.
     """
 
@@ -65,6 +65,6 @@ def group_gemm_combine_rs(
 
     Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight or
     a square activation. etp_group is the default process group when omitted. The calls on one ETP group share
-    a buffer on the current device; capacity_m is its initial token capacity, taken from the first call when
+    a buffer on the device of input; capacity_m is its initial token capacity, taken from the first call when
     omitted, and it grows when a call exceeds it.
     """

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <das_train_ops/das_train_ops.h>
+#include <flash_train/flash_train.h>
 
 #include <pybind11/native_enum.h>
 #include <pybind11/pybind11.h>
@@ -160,14 +160,14 @@ std::string shapeString(at::IntArrayRef shape) {
     return result + (shape.size() == 1 ? ",)" : ")");
 }
 
-DasTopsMoeTensor describe(const at::Tensor& tensor, const std::vector<int64_t>& dimensions, uint64_t version) {
-    const at::ScalarType type      = tensor.scalar_type();
-    const DasTopsNumericType dtype = type == at::kBFloat16 ? DASTOPS_NUMERIC_TYPE_BF16
-                                     : type == at::kInt    ? DASTOPS_NUMERIC_TYPE_INT32
-                                                           : DASTOPS_NUMERIC_TYPE_INT64;
+FTrainMoeTensor describe(const at::Tensor& tensor, const std::vector<int64_t>& dimensions, uint64_t version) {
+    const at::ScalarType type     = tensor.scalar_type();
+    const FTrainNumericType dtype = type == at::kBFloat16 ? FTRAIN_NUMERIC_TYPE_BF16
+                                    : type == at::kInt    ? FTRAIN_NUMERIC_TYPE_INT32
+                                                          : FTRAIN_NUMERIC_TYPE_INT64;
     return {
         {tensor.data_ptr(), dimensions.data(), nullptr, static_cast<uint8_t>(dimensions.size()), dtype,
-         DASTOPS_INDEX_TYPE_CONTINUOUS, false},
+         FTRAIN_INDEX_TYPE_CONTINUOUS, false},
         reinterpret_cast<const void*>(tensor.unsafeGetTensorImpl()),
         version
     };
@@ -222,7 +222,7 @@ c10::Stream selectStream(std::optional<c10::Stream> stream, at::Device device) {
 }
 
 template<typename Call>
-DasTopsStatus runNative(at::Device device, Call&& call) {
+FTrainStatus runNative(at::Device device, Call&& call) {
     py::gil_scoped_release release;
     HipDeviceGuard guard(device.index());
     return call();
@@ -245,29 +245,29 @@ class DescribedTensors final {
         }
     }
 
-    std::array<DasTopsMoeTensor, Count> native{};
+    std::array<FTrainMoeTensor, Count> native{};
 
   private:
     std::array<std::vector<int64_t>, Count> dimensions_{};
 };
 
 // Dimension order of a tensor, outermost first: E experts, M tokens, K input features, N output features.
-enum class DasTopsTensorLayout { EKN, ENK, MK, KM, MN, NM };
+enum class FTrainTensorLayout { EKN, ENK, MK, KM, MN, NM };
 
-std::string layoutName(DasTopsTensorLayout layout) {
+std::string layoutName(FTrainTensorLayout layout) {
     switch (layout) {
-        case DasTopsTensorLayout::EKN: return "EKN";
-        case DasTopsTensorLayout::ENK: return "ENK";
-        case DasTopsTensorLayout::MK: return "MK";
-        case DasTopsTensorLayout::KM: return "KM";
-        case DasTopsTensorLayout::MN: return "MN";
-        case DasTopsTensorLayout::NM: return "NM";
+        case FTrainTensorLayout::EKN: return "EKN";
+        case FTrainTensorLayout::ENK: return "ENK";
+        case FTrainTensorLayout::MK: return "MK";
+        case FTrainTensorLayout::KM: return "KM";
+        case FTrainTensorLayout::MN: return "MN";
+        case FTrainTensorLayout::NM: return "NM";
     }
     return "";
 }
 
-void checkLayout(const std::optional<DasTopsTensorLayout>& layout, const char* name, DasTopsTensorLayout first,
-                 DasTopsTensorLayout second) {
+void checkLayout(const std::optional<FTrainTensorLayout>& layout, const char* name, FTrainTensorLayout first,
+                 FTrainTensorLayout second) {
     if (layout && *layout != first && *layout != second) {
         throw py::value_error(std::string(name) + " must be TensorLayout." + layoutName(first) + " or TensorLayout." +
                               layoutName(second) + ", got TensorLayout." + layoutName(*layout));
@@ -275,20 +275,20 @@ void checkLayout(const std::optional<DasTopsTensorLayout>& layout, const char* n
 }
 
 struct MoeDims {
-    int64_t num_experts               = 0;
-    int64_t topk                      = 0;
-    int64_t k_dim                     = 0;
-    int64_t n_dim                     = 0;
-    DasTopsTensorLayout weight_layout = DasTopsTensorLayout::EKN;
+    int64_t num_experts              = 0;
+    int64_t topk                     = 0;
+    int64_t k_dim                    = 0;
+    int64_t n_dim                    = 0;
+    FTrainTensorLayout weight_layout = FTrainTensorLayout::EKN;
 
     std::vector<int64_t> weightShape() const {
-        return weight_layout == DasTopsTensorLayout::EKN ? std::vector<int64_t>{num_experts, k_dim, n_dim}
-                                                         : std::vector<int64_t>{num_experts, n_dim, k_dim};
+        return weight_layout == FTrainTensorLayout::EKN ? std::vector<int64_t>{num_experts, k_dim, n_dim}
+                                                        : std::vector<int64_t>{num_experts, n_dim, k_dim};
     }
 };
 
-MoeDims checkDims(int64_t num_experts, int64_t topk, int64_t k_dim, int64_t n_dim, DasTopsTensorLayout weight_layout) {
-    checkLayout(weight_layout, "weight_layout", DasTopsTensorLayout::EKN, DasTopsTensorLayout::ENK);
+MoeDims checkDims(int64_t num_experts, int64_t topk, int64_t k_dim, int64_t n_dim, FTrainTensorLayout weight_layout) {
+    checkLayout(weight_layout, "weight_layout", FTrainTensorLayout::EKN, FTrainTensorLayout::ENK);
     MoeDims dims;
     dims.num_experts   = checkInteger(num_experts, "num_experts");
     dims.topk          = checkInteger(topk, "topk");
@@ -362,27 +362,26 @@ class MoeContext final {
         distributedModule().attr("barrier")(py::arg("group") = process_group_);
     }
 
-    using CollectiveContext =
-        std::unique_ptr<DasTopsCollectiveContextStruct, decltype(&dastopsCollectiveContextDestroy)>;
+    using CollectiveContext = std::unique_ptr<FTrainCollectiveContextStruct, decltype(&ftrainCollectiveContextDestroy)>;
 
     CollectiveContext createCollective(at::Device device) {
-        DasTopsCollectiveContext created = nullptr;
-        check(dastopsCollectiveContextCreate(&created, static_cast<int32_t>(rank_), static_cast<int32_t>(world_size_),
-                                             static_cast<int32_t>(device.index()), allGather, this));
-        return CollectiveContext(created, dastopsCollectiveContextDestroy);
+        FTrainCollectiveContext created = nullptr;
+        check(ftrainCollectiveContextCreate(&created, static_cast<int32_t>(rank_), static_cast<int32_t>(world_size_),
+                                            static_cast<int32_t>(device.index()), allGather, this));
+        return CollectiveContext(created, ftrainCollectiveContextDestroy);
     }
 
-    void check(DasTopsStatus status) const {
-        if (status != DASTOPS_STATUS_SUCCESS) {
+    void check(FTrainStatus status) const {
+        if (status != FTRAIN_STATUS_SUCCESS) {
             throw std::runtime_error("MoE C API failed (status " + std::to_string(status) +
-                                     "): " + dastopsGetLastMessage() +
+                                     "): " + ftrainGetLastMessage() +
                                      (callback_error_.empty() ? "" : "; bootstrap: " + callback_error_));
         }
     }
 
   private:
     // The bootstrap collective moves host bytes; Gloo takes them as CPU byte tensors.
-    static DasTopsStatus allGather(void* state, const void* send, void* receive, uint64_t bytes) {
+    static FTrainStatus allGather(void* state, const void* send, void* receive, uint64_t bytes) {
         auto& self = *static_cast<MoeContext*>(state);
         py::gil_scoped_acquire acquire;
         try {
@@ -397,11 +396,11 @@ class MoeContext final {
                 std::memcpy(static_cast<char*>(receive) + peer * static_cast<int64_t>(bytes),
                             destinations[peer].data_ptr(), bytes);
             }
-            return DASTOPS_STATUS_SUCCESS;
+            return FTRAIN_STATUS_SUCCESS;
         }
         catch (const std::exception& error) {
             self.callback_error_ = error.what();
-            return DASTOPS_STATUS_INTERNAL_ERROR;
+            return FTRAIN_STATUS_INTERNAL_ERROR;
         }
     }
 
@@ -460,7 +459,7 @@ at::Tensor toDevice(const at::Tensor& host, at::Device device) {
 class AGDispatchGroupGemm final {
   public:
     AGDispatchGroupGemm(py::object process_group, int64_t capacity_m, int64_t num_experts, int64_t topk, int64_t k_dim,
-                        int64_t n_dim, DasTopsTensorLayout weight_layout, std::optional<int64_t> num_local_experts,
+                        int64_t n_dim, FTrainTensorLayout weight_layout, std::optional<int64_t> num_local_experts,
                         int64_t first_local_expert)
         : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m")),
           dims_(checkDims(num_experts, topk, k_dim, n_dim, weight_layout)),
@@ -481,15 +480,15 @@ class AGDispatchGroupGemm final {
     int64_t capacityM() const { return capacity_m_; }
 
     at::Tensor forward(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
-                       const std::optional<DasTopsTensorLayout>& input_layout,
-                       const std::optional<DasTopsTensorLayout>& output_layout,
+                       const std::optional<FTrainTensorLayout>& input_layout,
+                       const std::optional<FTrainTensorLayout>& output_layout,
                        const std::optional<std::vector<int64_t>>& rank_m_sizes, std::optional<at::Tensor> out,
                        std::optional<c10::Stream> stream) {
         OperatorLock lock(mutex_);
-        checkLayout(input_layout, "input_layout", DasTopsTensorLayout::MK, DasTopsTensorLayout::KM);
-        checkLayout(output_layout, "output_layout", DasTopsTensorLayout::MN, DasTopsTensorLayout::NM);
-        if (input_layout == DasTopsTensorLayout::KM) { throw py::value_error(kInputKM); }
-        if (output_layout == DasTopsTensorLayout::NM) { throw py::value_error(kOutputNM); }
+        checkLayout(input_layout, "input_layout", FTrainTensorLayout::MK, FTrainTensorLayout::KM);
+        checkLayout(output_layout, "output_layout", FTrainTensorLayout::MN, FTrainTensorLayout::NM);
+        if (input_layout == FTrainTensorLayout::KM) { throw py::value_error(kInputKM); }
+        if (output_layout == FTrainTensorLayout::NM) { throw py::value_error(kOutputNM); }
         if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
         if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
         if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
@@ -508,7 +507,7 @@ class AGDispatchGroupGemm final {
         at::Tensor output;
         if (out) { output = checkOutput(*out, {m_dim * dims_.topk, dims_.n_dim}, values, device_); }
         const c10::Stream selected = selectStream(stream, device_);
-        const auto handle          = reinterpret_cast<DasTopsStream>(c10::cuda::CUDAStream(selected).stream());
+        const auto handle          = reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream());
         HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
         const at::Tensor local = routing.to(at::kCPU);
         checkTokenCounts(context_, sizes);
@@ -521,8 +520,8 @@ class AGDispatchGroupGemm final {
             create(m_dim, sizes);
         } else if (sizes != rank_m_sizes_) {
             context_.check(runNative(device_, [&] {
-                return dastopsAGGroupGemmSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
-                                                       static_cast<uint32_t>(sizes.size()));
+                return ftrainAGGroupGemmSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
+                                                      static_cast<uint32_t>(sizes.size()));
             }));
             rank_m_sizes_ = sizes;
         }
@@ -534,9 +533,9 @@ class AGDispatchGroupGemm final {
             {{input, 0}, {weight, tensorVersion(weight)}, {ids, ++gather_version_}, {output, 0}}
         };
         const DescribedTensors described(bindings, selected);
-        const DasTopsStatus status = runNative(device_, [&] {
-            return dastopsAGGroupGemmExecute(op_, described.native[0], described.native[1], described.native[2],
-                                             described.native[3], handle);
+        const FTrainStatus status = runNative(device_, [&] {
+            return ftrainAGGroupGemmExecute(op_, described.native[0], described.native[1], described.native[2],
+                                            described.native[3], handle);
         });
         context_.check(status);
         if (!output.is_inference()) { output.unsafeGetTensorImpl()->bump_version(); }
@@ -547,15 +546,15 @@ class AGDispatchGroupGemm final {
   private:
     // Every AG route of the existing SDK takes operator topk == 1, and the NT chunk routes need 8 ranks.
     static std::string routeFor(const MoeDims& dims, int64_t world_size) {
-        if (dims.weight_layout == DasTopsTensorLayout::EKN) { return "ag_nn_ring_chunk"; }
+        if (dims.weight_layout == FTrainTensorLayout::EKN) { return "ag_nn_ring_chunk"; }
         return world_size == 8 ? "ag_nt_ring_chunk" : "ag_nt_a2a";
     }
 
     void create(int64_t capacity_m, const std::vector<int64_t>& sizes) {
-        const auto handle = reinterpret_cast<DasTopsStream>(c10::cuda::getCurrentCUDAStream(device_.index()).stream());
+        const auto handle = reinterpret_cast<FTrainStream>(c10::cuda::getCurrentCUDAStream(device_.index()).stream());
         const std::string sdk_route = routeFor(dims_, context_.worldSize());
-        DasTopsAGGroupGemmConfig config{};
-        context_.check(dastopsAGGroupGemmConfigInit(&config));
+        FTrainAGGroupGemmConfig config{};
+        context_.check(ftrainAGGroupGemmConfigInit(&config));
         config.m_dim            = static_cast<int32_t>(capacity_m);
         config.capacity_m       = static_cast<int32_t>(capacity_m);
         config.n_dim            = static_cast<int32_t>(dims_.n_dim);
@@ -567,7 +566,7 @@ class AGDispatchGroupGemm final {
         config.route            = sdk_route.c_str();
         auto collective         = context_.createCollective(device_);
         context_.check(
-            runNative(device_, [&] { return dastopsAGGroupGemmCreate(&op_, collective.get(), &config, handle); }));
+            runNative(device_, [&] { return ftrainAGGroupGemmCreate(&op_, collective.get(), &config, handle); }));
         capacity_m_   = capacity_m;
         rank_m_sizes_ = sizes;
     }
@@ -575,7 +574,7 @@ class AGDispatchGroupGemm final {
     void destroy() {
         if (!op_) { return; }
         HipDeviceGuard guard(device_.index());
-        context_.check(dastopsAGGroupGemmDestroy(op_));
+        context_.check(ftrainAGGroupGemmDestroy(op_));
         op_              = nullptr;
         cached_bindings_ = {};
     }
@@ -590,13 +589,13 @@ class AGDispatchGroupGemm final {
     uint64_t gather_version_ = 0;
     std::mutex mutex_;
     std::array<at::Tensor, 2> cached_bindings_{};
-    DasTopsAGGroupGemm op_ = nullptr;
+    FTrainAGGroupGemm op_ = nullptr;
 };
 
 class GroupGemmCombineRS final {
   public:
     GroupGemmCombineRS(py::object process_group, int64_t capacity_m, int64_t num_experts, int64_t topk, int64_t k_dim,
-                       int64_t n_dim, DasTopsTensorLayout weight_layout, std::optional<int64_t> num_local_experts,
+                       int64_t n_dim, FTrainTensorLayout weight_layout, std::optional<int64_t> num_local_experts,
                        int64_t first_local_expert)
         : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m")),
           dims_(checkDims(num_experts, topk, k_dim, n_dim, weight_layout)),
@@ -617,15 +616,15 @@ class GroupGemmCombineRS final {
     int64_t capacityM() const { return capacity_m_; }
 
     at::Tensor forward(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
-                       const at::Tensor& expert_weight, const std::optional<DasTopsTensorLayout>& input_layout,
-                       const std::optional<DasTopsTensorLayout>& output_layout,
+                       const at::Tensor& expert_weight, const std::optional<FTrainTensorLayout>& input_layout,
+                       const std::optional<FTrainTensorLayout>& output_layout,
                        const std::optional<std::vector<int64_t>>& rank_m_sizes, std::optional<at::Tensor> out,
                        std::optional<c10::Stream> stream) {
         OperatorLock lock(mutex_);
-        checkLayout(input_layout, "input_layout", DasTopsTensorLayout::MK, DasTopsTensorLayout::KM);
-        checkLayout(output_layout, "output_layout", DasTopsTensorLayout::MN, DasTopsTensorLayout::NM);
-        if (input_layout == DasTopsTensorLayout::KM) { throw py::value_error(kInputKM); }
-        if (output_layout == DasTopsTensorLayout::NM) { throw py::value_error(kOutputNM); }
+        checkLayout(input_layout, "input_layout", FTrainTensorLayout::MK, FTrainTensorLayout::KM);
+        checkLayout(output_layout, "output_layout", FTrainTensorLayout::MN, FTrainTensorLayout::NM);
+        if (input_layout == FTrainTensorLayout::KM) { throw py::value_error(kInputKM); }
+        if (output_layout == FTrainTensorLayout::NM) { throw py::value_error(kOutputNM); }
         if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
         if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
         if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
@@ -646,7 +645,7 @@ class GroupGemmCombineRS final {
         at::Tensor output;
         if (out) { output = checkOutput(*out, {rows, dims_.n_dim}, values, device_); }
         const c10::Stream selected = selectStream(stream, device_);
-        const auto handle          = reinterpret_cast<DasTopsStream>(c10::cuda::CUDAStream(selected).stream());
+        const auto handle          = reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream());
         HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
         const at::Tensor local_ids     = routing.to(at::kCPU);
         const at::Tensor local_weights = expert_weight.to(at::kCPU);
@@ -662,8 +661,8 @@ class GroupGemmCombineRS final {
             create(m_dim, sizes);
         } else if (sizes != rank_m_sizes_) {
             context_.check(runNative(device_, [&] {
-                return dastopsMoEReduceRSSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
-                                                       static_cast<uint32_t>(sizes.size()));
+                return ftrainMoEReduceRSSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
+                                                      static_cast<uint32_t>(sizes.size()));
             }));
             rank_m_sizes_ = sizes;
         }
@@ -676,9 +675,9 @@ class GroupGemmCombineRS final {
              {output, 0}}
         };
         const DescribedTensors described(bindings, selected);
-        const DasTopsStatus status = runNative(device_, [&] {
-            return dastopsMoEReduceRSExecute(op_, described.native[0], described.native[1], described.native[2],
-                                             described.native[3], described.native[4], handle);
+        const FTrainStatus status = runNative(device_, [&] {
+            return ftrainMoEReduceRSExecute(op_, described.native[0], described.native[1], described.native[2],
+                                            described.native[3], described.native[4], handle);
         });
         context_.check(status);
         if (!output.is_inference()) { output.unsafeGetTensorImpl()->bump_version(); }
@@ -688,10 +687,10 @@ class GroupGemmCombineRS final {
 
   private:
     void create(int64_t capacity_m, const std::vector<int64_t>& sizes) {
-        const auto handle = reinterpret_cast<DasTopsStream>(c10::cuda::getCurrentCUDAStream(device_.index()).stream());
-        const std::string sdk_route = dims_.weight_layout == DasTopsTensorLayout::EKN ? "rs_nn" : "rs_nt";
-        DasTopsMoEReduceRSConfig config{};
-        context_.check(dastopsMoEReduceRSConfigInit(&config));
+        const auto handle = reinterpret_cast<FTrainStream>(c10::cuda::getCurrentCUDAStream(device_.index()).stream());
+        const std::string sdk_route = dims_.weight_layout == FTrainTensorLayout::EKN ? "rs_nn" : "rs_nt";
+        FTrainMoEReduceRSConfig config{};
+        context_.check(ftrainMoEReduceRSConfigInit(&config));
         config.m_dim            = static_cast<int32_t>(capacity_m);
         config.capacity_m       = static_cast<int32_t>(capacity_m);
         config.n_dim            = static_cast<int32_t>(dims_.n_dim);
@@ -704,7 +703,7 @@ class GroupGemmCombineRS final {
         config.n_chunks         = 0;
         auto collective         = context_.createCollective(device_);
         context_.check(
-            runNative(device_, [&] { return dastopsMoEReduceRSCreate(&op_, collective.get(), &config, handle); }));
+            runNative(device_, [&] { return ftrainMoEReduceRSCreate(&op_, collective.get(), &config, handle); }));
         capacity_m_   = capacity_m;
         rank_m_sizes_ = sizes;
     }
@@ -712,7 +711,7 @@ class GroupGemmCombineRS final {
     void destroy() {
         if (!op_) { return; }
         HipDeviceGuard guard(device_.index());
-        context_.check(dastopsMoEReduceRSDestroy(op_));
+        context_.check(ftrainMoEReduceRSDestroy(op_));
         op_              = nullptr;
         cached_bindings_ = {};
     }
@@ -726,13 +725,13 @@ class GroupGemmCombineRS final {
     uint64_t gather_version_ = 0;
     std::mutex mutex_;
     std::array<at::Tensor, 3> cached_bindings_{};
-    DasTopsMoEReduceRS op_ = nullptr;
+    FTrainMoEReduceRS op_ = nullptr;
 };
 
 class A2ADispatchGroupGemm final {
   public:
     A2ADispatchGroupGemm(py::object process_group, int64_t capacity_m, int64_t etp_size, int64_t num_experts,
-                         int64_t topk, int64_t k_dim, int64_t n_dim, DasTopsTensorLayout weight_layout)
+                         int64_t topk, int64_t k_dim, int64_t n_dim, FTrainTensorLayout weight_layout)
         : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m")) {
         const int64_t experts = checkDims(num_experts, topk, k_dim, n_dim, weight_layout).num_experts;
         checkEtpSize(etp_size, context_.worldSize(), experts);
@@ -753,7 +752,7 @@ class A2ADispatchGroupGemm final {
 class GroupGemmCombineRSA2A final {
   public:
     GroupGemmCombineRSA2A(py::object process_group, int64_t capacity_m, int64_t etp_size, int64_t num_experts,
-                          int64_t topk, int64_t k_dim, int64_t n_dim, DasTopsTensorLayout weight_layout)
+                          int64_t topk, int64_t k_dim, int64_t n_dim, FTrainTensorLayout weight_layout)
         : context_(std::move(process_group)), capacity_m_(checkInteger(capacity_m, "capacity_m")) {
         const int64_t experts = checkDims(num_experts, topk, k_dim, n_dim, weight_layout).num_experts;
         checkEtpSize(etp_size, context_.worldSize(), experts);
@@ -779,7 +778,7 @@ void bindForward(py::class_<Operator>& cls, Function function, const Extra&... e
 
 template<typename Operator>
 void bindAGRSOperator(py::class_<Operator>& cls) {
-    cls.def(py::init<py::object, int64_t, int64_t, int64_t, int64_t, int64_t, DasTopsTensorLayout,
+    cls.def(py::init<py::object, int64_t, int64_t, int64_t, int64_t, int64_t, FTrainTensorLayout,
                      std::optional<int64_t>, int64_t>(),
             py::kw_only(), py::arg("process_group") = py::none(), py::arg("capacity_m"), py::arg("num_experts"),
             py::arg("topk"), py::arg("k_dim"), py::arg("n_dim"), py::arg("weight_layout"),
@@ -789,7 +788,7 @@ void bindAGRSOperator(py::class_<Operator>& cls) {
 
 template<typename Operator>
 void bindA2AOperator(py::class_<Operator>& cls) {
-    cls.def(py::init<py::object, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, DasTopsTensorLayout>(),
+    cls.def(py::init<py::object, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, FTrainTensorLayout>(),
             py::kw_only(), py::arg("process_group") = py::none(), py::arg("capacity_m"), py::arg("etp_size"),
             py::arg("num_experts"), py::arg("topk"), py::arg("k_dim"), py::arg("n_dim"), py::arg("weight_layout"))
         .def_property_readonly("capacity_m", &Operator::capacityM);
@@ -798,14 +797,14 @@ void bindA2AOperator(py::class_<Operator>& cls) {
 }  // namespace
 
 void bindMoe(py::module_& module) {
-    py::native_enum<DasTopsTensorLayout>(module, "TensorLayout", "enum.Enum",
-                                         "Dimension order of a tensor, outermost first.")
-        .value("EKN", DasTopsTensorLayout::EKN)
-        .value("ENK", DasTopsTensorLayout::ENK)
-        .value("MK", DasTopsTensorLayout::MK)
-        .value("KM", DasTopsTensorLayout::KM)
-        .value("MN", DasTopsTensorLayout::MN)
-        .value("NM", DasTopsTensorLayout::NM)
+    py::native_enum<FTrainTensorLayout>(module, "TensorLayout", "enum.Enum",
+                                        "Dimension order of a tensor, outermost first.")
+        .value("EKN", FTrainTensorLayout::EKN)
+        .value("ENK", FTrainTensorLayout::ENK)
+        .value("MK", FTrainTensorLayout::MK)
+        .value("KM", FTrainTensorLayout::KM)
+        .value("MN", FTrainTensorLayout::MN)
+        .value("NM", FTrainTensorLayout::NM)
         .finalize();
     py::class_<AGDispatchGroupGemm> ag(module, "AGDispatchGroupGemm", kAGClassDoc);
     py::class_<GroupGemmCombineRS> rs(module, "GroupGemmCombineRS", kRSClassDoc);

@@ -54,6 +54,7 @@ python3 -m pip wheel . --no-deps -w dist
 
 - 平台名统一使用 HCU；
 - 提交前对改动文件运行 clang-format（配置见仓库根 `.clang-format`）；
+- 提交前对改动的 Python 文件运行 `ruff format` 和 `ruff check`（配置见仓库根 `ruff.toml`）；
 - 头文件包含分组：C++ 标准库块在前，项目头按依赖层次从低到高排列，文件自己的头放在项目头块最后。
 
 ### 测试要求

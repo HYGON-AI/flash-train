@@ -14,11 +14,20 @@ class TensorLayout(Enum):
     MN = 4
     NM = 5
 
-def ag_group_gemm(input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor, *,
-                  etp_group: distributed.ProcessGroup | None = ..., capacity_m: int | None = ...,
-                  weight_layout: TensorLayout | None = ..., input_layout: TensorLayout | None = ...,
-                  output_layout: TensorLayout | None = ..., rank_m_sizes: Sequence[int] | None = ...,
-                  out: torch.Tensor | None = ..., stream: torch.cuda.Stream | None = ...) -> torch.Tensor:
+def ag_group_gemm(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    routing: torch.Tensor,
+    *,
+    etp_group: distributed.ProcessGroup | None = ...,
+    capacity_m: int | None = ...,
+    weight_layout: TensorLayout | None = ...,
+    input_layout: TensorLayout | None = ...,
+    output_layout: TensorLayout | None = ...,
+    rank_m_sizes: Sequence[int] | None = ...,
+    out: torch.Tensor | None = ...,
+    stream: torch.cuda.Stream | None = ...,
+) -> torch.Tensor:
     """Collective on every rank: AllGather + grouped GEMM.
 
     input is this rank's tokens [rows,K] and routing is its [rows,topk] expert ids, -1 for a dropped choice.
@@ -32,12 +41,21 @@ def ag_group_gemm(input: torch.Tensor, weight: torch.Tensor, routing: torch.Tens
     omitted, and it grows when a call exceeds it.
     """
 
-def group_gemm_combine_rs(input: torch.Tensor, weight: torch.Tensor, routing: torch.Tensor,
-                          expert_weight: torch.Tensor, *, etp_group: distributed.ProcessGroup | None = ...,
-                          capacity_m: int | None = ..., weight_layout: TensorLayout | None = ...,
-                          input_layout: TensorLayout | None = ..., output_layout: TensorLayout | None = ...,
-                          rank_m_sizes: Sequence[int] | None = ..., out: torch.Tensor | None = ...,
-                          stream: torch.cuda.Stream | None = ...) -> torch.Tensor:
+def group_gemm_combine_rs(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    routing: torch.Tensor,
+    expert_weight: torch.Tensor,
+    *,
+    etp_group: distributed.ProcessGroup | None = ...,
+    capacity_m: int | None = ...,
+    weight_layout: TensorLayout | None = ...,
+    input_layout: TensorLayout | None = ...,
+    output_layout: TensorLayout | None = ...,
+    rank_m_sizes: Sequence[int] | None = ...,
+    out: torch.Tensor | None = ...,
+    stream: torch.cuda.Stream | None = ...,
+) -> torch.Tensor:
     """Collective on every rank: grouped GEMM + weighted combine + ReduceScatter.
 
     input is [M*topk,K_local] in the row order of ag_group_gemm and weight is the second GEMM of every expert,

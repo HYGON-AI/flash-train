@@ -15,6 +15,16 @@ if(FTRAIN_BUILD_TORCH_BINDINGS)
   find_package(Torch REQUIRED)
   find_package(pybind11 CONFIG REQUIRED)
 
+  # Omit system gflags/glog exported by Torch's c10 target from this binding.
+  if(TARGET c10)
+    get_target_property(_ftrain_c10_link_libraries c10 INTERFACE_LINK_LIBRARIES)
+    if(_ftrain_c10_link_libraries)
+      list(REMOVE_ITEM _ftrain_c10_link_libraries gflags glog::glog)
+      set_property(TARGET c10 PROPERTY INTERFACE_LINK_LIBRARIES
+                   "${_ftrain_c10_link_libraries}")
+    endif()
+  endif()
+
   # This HCU TorchConfig defines no torch_python imported target.
   find_library(FTRAIN_TORCH_PYTHON_LIBRARY torch_python HINTS "${TORCH_INSTALL_PREFIX}/lib")
 

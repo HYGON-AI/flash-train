@@ -26,7 +26,7 @@ target_link_libraries(
   flash_train_torch PRIVATE flash-train::flash_train torch
                             "${FTRAIN_TORCH_PYTHON_LIBRARY}")
 
-install(TARGETS flash_train_torch LIBRARY DESTINATION flash_train/pytorch)
+install(TARGETS flash_train_torch LIBRARY DESTINATION flash_train)
 
 if(FTRAIN_SDK_LIBRARY_TYPE STREQUAL "SHARED_LIBRARY")
   install(FILES "$<TARGET_FILE:flash-train::flash_train>"

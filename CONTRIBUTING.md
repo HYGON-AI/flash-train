@@ -41,6 +41,7 @@ python3 -m pip wheel . --no-deps -w dist
 
 - 从 `develop` 拉取特性分支；
 - PR 目标分支为 `develop`，所有 CI 检查通过后合入；
+- HCU CI 由协作者审查当前提交并添加 `ready-hcu` 后启动。推送新提交后，需重新审查、移除旧标签并再次添加；
 - 提交信息遵循 `type(scope): subject` 约定式格式（`feat` / `fix` / `docs` / `refactor` / `ci` / `test` 等）。
 
 ### 代码规范

@@ -1,35 +1,40 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-#
-# Security prerequisite for public repos with self-hosted runners:
-# Settings -> Actions -> General -> Fork pull request workflows from outside collaborators:
-# select "Require approval for all external contributors".
 name: flash-train CI
 
 on:
-  pull_request:
+  pull_request_target:
     branches: [develop]
+    types: [labeled, unlabeled, synchronize, closed]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Unrelated label events must not cancel an approved run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref ||
+      ((github.event.action == 'synchronize' || github.event.action == 'closed' ||
+        github.event.label.name == 'ready-hcu') && github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 jobs:
   changes:
     name: Detect code changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'ready-hcu')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
+      approved: ${{ steps.filter.outputs.approved }}
       code_changed: ${{ steps.filter.outputs.code_changed }}
     steps:
       - name: Checkout CI scripts
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ github.event_name == 'pull_request_target' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           sparse-checkout: .github/scripts
@@ -40,26 +45,35 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" != pull_request ]]; then
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            printf '%s\n' approved=true code_changed=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          pr_api="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          approved=$(gh api "$pr_api" | jq -r --arg sha "$PR_HEAD_SHA" \
+            '.state == "open" and .head.sha == $sha and any(.labels[]; .name == "ready-hcu")')
+          if [[ "$approved" != true ]]; then
+            echo "::notice::The approved PR commit is no longer current or the ready-hcu label was removed."
             exit 0
           fi
 
           code_changed=$(
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename' \
+            gh api --paginate "$pr_api/files?per_page=100" --jq '.[].filename' \
               | python3 .github/scripts/detect-changes.py
           )
           if [[ "$code_changed" == false ]]; then
             echo "::notice::Docs-only PR detected; skipping build and GPU test jobs."
           fi
-          echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
+          printf '%s\n' approved=true "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.name }}
     needs: changes
-    if: ${{ needs.changes.outputs.code_changed == 'true' }}
+    if: ${{ needs.changes.outputs.approved == 'true' && needs.changes.outputs.code_changed == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -97,13 +111,16 @@ jobs:
       torch_version: ${{ matrix.torch_version }}
       cpp_tests: ${{ matrix.cpp_tests }}
       run_tests: ${{ matrix.run_tests }}
+      source_sha: ${{ github.event.pull_request.head.sha || '' }}
+      base_sha: ${{ github.event.pull_request.base.sha || '' }}
 
   ci-result:
     name: ci-result
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (needs.changes.outputs.approved == 'true' || needs.changes.result == 'failure') }}
     needs: [changes, build]
-    runs-on: hygon-cpu
+    runs-on: ubuntu-latest
     env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
       CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
       BUILD_RESULT: ${{ needs.build.result }}
     steps:
@@ -111,6 +128,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$CHANGES_RESULT" = success
           if [[ "$CODE_CHANGED" != true ]]; then
             echo "Docs-only change detected — build & GPU tests skipped." >> "$GITHUB_STEP_SUMMARY"
             exit 0

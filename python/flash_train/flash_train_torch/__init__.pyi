@@ -1,1 +1,3 @@
-from . import moe as moe
+from . import moe
+
+__all__ = ["moe"]

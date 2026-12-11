@@ -25,6 +25,12 @@ on:
       run_tests:
         required: true
         type: boolean
+      source_sha:
+        description: Approved PR head SHA, or empty to use the caller's commit
+        type: string
+      base_sha:
+        description: PR base SHA to merge the approved head into
+        type: string
 permissions:
   contents: read
 jobs:
@@ -66,8 +72,23 @@ jobs:
     - name: Checkout source
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
+        ref: ${{ inputs.source_sha }}
         fetch-depth: 0
         persist-credentials: false
+    - name: Merge approved PR source
+      if: ${{ inputs.base_sha != '' }}
+      env:
+        BASE_SHA: ${{ inputs.base_sha }}
+      run: |
+        set -euo pipefail
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        # The reproduction manifest expects the base SHA as the first parent.
+        head_sha=$(git rev-parse HEAD)
+        merge_date=$(git show -s --format=%cI "$head_sha")
+        git checkout --detach "$BASE_SHA"
+        GIT_AUTHOR_DATE="$merge_date" GIT_COMMITTER_DATE="$merge_date" \
+          git -c user.name='flash-train CI' -c user.email='ci@localhost' \
+          merge --no-ff --no-edit "$head_sha"
     - name: Capture source and base image for reproduction
       id: reproduce
       continue-on-error: true
@@ -178,8 +199,22 @@ jobs:
     - name: Checkout source
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
+        ref: ${{ inputs.source_sha }}
         fetch-depth: 0
         persist-credentials: false
+    - name: Merge approved PR source
+      if: ${{ inputs.base_sha != '' }}
+      env:
+        BASE_SHA: ${{ inputs.base_sha }}
+      run: |
+        set -euo pipefail
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        head_sha=$(git rev-parse HEAD)
+        merge_date=$(git show -s --format=%cI "$head_sha")
+        git checkout --detach "$BASE_SHA"
+        GIT_AUTHOR_DATE="$merge_date" GIT_COMMITTER_DATE="$merge_date" \
+          git -c user.name='flash-train CI' -c user.email='ci@localhost' \
+          merge --no-ff --no-edit "$head_sha"
     - name: Download repaired wheel
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:

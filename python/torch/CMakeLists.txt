@@ -11,8 +11,7 @@ find_library(FTRAIN_TORCH_PYTHON_LIBRARY torch_python
 
 get_target_property(FTRAIN_SDK_LIBRARY_TYPE flash-train::flash_train TYPE)
 
-pybind11_add_module(flash_train_torch flash_train_torch.cpp
-                    comm_gemm_overlap.cpp)
+pybind11_add_module(flash_train_torch flash_train_torch.cpp moe.cpp)
 # The HCU torch wheel ships no C10CUDAConfig.cmake.h header.
 target_compile_definitions(flash_train_torch
                            PRIVATE C10_CUDA_NO_CMAKE_CONFIGURE_FILE)

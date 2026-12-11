@@ -20,5 +20,4 @@ else:
         "add the loading rule for this platform in flash_train/pytorch/__init__.py"
     )
 
-from .flash_train_torch import TensorLayout
-from .flash_train_torch import ag_group_gemm, group_gemm_combine_rs
+from . import moe

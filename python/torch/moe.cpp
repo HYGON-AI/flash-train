@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -28,8 +29,6 @@
 namespace py = pybind11;
 
 namespace {
-
-constexpr int64_t kInt32Max = 2147483647;
 
 constexpr const char* kAGDoc =
     "Collective on every rank: AllGather + grouped GEMM.\n\n"
@@ -104,8 +103,10 @@ class OperatorLock final {
 };
 
 int64_t checkInteger(int64_t value, const char* name, int64_t minimum = 1) {
-    if (value < minimum || value > kInt32Max) {
-        throw py::value_error(std::string(name) + " must be in [" + std::to_string(minimum) + ", 2147483647]");
+    const int64_t maximum = std::numeric_limits<int32_t>::max();
+    if (value < minimum || value > maximum) {
+        throw py::value_error(std::string(name) + " must be in [" + std::to_string(minimum) + ", " +
+                              std::to_string(maximum) + "]");
     }
     return value;
 }

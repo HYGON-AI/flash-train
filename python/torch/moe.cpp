@@ -31,15 +31,6 @@ namespace {
 
 constexpr int64_t kInt32Max = 2147483647;
 
-constexpr const char* kInputKM  = "a KM input (a [K, rows] tensor) is not supported; pass an MK input, [rows, K]";
-constexpr const char* kOutputNM = "an NM output (an [N, rows] tensor) is not supported";
-constexpr const char* kSquareWeight =
-    "a square weight needs weight_layout: WeightLayout.EKN for [E,K,N] or WeightLayout.ENK for [E,N,K]";
-constexpr const char* kSquareInput =
-    "a square input needs input_layout: InputLayout.MK for [rows,K] or InputLayout.KM for [K,rows]";
-constexpr const char* kSquareOutput =
-    "a square out needs output_layout: OutputLayout.MN for [rows,N] or OutputLayout.NM for [N,rows]";
-constexpr const char* kConcurrent = "concurrent access to one MoE operator is not supported";
 constexpr const char* kAGDoc =
     "Collective on every rank: AllGather + grouped GEMM.\n\n"
     "input is this rank's tokens [rows,K] and routing is its [rows,topk] expert ids, -1 for a dropped choice. "
@@ -105,7 +96,7 @@ class HipStreamGuard final {
 class OperatorLock final {
   public:
     explicit OperatorLock(std::mutex& mutex) : lock_(mutex, std::try_to_lock) {
-        if (!lock_.owns_lock()) { throw std::runtime_error(kConcurrent); }
+        if (!lock_.owns_lock()) { throw std::runtime_error("concurrent access to one MoE operator is not supported"); }
     }
 
   private:
@@ -295,7 +286,8 @@ MoeDims weightDims(const at::Tensor& weight, int64_t k_dim, const std::optional<
                 ", but input has " + std::to_string(k_dim) + " columns");
         }
     } else if (second == k_dim && third == k_dim) {
-        throw py::value_error(kSquareWeight);
+        throw py::value_error(
+            "a square weight needs weight_layout: WeightLayout.EKN for [E,K,N] or WeightLayout.ENK for [E,N,K]");
     } else if (second == k_dim) {
         dims.weight_layout = FTRAIN_MOE_WEIGHT_LAYOUT_EKN;
         dims.n_dim         = third;
@@ -467,7 +459,9 @@ class OperatorRegistry final {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             if (const Entry* entry = find(key)) {
-                if (!entry->instance) { throw std::runtime_error(kConcurrent); }
+                if (!entry->instance) {
+                    throw std::runtime_error("concurrent access to one MoE operator is not supported");
+                }
                 return *entry->instance;
             }
             entries_.push_back(Entry{key, nullptr});
@@ -718,8 +712,12 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
     // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
     const at::Device device = input.device();
     if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
-    if (input_layout == FTRAIN_MOE_INPUT_LAYOUT_KM) { throw py::value_error(kInputKM); }
-    if (output_layout == FTRAIN_MOE_OUTPUT_LAYOUT_NM) { throw py::value_error(kOutputNM); }
+    if (input_layout == FTRAIN_MOE_INPUT_LAYOUT_KM) {
+        throw py::value_error("a KM input (a [K, rows] tensor) is not supported; pass an MK input, [rows, K]");
+    }
+    if (output_layout == FTRAIN_MOE_OUTPUT_LAYOUT_NM) {
+        throw py::value_error("an NM output (an [N, rows] tensor) is not supported");
+    }
     if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
     if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
     if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
@@ -730,7 +728,10 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
         throw py::value_error("routing must hold one row per input row: input has " + std::to_string(rows) +
                               " rows and routing has " + std::to_string(routing.size(0)));
     }
-    if (rows == k_dim && !input_layout) { throw py::value_error(kSquareInput); }
+    if (rows == k_dim && !input_layout) {
+        throw py::value_error(
+            "a square input needs input_layout: InputLayout.MK for [rows,K] or InputLayout.KM for [K,rows]");
+    }
     MoeDims dims = weightDims(weight, k_dim, weight_layout);
     dims.topk    = checkInteger(routing.size(1), "topk, routing.shape[1]");
     if (dims.topk > dims.num_experts) { throw py::value_error("topk must not exceed num_experts"); }
@@ -742,7 +743,10 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
     values.push_back(checkTensor(routing, "routing", {rows, dims.topk}, {at::kInt, at::kLong}, device));
     checkNoGrad(values);
     if (out) {
-        if (m_dim * dims.topk == dims.n_dim && !output_layout) { throw py::value_error(kSquareOutput); }
+        if (m_dim * dims.topk == dims.n_dim && !output_layout) {
+            throw py::value_error(
+                "a square out needs output_layout: OutputLayout.MN for [rows,N] or OutputLayout.NM for [N,rows]");
+        }
         checkOutput(*out, {m_dim * dims.topk, dims.n_dim}, values, device);
     }
     const c10::Stream selected = selectStream(stream, device);
@@ -765,8 +769,12 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
     // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
     const at::Device device = input.device();
     if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
-    if (input_layout == FTRAIN_MOE_INPUT_LAYOUT_KM) { throw py::value_error(kInputKM); }
-    if (output_layout == FTRAIN_MOE_OUTPUT_LAYOUT_NM) { throw py::value_error(kOutputNM); }
+    if (input_layout == FTRAIN_MOE_INPUT_LAYOUT_KM) {
+        throw py::value_error("a KM input (a [K, rows] tensor) is not supported; pass an MK input, [rows, K]");
+    }
+    if (output_layout == FTRAIN_MOE_OUTPUT_LAYOUT_NM) {
+        throw py::value_error("an NM output (an [N, rows] tensor) is not supported");
+    }
     if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
     if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
     if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
@@ -779,7 +787,10 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
     if (dims.topk > dims.num_experts) { throw py::value_error("topk must not exceed num_experts"); }
     const std::vector<int64_t> sizes = tokenCounts(rows, "routing", rank_m_sizes, context.rank(), context.worldSize());
     const int64_t m_dim              = checkInteger(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}), "M");
-    if (m_dim * dims.topk == k_dim && !input_layout) { throw py::value_error(kSquareInput); }
+    if (m_dim * dims.topk == k_dim && !input_layout) {
+        throw py::value_error(
+            "a square input needs input_layout: InputLayout.MK for [rows,K] or InputLayout.KM for [K,rows]");
+    }
     std::vector<at::Tensor> values;
     values.push_back(checkTensor(input, "input", {m_dim * dims.topk, k_dim}, {at::kBFloat16}, device));
     values.push_back(checkTensor(weight, "weight", weight.sizes(), {at::kBFloat16}, device));
@@ -787,7 +798,10 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
     values.push_back(checkTensor(expert_weight, "expert_weight", {rows, dims.topk}, {at::kBFloat16}, device));
     checkNoGrad(values);
     if (out) {
-        if (rows == dims.n_dim && !output_layout) { throw py::value_error(kSquareOutput); }
+        if (rows == dims.n_dim && !output_layout) {
+            throw py::value_error(
+                "a square out needs output_layout: OutputLayout.MN for [rows,N] or OutputLayout.NM for [N,rows]");
+        }
         checkOutput(*out, {rows, dims.n_dim}, values, device);
     }
     const c10::Stream selected = selectStream(stream, device);

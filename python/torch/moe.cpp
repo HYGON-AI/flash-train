@@ -3,17 +3,14 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -26,12 +23,99 @@
 
 #include <flash_train/flash_train.h>
 
+// The SDK header does not declare the MoE operators of the refactor yet; remove this block once it does.
+extern "C" {
+
+typedef enum {
+    FTRAIN_MOE_WEIGHT_LAYOUT_EKN = 0,
+    FTRAIN_MOE_WEIGHT_LAYOUT_ENK = 1,
+} FTrainMoEWeightLayout;
+typedef enum {
+    FTRAIN_MOE_INPUT_LAYOUT_MK = 0,
+    FTRAIN_MOE_INPUT_LAYOUT_KM = 1,
+} FTrainMoEInputLayout;
+typedef enum {
+    FTRAIN_MOE_OUTPUT_LAYOUT_MN = 0,
+    FTRAIN_MOE_OUTPUT_LAYOUT_NM = 1,
+} FTrainMoEOutputLayout;
+
+/**
+ * @brief Collectives over host bytes that an MoE operator runs on the ranks of a process group.
+ *
+ * Both run on the thread that entered the operator. Every rank calls them in the same order, and
+ * neither is called outside an operator's call.
+ */
+typedef FTrainStatus (*FTrainMoEAllGather)(void* group, const void* send, void* receive, uint64_t bytes);
+typedef FTrainStatus (*FTrainMoEBarrier)(void* group);
+
+/**
+ * @brief The process group an MoE operator runs on.
+ *
+ * An operator keeps its buffers per group and device, so group must belong to one process group for
+ * as long as the process runs.
+ */
+typedef struct {
+    int32_t rank;          /**< This rank's index in the group. */
+    int32_t world_size;    /**< The rank count of the group. */
+    FTrainDeviceId device; /**< The device the operator's buffers live on. */
+    void* group;           /**< Identifies the group and is handed back to the callbacks. */
+    FTrainMoEAllGather allgather;
+    FTrainMoEBarrier barrier;
+} FTrainMoECollective;
+
+/**
+ * @brief What one call of an MoE operator works on. Every member is definite.
+ */
+typedef struct {
+    int32_t num_experts; /**< E. */
+    int32_t topk;
+    int32_t k_dim;
+    int32_t n_dim;
+    FTrainMoEWeightLayout weight_layout;
+    const int64_t* rank_m_sizes; /**< The token count of every rank in rank order, the same on every rank. */
+    uint32_t num_rank_m_sizes;
+    int32_t capacity_m; /**< The token capacity the buffers must hold; an operator grows them when they are smaller. */
+} FTrainMoEConfig;
+
+/**
+ * @brief AllGather + grouped GEMM: the first GEMM of every expert on the tokens of the whole group.
+ *
+ * input is this rank's tokens [rows,K], routing its [rows,topk] expert ids and weight the first GEMM
+ * of every expert, EKN [E,K,N_local] or ENK [E,N_local,K]. output is [M*topk,N_local], whose row
+ * t*topk+c is token t's c-th choice, t counted over the whole group in rank order. routing is
+ * gathered through the collective; -1 in it is a dropped choice.
+ *
+ * Every rank of collective calls it. One thread at a time uses the buffers of a group and device: a
+ * call that finds them in use fails.
+ */
+FTRAIN_API FTrainStatus ftrainMoEAGGroupGemm(const FTrainMoECollective* collective, const FTrainMoEConfig* config,
+                                             FTrainStorageView input, FTrainStorageView weight,
+                                             FTrainStorageView routing, FTrainStorageView output, FTrainStream stream);
+
+/**
+ * @brief grouped GEMM + weighted combine + ReduceScatter: the second GEMM of every expert, combined
+ * and scattered back to the rank that holds the token.
+ *
+ * input is [M*topk,K_local] in the row order of ftrainMoEAGGroupGemm, weight the second GEMM of
+ * every expert, EKN [E,K_local,N] or ENK [E,N,K_local]. routing and expert_weight are this rank's
+ * [rows,topk], both gathered through the collective. output is this rank's [rows,N].
+ *
+ * Every rank of collective calls it. One thread at a time uses the buffers of a group and device: a
+ * call that finds them in use fails.
+ */
+FTRAIN_API FTrainStatus ftrainMoEGroupGemmCombineRS(const FTrainMoECollective* collective,
+                                                    const FTrainMoEConfig* config, FTrainStorageView input,
+                                                    FTrainStorageView weight, FTrainStorageView routing,
+                                                    FTrainStorageView expert_weight, FTrainStorageView output,
+                                                    FTrainStream stream);
+
+}  // extern "C"
+
 namespace py = pybind11;
 
 namespace {
 
-// Keeps an imported module alive for the process lifetime: static destruction can run after the
-// interpreter is gone.
+// Keeps an imported module alive for the process lifetime: static destruction can run after the interpreter is gone.
 template<typename Make>
 const py::object& imported(Make make) {
     static const py::object* const module = new py::object(make());
@@ -40,10 +124,6 @@ const py::object& imported(Make make) {
 
 const py::object& distributedModule() {
     return imported([] { return py::module_::import("torch.distributed"); });
-}
-
-const py::object& cudaModule() {
-    return imported([] { return py::module_::import("torch.cuda"); });
 }
 
 class HipDeviceGuard final {
@@ -59,28 +139,6 @@ class HipDeviceGuard final {
     int previous_ = 0;
 };
 
-class HipStreamGuard final {
-  public:
-    explicit HipStreamGuard(c10::cuda::CUDAStream stream)
-        : previous_(c10::cuda::getCurrentCUDAStream(stream.device_index())) {
-        c10::cuda::setCurrentCUDAStream(stream);
-    }
-    ~HipStreamGuard() { c10::cuda::setCurrentCUDAStream(previous_); }
-
-  private:
-    c10::cuda::CUDAStream previous_;
-};
-
-class OperatorLock final {
-  public:
-    explicit OperatorLock(std::mutex& mutex) : lock_(mutex, std::try_to_lock) {
-        if (!lock_.owns_lock()) { throw std::runtime_error("concurrent access to one MoE operator is not supported"); }
-    }
-
-  private:
-    std::unique_lock<std::mutex> lock_;
-};
-
 int64_t checkInteger(int64_t value, const char* name, int64_t minimum = 1) {
     const int64_t maximum = std::numeric_limits<int32_t>::max();
     if (value < minimum || value > maximum) {
@@ -88,35 +146,6 @@ int64_t checkInteger(int64_t value, const char* name, int64_t minimum = 1) {
                               std::to_string(maximum) + "]");
     }
     return value;
-}
-
-// pybind11 declares no builtin exception for Python's NotImplementedError.
-[[noreturn]] void notImplemented(const std::string& message) {
-    PyErr_SetString(PyExc_NotImplementedError, message.c_str());
-    throw py::error_already_set();
-}
-
-std::vector<int64_t> balanced(int64_t total, int64_t world_size) {
-    std::vector<int64_t> sizes(static_cast<size_t>(world_size), total / world_size);
-    for (int64_t rank = 0; rank < total % world_size; ++rank) { ++sizes[static_cast<size_t>(rank)]; }
-    return sizes;
-}
-
-std::vector<int64_t> tokenCounts(int64_t local_rows, const char* name,
-                                 const std::optional<std::vector<int64_t>>& rank_m_sizes, int64_t rank,
-                                 int64_t world_size) {
-    checkInteger(local_rows, name);
-    if (!rank_m_sizes) { return std::vector<int64_t>(static_cast<size_t>(world_size), local_rows); }
-    std::vector<int64_t> sizes;
-    for (const int64_t size : *rank_m_sizes) { sizes.push_back(checkInteger(size, "rank_m_sizes entry")); }
-    if (sizes.size() != static_cast<size_t>(world_size)) {
-        throw py::value_error("rank_m_sizes must list the token count of every rank in the group");
-    }
-    if (sizes[static_cast<size_t>(rank)] != local_rows) {
-        throw py::value_error("rank_m_sizes gives this rank " + std::to_string(sizes[static_cast<size_t>(rank)]) +
-                              " tokens but " + name + " has " + std::to_string(local_rows) + " rows");
-    }
-    return sizes;
 }
 
 std::string shapeString(at::IntArrayRef shape) {
@@ -127,17 +156,18 @@ std::string shapeString(at::IntArrayRef shape) {
     return result + (shape.size() == 1 ? ",)" : ")");
 }
 
-FTrainMoeTensor describe(const at::Tensor& tensor, const std::vector<int64_t>& dimensions, uint64_t version) {
+FTrainStorageView describe(const at::Tensor& tensor, const std::vector<int64_t>& dimensions) {
     const at::ScalarType type     = tensor.scalar_type();
     const FTrainNumericType dtype = type == at::kBFloat16 ? FTRAIN_NUMERIC_TYPE_BF16
                                     : type == at::kInt    ? FTRAIN_NUMERIC_TYPE_INT32
                                                           : FTRAIN_NUMERIC_TYPE_INT64;
-    return {
-        {tensor.data_ptr(), dimensions.data(), nullptr, static_cast<uint8_t>(dimensions.size()), dtype,
-         FTRAIN_INDEX_TYPE_CONTINUOUS, false},
-        reinterpret_cast<const void*>(tensor.unsafeGetTensorImpl()),
-        version
-    };
+    return {tensor.data_ptr(),
+            dimensions.data(),
+            nullptr,
+            static_cast<uint8_t>(dimensions.size()),
+            dtype,
+            FTRAIN_INDEX_TYPE_CONTINUOUS,
+            false};
 }
 
 at::Tensor checkTensor(const at::Tensor& tensor, const char* name, at::IntArrayRef shape,
@@ -150,14 +180,6 @@ at::Tensor checkTensor(const at::Tensor& tensor, const char* name, at::IntArrayR
         throw py::value_error(std::string(name) + " must be a contiguous tensor with shape " + shapeString(shape));
     }
     return tensor;
-}
-
-uint64_t tensorVersion(const at::Tensor& tensor) {
-    if (!tensor.is_inference()) { return tensor.unsafeGetTensorImpl()->version_counter().current_version(); }
-    // An inference tensor has no version counter, so it gets a new one every call: the SDK's
-    // metadata and packed-weight caches then never reuse what an earlier call prepared.
-    static std::atomic<uint64_t> unversioned{1};
-    return unversioned.fetch_add(1);
 }
 
 void checkNoGrad(const std::vector<at::Tensor>& values) {
@@ -188,51 +210,23 @@ c10::Stream selectStream(std::optional<c10::Stream> stream, at::Device device) {
     return selected;
 }
 
-FTrainStream nativeStream(c10::cuda::CUDAStream stream) { return reinterpret_cast<FTrainStream>(stream.stream()); }
-
-template<typename Call>
-FTrainStatus runNative(FTrainDeviceId device, Call&& call) {
-    py::gil_scoped_release release;
-    HipDeviceGuard guard(device);
-    return call();
-}
-
-struct Binding {
-    at::Tensor tensor;
-    uint64_t version;
-};
-
-// Describes the bindings for the C API and owns the shape arrays the descriptions point into.
+// Describes the tensors for the C API and owns the shape arrays the descriptions point into.
 template<size_t Count>
 class DescribedTensors final {
   public:
-    DescribedTensors(const std::array<Binding, Count>& bindings, c10::Stream stream) {
+    DescribedTensors(const std::array<at::Tensor, Count>& tensors, c10::Stream stream) {
         for (size_t index = 0; index < Count; ++index) {
-            bindings[index].tensor.record_stream(stream);
-            dimensions_[index].assign(bindings[index].tensor.sizes().begin(), bindings[index].tensor.sizes().end());
-            native[index] = describe(bindings[index].tensor, dimensions_[index], bindings[index].version);
+            tensors[index].record_stream(stream);
+            dimensions_[index].assign(tensors[index].sizes().begin(), tensors[index].sizes().end());
+            native[index] = describe(tensors[index], dimensions_[index]);
         }
     }
 
-    std::array<FTrainMoeTensor, Count> native{};
+    std::array<FTrainStorageView, Count> native{};
 
   private:
     std::array<std::vector<int64_t>, Count> dimensions_{};
 };
-
-// The SDK header does not declare these three yet; remove them here once it does.
-typedef enum {
-    FTRAIN_MOE_WEIGHT_LAYOUT_EKN = 0,
-    FTRAIN_MOE_WEIGHT_LAYOUT_ENK = 1,
-} FTrainMoEWeightLayout;
-typedef enum {
-    FTRAIN_MOE_INPUT_LAYOUT_MK = 0,
-    FTRAIN_MOE_INPUT_LAYOUT_KM = 1,
-} FTrainMoEInputLayout;
-typedef enum {
-    FTRAIN_MOE_OUTPUT_LAYOUT_MN = 0,
-    FTRAIN_MOE_OUTPUT_LAYOUT_NM = 1,
-} FTrainMoEOutputLayout;
 
 std::string layoutName(FTrainMoEWeightLayout layout) { return layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN ? "EKN" : "ENK"; }
 
@@ -242,11 +236,6 @@ struct MoeDims {
     int64_t k_dim                       = 0;
     int64_t n_dim                       = 0;
     FTrainMoEWeightLayout weight_layout = FTRAIN_MOE_WEIGHT_LAYOUT_EKN;
-
-    bool operator==(const MoeDims& other) const {
-        return std::tie(num_experts, topk, k_dim, n_dim, weight_layout) ==
-               std::tie(other.num_experts, other.topk, other.k_dim, other.n_dim, other.weight_layout);
-    }
 };
 
 // The experts, the layout and N of a weight [E,K,N] (EKN) or [E,N,K] (ENK) for the GEMM whose K is the width
@@ -285,377 +274,108 @@ MoeDims weightDims(const at::Tensor& weight, int64_t k_dim, const std::optional<
     return dims;
 }
 
-class MoeContext final {
-  public:
-    explicit MoeContext(py::object process_group) : process_group_(std::move(process_group)) {
-        const py::object& distributed = distributedModule();
-        const bool available          = py::cast<bool>(distributed.attr("is_available")());
-        const bool initialized        = py::cast<bool>(distributed.attr("is_initialized")());
-        if (!available || !initialized) {
-            throw std::runtime_error(
-                "initialize torch.distributed with a Gloo process group before calling the MoE operators");
-        }
-        if (py::cast<std::string>(distributed.attr("get_backend")(py::arg("group") = process_group_)) != "gloo") {
-            throw py::value_error("etp_group must use Gloo for CPU bootstrap metadata");
-        }
-        rank_       = py::cast<int64_t>(distributed.attr("get_rank")(py::arg("group") = process_group_));
-        world_size_ = py::cast<int64_t>(distributed.attr("get_world_size")(py::arg("group") = process_group_));
-        if (world_size_ < 2 || world_size_ > 8 || rank_ < 0 || rank_ >= world_size_) {
-            throw py::value_error("MoE requires 2 to 8 participating ranks on one node");
-        }
+std::vector<int64_t> tokenCounts(int64_t local_rows, const char* name,
+                                 const std::optional<std::vector<int64_t>>& rank_m_sizes, int64_t rank,
+                                 int64_t world_size) {
+    checkInteger(local_rows, name);
+    if (!rank_m_sizes) { return std::vector<int64_t>(static_cast<size_t>(world_size), local_rows); }
+    std::vector<int64_t> sizes;
+    for (const int64_t size : *rank_m_sizes) { sizes.push_back(checkInteger(size, "rank_m_sizes entry")); }
+    if (sizes.size() != static_cast<size_t>(world_size)) {
+        throw py::value_error("rank_m_sizes must list the token count of every rank in the group");
     }
+    if (sizes[static_cast<size_t>(rank)] != local_rows) {
+        throw py::value_error("rank_m_sizes gives this rank " + std::to_string(sizes[static_cast<size_t>(rank)]) +
+                              " tokens but " + name + " has " + std::to_string(local_rows) + " rows");
+    }
+    return sizes;
+}
 
-    int64_t rank() const { return rank_; }
-    int64_t worldSize() const { return world_size_; }
-    const py::object& processGroup() const { return process_group_; }
+// What a callback of the SDK failed with on this thread, if one did.
+thread_local std::string callback_error;
 
-    // Every rank hands in a CPU tensor of one shape and gets all of them back, in rank order.
-    std::vector<at::Tensor> gather(const at::Tensor& source) const {
+py::object borrowed(void* group) {
+    return py::reinterpret_borrow<py::object>(py::handle(reinterpret_cast<PyObject*>(group)));
+}
+
+// The SDK moves host bytes; Gloo takes them as CPU byte tensors.
+FTrainStatus allGather(void* group, const void* send, void* receive, uint64_t bytes) {
+    py::gil_scoped_acquire acquire;
+    try {
+        const py::object process_group = borrowed(group);
+        at::Tensor source              = at::from_blob(const_cast<void*>(send), {static_cast<int64_t>(bytes)},
+                                                       at::TensorOptions().device(at::kCPU).dtype(at::kByte));
+        const int64_t world_size =
+            py::cast<int64_t>(distributedModule().attr("get_world_size")(py::arg("group") = process_group));
         std::vector<at::Tensor> destinations;
-        destinations.reserve(static_cast<size_t>(world_size_));
-        for (int64_t peer = 0; peer < world_size_; ++peer) { destinations.push_back(at::empty_like(source)); }
-        distributedModule().attr("all_gather")(py::cast(destinations), source, py::arg("group") = process_group_);
-        return destinations;
-    }
-
-    // No rank may release buffers that a peer is still writing into.
-    void quiesce(FTrainDeviceId device) {
-        cudaModule().attr("synchronize")(device);
-        distributedModule().attr("barrier")(py::arg("group") = process_group_);
-    }
-
-    using CollectiveContext = std::unique_ptr<FTrainCollectiveContextStruct, decltype(&ftrainCollectiveContextDestroy)>;
-
-    CollectiveContext createCollective(FTrainDeviceId device) {
-        FTrainCollectiveContext created = nullptr;
-        check(ftrainCollectiveContextCreate(&created, static_cast<int32_t>(rank_), static_cast<int32_t>(world_size_),
-                                            device, allGather, this));
-        return CollectiveContext(created, ftrainCollectiveContextDestroy);
-    }
-
-    void check(FTrainStatus status) const {
-        if (status != FTRAIN_STATUS_SUCCESS) {
-            throw std::runtime_error("MoE C API failed (status " + std::to_string(status) +
-                                     "): " + ftrainGetLastMessage() +
-                                     (callback_error_.empty() ? "" : "; bootstrap: " + callback_error_));
+        destinations.reserve(static_cast<size_t>(world_size));
+        for (int64_t peer = 0; peer < world_size; ++peer) { destinations.push_back(at::empty_like(source)); }
+        distributedModule().attr("all_gather")(py::cast(destinations), source, py::arg("group") = process_group);
+        for (int64_t peer = 0; peer < world_size; ++peer) {
+            std::memcpy(static_cast<char*>(receive) + peer * static_cast<int64_t>(bytes),
+                        destinations[static_cast<size_t>(peer)].data_ptr(), bytes);
         }
+        return FTRAIN_STATUS_SUCCESS;
     }
-
-  private:
-    // The bootstrap collective moves host bytes; Gloo takes them as CPU byte tensors.
-    static FTrainStatus allGather(void* state, const void* send, void* receive, uint64_t bytes) {
-        auto& self = *static_cast<MoeContext*>(state);
-        py::gil_scoped_acquire acquire;
-        try {
-            at::Tensor source = at::from_blob(const_cast<void*>(send), {static_cast<int64_t>(bytes)},
-                                              at::TensorOptions().device(at::kCPU).dtype(at::kByte));
-            std::vector<at::Tensor> destinations;
-            destinations.reserve(static_cast<size_t>(self.world_size_));
-            for (int64_t peer = 0; peer < self.world_size_; ++peer) { destinations.push_back(at::empty_like(source)); }
-            distributedModule().attr("all_gather")(py::cast(destinations), source,
-                                                   py::arg("group") = self.process_group_);
-            for (int64_t peer = 0; peer < self.world_size_; ++peer) {
-                std::memcpy(static_cast<char*>(receive) + peer * static_cast<int64_t>(bytes),
-                            destinations[peer].data_ptr(), bytes);
-            }
-            return FTRAIN_STATUS_SUCCESS;
-        }
-        catch (const std::exception& error) {
-            self.callback_error_ = error.what();
-            return FTRAIN_STATUS_INTERNAL_ERROR;
-        }
-    }
-
-    int64_t rank_       = 0;
-    int64_t world_size_ = 0;
-    py::object process_group_;
-    std::string callback_error_;
-};
-
-// The SDK and every peer run with this rank's rank_m_sizes, so the ranks must agree on the tokens held.
-void checkTokenCounts(const MoeContext& context, const std::vector<int64_t>& sizes) {
-    const at::TensorOptions options      = at::TensorOptions().device(at::kCPU).dtype(at::kLong);
-    const at::Tensor mine                = at::full({1}, sizes[static_cast<size_t>(context.rank())], options);
-    const std::vector<at::Tensor> theirs = context.gather(mine);
-    for (int64_t peer = 0; peer < context.worldSize(); ++peer) {
-        if (theirs[static_cast<size_t>(peer)].item<int64_t>() != sizes[static_cast<size_t>(peer)]) {
-            throw py::value_error(
-                "a rank holds another token count than rank_m_sizes says; pass the same rank_m_sizes on every rank");
-        }
+    catch (const std::exception& error) {
+        callback_error = error.what();
+        return FTRAIN_STATUS_INTERNAL_ERROR;
     }
 }
 
-// The rows of every rank, in rank order, on the host. The SDK consumes the routing and expert weights of
-// the whole group while the caller hands in this rank's; they go through the host until the SDK gathers
-// them itself.
-at::Tensor gatherGroupRows(const MoeContext& context, const at::Tensor& mine, const std::vector<int64_t>& sizes) {
-    const int64_t padded_rows = *std::max_element(sizes.begin(), sizes.end());
-    at::Tensor padded         = at::zeros({padded_rows, mine.size(1)}, mine.options());
-    padded.narrow(0, 0, mine.size(0)).copy_(mine);
-    const std::vector<at::Tensor> gathered = context.gather(padded);
-    std::vector<at::Tensor> parts;
-    parts.reserve(sizes.size());
-    for (size_t peer = 0; peer < sizes.size(); ++peer) { parts.push_back(gathered[peer].narrow(0, 0, sizes[peer])); }
-    return at::cat(parts, 0);
-}
-
-void checkRouting(const at::Tensor& routing, int64_t num_experts) {
-    const int64_t lowest = routing.min().item<int64_t>();
-    if (lowest == -1) { notImplemented("a dropped choice (-1 in routing) is not implemented yet"); }
-    if (lowest < -1 || routing.max().item<int64_t>() >= num_experts) {
-        throw py::value_error("routing must hold expert ids in [0, " + std::to_string(num_experts) + ")");
+FTrainStatus barrier(void* group) {
+    py::gil_scoped_acquire acquire;
+    try {
+        distributedModule().attr("barrier")(py::arg("group") = borrowed(group));
+        return FTRAIN_STATUS_SUCCESS;
+    }
+    catch (const std::exception& error) {
+        callback_error = error.what();
+        return FTRAIN_STATUS_INTERNAL_ERROR;
     }
 }
 
-at::Tensor toDevice(const at::Tensor& host, at::Device device) {
-    at::Tensor result = at::empty(host.sizes(), host.options().device(device));
-    result.copy_(host);
-    return result;
+// The SDK keeps an operator's buffers under the identity of its process group, so a group once handed to it
+// stays alive for the rest of the process: its address must not be given to a later group.
+void* groupId(const py::object& group) {
+    static std::mutex mutex;
+    static std::vector<py::object>* const groups = new std::vector<py::object>();
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (std::none_of(groups->begin(), groups->end(), [&](const py::object& known) { return known.is(group); })) {
+        groups->push_back(group);
+    }
+    return group.ptr();
 }
 
-// One operator per process group, device and shapes.
-struct OperatorKey {
-    bool operator==(const OperatorKey& other) const {
-        return group.is(other.group) && device == other.device && dims == other.dims;
+// The process group as the SDK sees it: every collective of an operator runs through torch.distributed on the host.
+FTrainMoECollective collectiveFor(py::object group) {
+    const py::object& distributed = distributedModule();
+    const bool available          = py::cast<bool>(distributed.attr("is_available")());
+    const bool initialized        = py::cast<bool>(distributed.attr("is_initialized")());
+    if (!available || !initialized) {
+        throw std::runtime_error(
+            "initialize torch.distributed with a Gloo process group before calling the MoE operators");
     }
-
-    py::object group;
-    at::DeviceIndex device = 0;
-    MoeDims dims;
-};
-
-// The operators of one function in a process, from the first call that needs each of them to the end of the
-// process. The calls hold no object, so none is destroyed: only a larger capacity replaces an operator's
-// buffers.
-template<typename Operator>
-class OperatorRegistry final {
-  public:
-    OperatorRegistry()                                   = default;
-    OperatorRegistry(const OperatorRegistry&)            = delete;
-    OperatorRegistry& operator=(const OperatorRegistry&) = delete;
-
-    // The operator of the key. make() builds it on this rank and its peers when this is the call that needs it
-    // first; a thread that needs the same operator while it is being built is turned away.
-    template<typename Make>
-    Operator& get(const OperatorKey& key, Make&& make) {
-        {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            if (const Entry* entry = find(key)) {
-                if (!entry->instance) {
-                    throw std::runtime_error("concurrent access to one MoE operator is not supported");
-                }
-                return *entry->instance;
-            }
-            entries_.push_back(Entry{key, nullptr});
-        }
-        // Building is a collective, so it runs without the lock: a thread waiting for its peers must not hold
-        // back the threads that build this process's other operators.
-        try {
-            std::unique_ptr<Operator> built = make();
-            const std::lock_guard<std::mutex> lock(mutex_);
-            Entry* entry    = find(key);  // the entries may have moved while the lock was released
-            entry->instance = std::move(built);
-            return *entry->instance;
-        }
-        catch (...) {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                          [&](const Entry& entry) { return entry.key == key && !entry.instance; }),
-                           entries_.end());
-            throw;
-        }
+    if (py::cast<std::string>(distributed.attr("get_backend")(py::arg("group") = group)) != "gloo") {
+        throw py::value_error("etp_group must use Gloo for CPU bootstrap metadata");
     }
-
-  private:
-    struct Entry {
-        OperatorKey key;
-        std::unique_ptr<Operator> instance;
-    };
-
-    Entry* find(const OperatorKey& key) {
-        const auto found =
-            std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) { return entry.key == key; });
-        return found == entries_.end() ? nullptr : &*found;
-    }
-
-    std::mutex mutex_;
-    std::vector<Entry> entries_;
-};
-
-// Created on first use and never destroyed, like an imported module: its destructor must not run after the
-// interpreter is gone.
-template<typename Operator>
-OperatorRegistry<Operator>& operators() {
-    static OperatorRegistry<Operator>* const registry = new OperatorRegistry<Operator>();
-    return *registry;
+    const int64_t rank       = py::cast<int64_t>(distributed.attr("get_rank")(py::arg("group") = group));
+    const int64_t world_size = py::cast<int64_t>(distributed.attr("get_world_size")(py::arg("group") = group));
+    FTrainMoECollective collective{};
+    collective.rank       = static_cast<int32_t>(rank);
+    collective.world_size = static_cast<int32_t>(world_size);
+    collective.group      = groupId(group);
+    collective.allgather  = allGather;
+    collective.barrier    = barrier;
+    return collective;
 }
 
-class AGGroupGemm final {
-  public:
-    AGGroupGemm(const MoeContext& context, const MoeDims& dims, FTrainDeviceId device, int64_t capacity_m,
-                FTrainStream stream)
-        : context_(context), dims_(dims), device_(device) {
-        create(capacity_m, balanced(capacity_m, context_.worldSize()), stream);
+void check(FTrainStatus status) {
+    if (status != FTRAIN_STATUS_SUCCESS) {
+        throw std::runtime_error("MoE C API failed (status " + std::to_string(status) + "): " + ftrainGetLastMessage() +
+                                 (callback_error.empty() ? "" : "; collective: " + callback_error));
     }
-
-    // A call holds it from its first collective to its last SDK call: one thread at a time.
-    std::mutex& mutex() { return mutex_; }
-
-    // A gathered tensor is new on every call, so its own version and even its address can repeat.
-    uint64_t freshVersion() { return ++gather_version_; }
-
-    // The SDK calls of one call, under mutex(): sizes and m_dim are this call's tokens over the whole group,
-    // required_m is the capacity it asks for, and tensors are input, weight, routing and output.
-    void forward(const std::vector<int64_t>& sizes, int64_t m_dim, int64_t required_m,
-                 const std::array<FTrainMoeTensor, 4>& tensors, FTrainStream stream) {
-        if (required_m > capacity_m_) {
-            context_.quiesce(device_);
-            destroy();
-            create(required_m, balanced(required_m, context_.worldSize()), stream);
-        }
-        if (sizes != rank_m_sizes_) {
-            context_.check(runNative(device_, [&] {
-                return ftrainAGGroupGemmSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
-                                                      static_cast<uint32_t>(sizes.size()));
-            }));
-            rank_m_sizes_ = sizes;
-        }
-        context_.check(runNative(device_, [&] {
-            return ftrainAGGroupGemmExecute(op_, tensors[0], tensors[1], tensors[2], tensors[3], stream);
-        }));
-    }
-
-    // The SDK takes a tensor for the one it prepared data for when identity, address and version match, and a freed
-    // tensor hands all three to a later one: the tensors of the last call stay alive here.
-    void keepAlive(const at::Tensor& weight, const at::Tensor& routing) { cached_bindings_ = {weight, routing}; }
-
-  private:
-    // Every AG route of the existing SDK takes operator topk == 1, and the NT chunk routes need 8 ranks.
-    static std::string routeFor(const MoeDims& dims, int64_t world_size) {
-        if (dims.weight_layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN) { return "ag_nn_ring_chunk"; }
-        return world_size == 8 ? "ag_nt_ring_chunk" : "ag_nt_a2a";
-    }
-
-    void create(int64_t capacity_m, const std::vector<int64_t>& sizes, FTrainStream stream) {
-        const std::string sdk_route = routeFor(dims_, context_.worldSize());
-        FTrainAGGroupGemmConfig config{};
-        context_.check(ftrainAGGroupGemmConfigInit(&config));
-        config.m_dim            = static_cast<int32_t>(capacity_m);
-        config.capacity_m       = static_cast<int32_t>(capacity_m);
-        config.n_dim            = static_cast<int32_t>(dims_.n_dim);
-        config.k_dim            = static_cast<int32_t>(dims_.k_dim);
-        config.num_experts      = static_cast<int32_t>(dims_.num_experts);
-        config.topk             = static_cast<int32_t>(dims_.topk);
-        config.rank_m_sizes     = sizes.data();
-        config.num_rank_m_sizes = static_cast<uint32_t>(sizes.size());
-        config.route            = sdk_route.c_str();
-        auto collective         = context_.createCollective(device_);
-        context_.check(
-            runNative(device_, [&] { return ftrainAGGroupGemmCreate(&op_, collective.get(), &config, stream); }));
-        capacity_m_   = capacity_m;
-        rank_m_sizes_ = sizes;
-    }
-
-    void destroy() {
-        if (!op_) { return; }
-        HipDeviceGuard guard(device_);
-        context_.check(ftrainAGGroupGemmDestroy(op_));
-        op_              = nullptr;
-        cached_bindings_ = {};
-    }
-
-    MoeContext context_;
-    int64_t capacity_m_ = 0;
-    MoeDims dims_;
-    FTrainDeviceId device_ = 0;
-    std::vector<int64_t> rank_m_sizes_;
-    uint64_t gather_version_ = 0;
-    std::mutex mutex_;
-    std::array<at::Tensor, 2> cached_bindings_{};
-    FTrainAGGroupGemm op_ = nullptr;
-};
-
-class GroupGemmCombineRS final {
-  public:
-    GroupGemmCombineRS(const MoeContext& context, const MoeDims& dims, FTrainDeviceId device, int64_t capacity_m,
-                       FTrainStream stream)
-        : context_(context), dims_(dims), device_(device) {
-        create(capacity_m, balanced(capacity_m, context_.worldSize()), stream);
-    }
-
-    // A call holds it from its first collective to its last SDK call: one thread at a time.
-    std::mutex& mutex() { return mutex_; }
-
-    // A gathered tensor is new on every call, so its own version and even its address can repeat.
-    uint64_t freshVersion() { return ++gather_version_; }
-
-    // The SDK calls of one call, under mutex(): sizes and m_dim are this call's tokens over the whole group,
-    // required_m is the capacity it asks for, and tensors are input, weight, routing, expert weight and output.
-    void forward(const std::vector<int64_t>& sizes, int64_t m_dim, int64_t required_m,
-                 const std::array<FTrainMoeTensor, 5>& tensors, FTrainStream stream) {
-        if (required_m > capacity_m_) {
-            context_.quiesce(device_);
-            destroy();
-            create(required_m, balanced(required_m, context_.worldSize()), stream);
-        }
-        if (sizes != rank_m_sizes_) {
-            context_.check(runNative(device_, [&] {
-                return ftrainMoEReduceRSSetRankMSizes(op_, static_cast<int32_t>(m_dim), sizes.data(),
-                                                      static_cast<uint32_t>(sizes.size()));
-            }));
-            rank_m_sizes_ = sizes;
-        }
-        context_.check(runNative(device_, [&] {
-            return ftrainMoEReduceRSExecute(op_, tensors[0], tensors[1], tensors[2], tensors[3], tensors[4], stream);
-        }));
-    }
-
-    // The SDK takes a tensor for the one it prepared data for when identity, address and version match, and a freed
-    // tensor hands all three to a later one: the tensors of the last call stay alive here.
-    void keepAlive(const at::Tensor& weight, const at::Tensor& routing, const at::Tensor& expert_weight) {
-        cached_bindings_ = {weight, routing, expert_weight};
-    }
-
-  private:
-    void create(int64_t capacity_m, const std::vector<int64_t>& sizes, FTrainStream stream) {
-        const std::string sdk_route = dims_.weight_layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN ? "rs_nn" : "rs_nt";
-        FTrainMoEReduceRSConfig config{};
-        context_.check(ftrainMoEReduceRSConfigInit(&config));
-        config.m_dim            = static_cast<int32_t>(capacity_m);
-        config.capacity_m       = static_cast<int32_t>(capacity_m);
-        config.n_dim            = static_cast<int32_t>(dims_.n_dim);
-        config.k_dim            = static_cast<int32_t>(dims_.k_dim);
-        config.num_experts      = static_cast<int32_t>(dims_.num_experts);
-        config.topk             = static_cast<int32_t>(dims_.topk);
-        config.rank_m_sizes     = sizes.data();
-        config.num_rank_m_sizes = static_cast<uint32_t>(sizes.size());
-        config.route            = sdk_route.c_str();
-        config.n_chunks         = 0;
-        auto collective         = context_.createCollective(device_);
-        context_.check(
-            runNative(device_, [&] { return ftrainMoEReduceRSCreate(&op_, collective.get(), &config, stream); }));
-        capacity_m_   = capacity_m;
-        rank_m_sizes_ = sizes;
-    }
-
-    void destroy() {
-        if (!op_) { return; }
-        HipDeviceGuard guard(device_);
-        context_.check(ftrainMoEReduceRSDestroy(op_));
-        op_              = nullptr;
-        cached_bindings_ = {};
-    }
-
-    MoeContext context_;
-    int64_t capacity_m_ = 0;
-    MoeDims dims_;
-    FTrainDeviceId device_ = 0;
-    std::vector<int64_t> rank_m_sizes_;
-    uint64_t gather_version_ = 0;
-    std::mutex mutex_;
-    std::array<at::Tensor, 3> cached_bindings_{};
-    FTrainMoEReduceRS op_ = nullptr;
-};
+}
 
 at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
                        py::object etp_group, const std::optional<int64_t>& capacity_m,
@@ -664,8 +384,8 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
                        const std::optional<FTrainMoEOutputLayout>& output_layout,
                        const std::optional<std::vector<int64_t>>& rank_m_sizes, const std::optional<at::Tensor>& out,
                        std::optional<c10::Stream> stream) {
-    MoeContext context(std::move(etp_group));
-    // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
+    FTrainMoECollective collective = collectiveFor(std::move(etp_group));
+    // The operator and its buffers live on the device of input, whatever the calling thread's current device is.
     const at::Device device = input.device();
     if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
     if (input_layout == FTRAIN_MOE_INPUT_LAYOUT_KM) {
@@ -677,7 +397,7 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
     if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
     if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
     if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
-    // Everything that can fail on this rank alone is checked before the collective steps below.
+    // Everything that can fail on this rank alone is checked before the SDK's collectives.
     const int64_t rows  = checkInteger(input.size(0), "input rows");
     const int64_t k_dim = checkInteger(input.size(1), "the input width, input.shape[1]");
     if (routing.size(0) != rows) {
@@ -691,7 +411,7 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
     MoeDims dims = weightDims(weight, k_dim, weight_layout);
     dims.topk    = checkInteger(routing.size(1), "topk, routing.shape[1]");
     if (dims.topk > dims.num_experts) { throw py::value_error("topk must not exceed num_experts"); }
-    const std::vector<int64_t> sizes = tokenCounts(rows, "input", rank_m_sizes, context.rank(), context.worldSize());
+    const std::vector<int64_t> sizes = tokenCounts(rows, "input", rank_m_sizes, collective.rank, collective.world_size);
     const int64_t m_dim              = checkInteger(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}), "M");
     std::vector<at::Tensor> values;
     values.push_back(checkTensor(input, "input", {rows, k_dim}, {at::kBFloat16}, device));
@@ -709,26 +429,29 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
         checkOutput(output, {m_dim * dims.topk, dims.n_dim}, values, device);
     }
     const c10::Stream selected = selectStream(stream, device);
-    const int64_t required_m   = std::max(m_dim, capacity_m ? checkInteger(*capacity_m, "capacity_m") : 0);
-    AGGroupGemm& group_gemm =
-        operators<AGGroupGemm>().get(OperatorKey{context.processGroup(), device.index(), dims}, [&] {
-            return std::make_unique<AGGroupGemm>(context, dims, device.index(), required_m,
-                                                 nativeStream(c10::cuda::getCurrentCUDAStream(device.index())));
-        });
-    OperatorLock lock(group_gemm.mutex());
-    HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
-    const at::Tensor local = routing.to(at::kCPU);
-    checkTokenCounts(context, sizes);
-    const at::Tensor group = gatherGroupRows(context, local, sizes);
-    checkRouting(group, dims.num_experts);
-    const at::Tensor ids = toDevice(group, device);
-    const std::array<Binding, 4> bindings{
-        {{input, 0}, {weight, tensorVersion(weight)}, {ids, group_gemm.freshVersion()}, {output, 0}}
-    };
-    const DescribedTensors<4> described(bindings, selected);
-    group_gemm.forward(sizes, m_dim, required_m, described.native, nativeStream(c10::cuda::CUDAStream(selected)));
+    collective.device          = static_cast<FTrainDeviceId>(device.index());
+    const FTrainMoEConfig config{
+        static_cast<int32_t>(dims.num_experts),
+        static_cast<int32_t>(dims.topk),
+        static_cast<int32_t>(dims.k_dim),
+        static_cast<int32_t>(dims.n_dim),
+        dims.weight_layout,
+        sizes.data(),
+        static_cast<uint32_t>(sizes.size()),
+        static_cast<int32_t>(std::max(m_dim, capacity_m ? checkInteger(*capacity_m, "capacity_m") : 0))};
+    const std::array<at::Tensor, 4> tensors{input, weight, routing, output};
+    const DescribedTensors<4> described(tensors, selected);
+    FTrainStatus status = FTRAIN_STATUS_INTERNAL_ERROR;
+    callback_error.clear();
+    {
+        py::gil_scoped_release release;
+        HipDeviceGuard guard(collective.device);
+        status = ftrainMoEAGGroupGemm(&collective, &config, described.native[0], described.native[1],
+                                      described.native[2], described.native[3],
+                                      reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream()));
+    }
+    check(status);
     if (!output.is_inference()) { output.unsafeGetTensorImpl()->bump_version(); }
-    group_gemm.keepAlive(weight, ids);
     return output;
 }
 
@@ -740,8 +463,8 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
                               const std::optional<FTrainMoEOutputLayout>& output_layout,
                               const std::optional<std::vector<int64_t>>& rank_m_sizes,
                               const std::optional<at::Tensor>& out, std::optional<c10::Stream> stream) {
-    MoeContext context(std::move(etp_group));
-    // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
+    FTrainMoECollective collective = collectiveFor(std::move(etp_group));
+    // The operator and its buffers live on the device of input, whatever the calling thread's current device is.
     const at::Device device = input.device();
     if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
     if (input_layout == FTRAIN_MOE_INPUT_LAYOUT_KM) {
@@ -754,14 +477,15 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
     if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
     if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
     if (expert_weight.dim() != 2) { throw py::value_error("expert_weight must be a 2-D tensor"); }
-    // Everything that can fail on this rank alone is checked before the collective steps below.
+    // Everything that can fail on this rank alone is checked before the SDK's collectives.
     const int64_t rows  = checkInteger(routing.size(0), "routing rows");
     const int64_t k_dim = checkInteger(input.size(1), "the input width, input.shape[1]");
     MoeDims dims        = weightDims(weight, k_dim, weight_layout);
     dims.topk           = checkInteger(routing.size(1), "topk, routing.shape[1]");
     if (dims.topk > dims.num_experts) { throw py::value_error("topk must not exceed num_experts"); }
-    const std::vector<int64_t> sizes = tokenCounts(rows, "routing", rank_m_sizes, context.rank(), context.worldSize());
-    const int64_t m_dim              = checkInteger(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}), "M");
+    const std::vector<int64_t> sizes =
+        tokenCounts(rows, "routing", rank_m_sizes, collective.rank, collective.world_size);
+    const int64_t m_dim = checkInteger(std::accumulate(sizes.begin(), sizes.end(), int64_t{0}), "M");
     if (m_dim * dims.topk == k_dim && !input_layout) {
         throw py::value_error(
             "a square input needs input_layout: InputLayout.MK for [rows,K] or InputLayout.KM for [K,rows]");
@@ -782,33 +506,29 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
         checkOutput(output, {rows, dims.n_dim}, values, device);
     }
     const c10::Stream selected = selectStream(stream, device);
-    const int64_t required_m   = std::max(m_dim, capacity_m ? checkInteger(*capacity_m, "capacity_m") : 0);
-    GroupGemmCombineRS& reduce =
-        operators<GroupGemmCombineRS>().get(OperatorKey{context.processGroup(), device.index(), dims}, [&] {
-            return std::make_unique<GroupGemmCombineRS>(context, dims, device.index(), required_m,
-                                                        nativeStream(c10::cuda::getCurrentCUDAStream(device.index())));
-        });
-    OperatorLock lock(reduce.mutex());
-    HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
-    const at::Tensor local_ids     = routing.to(at::kCPU);
-    const at::Tensor local_weights = expert_weight.to(at::kCPU);
-    checkTokenCounts(context, sizes);
-    const at::Tensor group_ids     = gatherGroupRows(context, local_ids, sizes);
-    const at::Tensor group_weights = gatherGroupRows(context, local_weights, sizes);
-    checkRouting(group_ids, dims.num_experts);
-    const at::Tensor ids     = toDevice(group_ids, device);
-    const at::Tensor weights = toDevice(group_weights, device);
-    const std::array<Binding, 5> bindings{
-        {{input, 0},
-         {weight, tensorVersion(weight)},
-         {ids, reduce.freshVersion()},
-         {weights, reduce.freshVersion()},
-         {output, 0}}
-    };
-    const DescribedTensors<5> described(bindings, selected);
-    reduce.forward(sizes, m_dim, required_m, described.native, nativeStream(c10::cuda::CUDAStream(selected)));
+    collective.device          = static_cast<FTrainDeviceId>(device.index());
+    const FTrainMoEConfig config{
+        static_cast<int32_t>(dims.num_experts),
+        static_cast<int32_t>(dims.topk),
+        static_cast<int32_t>(dims.k_dim),
+        static_cast<int32_t>(dims.n_dim),
+        dims.weight_layout,
+        sizes.data(),
+        static_cast<uint32_t>(sizes.size()),
+        static_cast<int32_t>(std::max(m_dim, capacity_m ? checkInteger(*capacity_m, "capacity_m") : 0))};
+    const std::array<at::Tensor, 5> tensors{input, weight, routing, expert_weight, output};
+    const DescribedTensors<5> described(tensors, selected);
+    FTrainStatus status = FTRAIN_STATUS_INTERNAL_ERROR;
+    callback_error.clear();
+    {
+        py::gil_scoped_release release;
+        HipDeviceGuard guard(collective.device);
+        status = ftrainMoEGroupGemmCombineRS(&collective, &config, described.native[0], described.native[1],
+                                             described.native[2], described.native[3], described.native[4],
+                                             reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream()));
+    }
+    check(status);
     if (!output.is_inference()) { output.unsafeGetTensorImpl()->bump_version(); }
-    reduce.keepAlive(weight, ids, weights);
     return output;
 }
 

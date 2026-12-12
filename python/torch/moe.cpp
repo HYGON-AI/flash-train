@@ -1,12 +1,6 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <flash_train/flash_train.h>
-
-#include <pybind11/native_enum.h>
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -22,8 +16,14 @@
 #include <utility>
 #include <vector>
 
+#include <pybind11/native_enum.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
 #include <c10/hip/HIPStream.h>
 #include <torch/extension.h>
+
+#include <flash_train/flash_train.h>
 
 namespace py = pybind11;
 

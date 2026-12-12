@@ -188,10 +188,12 @@ c10::Stream selectStream(std::optional<c10::Stream> stream, at::Device device) {
     return selected;
 }
 
+FTrainStream nativeStream(c10::cuda::CUDAStream stream) { return reinterpret_cast<FTrainStream>(stream.stream()); }
+
 template<typename Call>
-FTrainStatus runNative(at::Device device, Call&& call) {
+FTrainStatus runNative(FTrainDeviceId device, Call&& call) {
     py::gil_scoped_release release;
-    HipDeviceGuard guard(device.index());
+    HipDeviceGuard guard(device);
     return call();
 }
 
@@ -317,17 +319,17 @@ class MoeContext final {
     }
 
     // No rank may release buffers that a peer is still writing into.
-    void quiesce(at::Device device) {
-        cudaModule().attr("synchronize")(device.index());
+    void quiesce(FTrainDeviceId device) {
+        cudaModule().attr("synchronize")(device);
         distributedModule().attr("barrier")(py::arg("group") = process_group_);
     }
 
     using CollectiveContext = std::unique_ptr<FTrainCollectiveContextStruct, decltype(&ftrainCollectiveContextDestroy)>;
 
-    CollectiveContext createCollective(at::Device device) {
+    CollectiveContext createCollective(FTrainDeviceId device) {
         FTrainCollectiveContext created = nullptr;
         check(ftrainCollectiveContextCreate(&created, static_cast<int32_t>(rank_), static_cast<int32_t>(world_size_),
-                                            static_cast<int32_t>(device.index()), allGather, this));
+                                            device, allGather, this));
         return CollectiveContext(created, ftrainCollectiveContextDestroy);
     }
 
@@ -490,27 +492,26 @@ OperatorRegistry<Operator>& operators() {
 
 class AGGroupGemm final {
   public:
-    AGGroupGemm(const MoeContext& context, const MoeDims& dims, at::Device device, int64_t capacity_m)
+    AGGroupGemm(const MoeContext& context, const MoeDims& dims, FTrainDeviceId device, int64_t capacity_m,
+                FTrainStream stream)
         : context_(context), dims_(dims), device_(device) {
-        create(capacity_m, balanced(capacity_m, context_.worldSize()));
+        create(capacity_m, balanced(capacity_m, context_.worldSize()), stream);
     }
 
-    // sizes and m_dim are this call's tokens over the whole group; required_m is the capacity it asks for.
-    at::Tensor forward(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
-                       const std::vector<int64_t>& sizes, int64_t m_dim, int64_t required_m,
-                       const std::optional<at::Tensor>& out, c10::Stream selected) {
-        OperatorLock lock(mutex_);
-        HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
-        const auto handle      = reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream());
-        const at::Tensor local = routing.to(at::kCPU);
-        checkTokenCounts(context_, sizes);
-        const at::Tensor group = gatherGroupRows(context_, local, sizes);
-        checkRouting(group, dims_.num_experts);
-        const at::Tensor ids = toDevice(group, device_);
+    // A call holds it from its first collective to its last SDK call: one thread at a time.
+    std::mutex& mutex() { return mutex_; }
+
+    // A gathered tensor is new on every call, so its own version and even its address can repeat.
+    uint64_t freshVersion() { return ++gather_version_; }
+
+    // The SDK calls of one call, under mutex(): sizes and m_dim are this call's tokens over the whole group,
+    // required_m is the capacity it asks for, and tensors are input, weight, routing and output.
+    void forward(const std::vector<int64_t>& sizes, int64_t m_dim, int64_t required_m,
+                 const std::array<FTrainMoeTensor, 4>& tensors, FTrainStream stream) {
         if (required_m > capacity_m_) {
             context_.quiesce(device_);
             destroy();
-            create(required_m, balanced(required_m, context_.worldSize()));
+            create(required_m, balanced(required_m, context_.worldSize()), stream);
         }
         if (sizes != rank_m_sizes_) {
             context_.check(runNative(device_, [&] {
@@ -519,22 +520,14 @@ class AGGroupGemm final {
             }));
             rank_m_sizes_ = sizes;
         }
-        at::Tensor output = out ? *out
-                                : at::empty({m_dim * dims_.topk, dims_.n_dim},
-                                            at::TensorOptions().dtype(at::kBFloat16).device(device_));
-        const std::array<Binding, 4> bindings{
-            {{input, 0}, {weight, tensorVersion(weight)}, {ids, ++gather_version_}, {output, 0}}
-        };
-        const DescribedTensors<4> described(bindings, selected);
-        const FTrainStatus status = runNative(device_, [&] {
-            return ftrainAGGroupGemmExecute(op_, described.native[0], described.native[1], described.native[2],
-                                            described.native[3], handle);
-        });
-        context_.check(status);
-        if (!output.is_inference()) { output.unsafeGetTensorImpl()->bump_version(); }
-        cached_bindings_ = {weight, ids};
-        return output;
+        context_.check(runNative(device_, [&] {
+            return ftrainAGGroupGemmExecute(op_, tensors[0], tensors[1], tensors[2], tensors[3], stream);
+        }));
     }
+
+    // The SDK takes a tensor for the one it prepared data for when identity, address and version match, and a freed
+    // tensor hands all three to a later one: the tensors of the last call stay alive here.
+    void keepAlive(const at::Tensor& weight, const at::Tensor& routing) { cached_bindings_ = {weight, routing}; }
 
   private:
     // Every AG route of the existing SDK takes operator topk == 1, and the NT chunk routes need 8 ranks.
@@ -543,8 +536,7 @@ class AGGroupGemm final {
         return world_size == 8 ? "ag_nt_ring_chunk" : "ag_nt_a2a";
     }
 
-    void create(int64_t capacity_m, const std::vector<int64_t>& sizes) {
-        const auto handle = reinterpret_cast<FTrainStream>(c10::cuda::getCurrentCUDAStream(device_.index()).stream());
+    void create(int64_t capacity_m, const std::vector<int64_t>& sizes, FTrainStream stream) {
         const std::string sdk_route = routeFor(dims_, context_.worldSize());
         FTrainAGGroupGemmConfig config{};
         context_.check(ftrainAGGroupGemmConfigInit(&config));
@@ -559,14 +551,14 @@ class AGGroupGemm final {
         config.route            = sdk_route.c_str();
         auto collective         = context_.createCollective(device_);
         context_.check(
-            runNative(device_, [&] { return ftrainAGGroupGemmCreate(&op_, collective.get(), &config, handle); }));
+            runNative(device_, [&] { return ftrainAGGroupGemmCreate(&op_, collective.get(), &config, stream); }));
         capacity_m_   = capacity_m;
         rank_m_sizes_ = sizes;
     }
 
     void destroy() {
         if (!op_) { return; }
-        HipDeviceGuard guard(device_.index());
+        HipDeviceGuard guard(device_);
         context_.check(ftrainAGGroupGemmDestroy(op_));
         op_              = nullptr;
         cached_bindings_ = {};
@@ -575,9 +567,8 @@ class AGGroupGemm final {
     MoeContext context_;
     int64_t capacity_m_ = 0;
     MoeDims dims_;
-    at::Device device_{at::kCUDA, 0};
+    FTrainDeviceId device_ = 0;
     std::vector<int64_t> rank_m_sizes_;
-    // A gathered tensor is new on every call, so its own version and even its address can repeat.
     uint64_t gather_version_ = 0;
     std::mutex mutex_;
     std::array<at::Tensor, 2> cached_bindings_{};
@@ -586,30 +577,26 @@ class AGGroupGemm final {
 
 class GroupGemmCombineRS final {
   public:
-    GroupGemmCombineRS(const MoeContext& context, const MoeDims& dims, at::Device device, int64_t capacity_m)
+    GroupGemmCombineRS(const MoeContext& context, const MoeDims& dims, FTrainDeviceId device, int64_t capacity_m,
+                       FTrainStream stream)
         : context_(context), dims_(dims), device_(device) {
-        create(capacity_m, balanced(capacity_m, context_.worldSize()));
+        create(capacity_m, balanced(capacity_m, context_.worldSize()), stream);
     }
 
-    // sizes and m_dim are this call's tokens over the whole group; required_m is the capacity it asks for.
-    at::Tensor forward(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
-                       const at::Tensor& expert_weight, const std::vector<int64_t>& sizes, int64_t m_dim,
-                       int64_t required_m, const std::optional<at::Tensor>& out, c10::Stream selected) {
-        OperatorLock lock(mutex_);
-        HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
-        const auto handle              = reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(selected).stream());
-        const at::Tensor local_ids     = routing.to(at::kCPU);
-        const at::Tensor local_weights = expert_weight.to(at::kCPU);
-        checkTokenCounts(context_, sizes);
-        const at::Tensor group_ids     = gatherGroupRows(context_, local_ids, sizes);
-        const at::Tensor group_weights = gatherGroupRows(context_, local_weights, sizes);
-        checkRouting(group_ids, dims_.num_experts);
-        const at::Tensor ids     = toDevice(group_ids, device_);
-        const at::Tensor weights = toDevice(group_weights, device_);
+    // A call holds it from its first collective to its last SDK call: one thread at a time.
+    std::mutex& mutex() { return mutex_; }
+
+    // A gathered tensor is new on every call, so its own version and even its address can repeat.
+    uint64_t freshVersion() { return ++gather_version_; }
+
+    // The SDK calls of one call, under mutex(): sizes and m_dim are this call's tokens over the whole group,
+    // required_m is the capacity it asks for, and tensors are input, weight, routing, expert weight and output.
+    void forward(const std::vector<int64_t>& sizes, int64_t m_dim, int64_t required_m,
+                 const std::array<FTrainMoeTensor, 5>& tensors, FTrainStream stream) {
         if (required_m > capacity_m_) {
             context_.quiesce(device_);
             destroy();
-            create(required_m, balanced(required_m, context_.worldSize()));
+            create(required_m, balanced(required_m, context_.worldSize()), stream);
         }
         if (sizes != rank_m_sizes_) {
             context_.check(runNative(device_, [&] {
@@ -618,30 +605,19 @@ class GroupGemmCombineRS final {
             }));
             rank_m_sizes_ = sizes;
         }
-        at::Tensor output =
-            out ? *out
-                : at::empty({routing.size(0), dims_.n_dim}, at::TensorOptions().dtype(at::kBFloat16).device(device_));
-        const std::array<Binding, 5> bindings{
-            {{input, 0},
-             {weight, tensorVersion(weight)},
-             {ids, ++gather_version_},
-             {weights, ++gather_version_},
-             {output, 0}}
-        };
-        const DescribedTensors<5> described(bindings, selected);
-        const FTrainStatus status = runNative(device_, [&] {
-            return ftrainMoEReduceRSExecute(op_, described.native[0], described.native[1], described.native[2],
-                                            described.native[3], described.native[4], handle);
-        });
-        context_.check(status);
-        if (!output.is_inference()) { output.unsafeGetTensorImpl()->bump_version(); }
-        cached_bindings_ = {weight, ids, weights};
-        return output;
+        context_.check(runNative(device_, [&] {
+            return ftrainMoEReduceRSExecute(op_, tensors[0], tensors[1], tensors[2], tensors[3], tensors[4], stream);
+        }));
+    }
+
+    // The SDK takes a tensor for the one it prepared data for when identity, address and version match, and a freed
+    // tensor hands all three to a later one: the tensors of the last call stay alive here.
+    void keepAlive(const at::Tensor& weight, const at::Tensor& routing, const at::Tensor& expert_weight) {
+        cached_bindings_ = {weight, routing, expert_weight};
     }
 
   private:
-    void create(int64_t capacity_m, const std::vector<int64_t>& sizes) {
-        const auto handle = reinterpret_cast<FTrainStream>(c10::cuda::getCurrentCUDAStream(device_.index()).stream());
+    void create(int64_t capacity_m, const std::vector<int64_t>& sizes, FTrainStream stream) {
         const std::string sdk_route = dims_.weight_layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN ? "rs_nn" : "rs_nt";
         FTrainMoEReduceRSConfig config{};
         context_.check(ftrainMoEReduceRSConfigInit(&config));
@@ -657,14 +633,14 @@ class GroupGemmCombineRS final {
         config.n_chunks         = 0;
         auto collective         = context_.createCollective(device_);
         context_.check(
-            runNative(device_, [&] { return ftrainMoEReduceRSCreate(&op_, collective.get(), &config, handle); }));
+            runNative(device_, [&] { return ftrainMoEReduceRSCreate(&op_, collective.get(), &config, stream); }));
         capacity_m_   = capacity_m;
         rank_m_sizes_ = sizes;
     }
 
     void destroy() {
         if (!op_) { return; }
-        HipDeviceGuard guard(device_.index());
+        HipDeviceGuard guard(device_);
         context_.check(ftrainMoEReduceRSDestroy(op_));
         op_              = nullptr;
         cached_bindings_ = {};
@@ -673,7 +649,7 @@ class GroupGemmCombineRS final {
     MoeContext context_;
     int64_t capacity_m_ = 0;
     MoeDims dims_;
-    at::Device device_{at::kCUDA, 0};
+    FTrainDeviceId device_ = 0;
     std::vector<int64_t> rank_m_sizes_;
     uint64_t gather_version_ = 0;
     std::mutex mutex_;
@@ -722,19 +698,38 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
     values.push_back(checkTensor(weight, "weight", weight.sizes(), {at::kBFloat16}, device));
     values.push_back(checkTensor(routing, "routing", {rows, dims.topk}, {at::kInt, at::kLong}, device));
     checkNoGrad(values);
+    at::Tensor output =
+        out ? *out
+            : at::empty({m_dim * dims.topk, dims.n_dim}, at::TensorOptions().dtype(at::kBFloat16).device(device));
     if (out) {
         if (m_dim * dims.topk == dims.n_dim && !output_layout) {
             throw py::value_error(
                 "a square out needs output_layout: OutputLayout.MN for [rows,N] or OutputLayout.NM for [N,rows]");
         }
-        checkOutput(*out, {m_dim * dims.topk, dims.n_dim}, values, device);
+        checkOutput(output, {m_dim * dims.topk, dims.n_dim}, values, device);
     }
     const c10::Stream selected = selectStream(stream, device);
     const int64_t required_m   = std::max(m_dim, capacity_m ? checkInteger(*capacity_m, "capacity_m") : 0);
     AGGroupGemm& group_gemm =
-        operators<AGGroupGemm>().get(OperatorKey{context.processGroup(), device.index(), dims},
-                                     [&] { return std::make_unique<AGGroupGemm>(context, dims, device, required_m); });
-    return group_gemm.forward(input, weight, routing, sizes, m_dim, required_m, out, selected);
+        operators<AGGroupGemm>().get(OperatorKey{context.processGroup(), device.index(), dims}, [&] {
+            return std::make_unique<AGGroupGemm>(context, dims, device.index(), required_m,
+                                                 nativeStream(c10::cuda::getCurrentCUDAStream(device.index())));
+        });
+    OperatorLock lock(group_gemm.mutex());
+    HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
+    const at::Tensor local = routing.to(at::kCPU);
+    checkTokenCounts(context, sizes);
+    const at::Tensor group = gatherGroupRows(context, local, sizes);
+    checkRouting(group, dims.num_experts);
+    const at::Tensor ids = toDevice(group, device);
+    const std::array<Binding, 4> bindings{
+        {{input, 0}, {weight, tensorVersion(weight)}, {ids, group_gemm.freshVersion()}, {output, 0}}
+    };
+    const DescribedTensors<4> described(bindings, selected);
+    group_gemm.forward(sizes, m_dim, required_m, described.native, nativeStream(c10::cuda::CUDAStream(selected)));
+    if (!output.is_inference()) { output.unsafeGetTensorImpl()->bump_version(); }
+    group_gemm.keepAlive(weight, ids);
+    return output;
 }
 
 at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
@@ -777,19 +772,44 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
     values.push_back(checkTensor(routing, "routing", {rows, dims.topk}, {at::kInt, at::kLong}, device));
     values.push_back(checkTensor(expert_weight, "expert_weight", {rows, dims.topk}, {at::kBFloat16}, device));
     checkNoGrad(values);
+    at::Tensor output =
+        out ? *out : at::empty({rows, dims.n_dim}, at::TensorOptions().dtype(at::kBFloat16).device(device));
     if (out) {
         if (rows == dims.n_dim && !output_layout) {
             throw py::value_error(
                 "a square out needs output_layout: OutputLayout.MN for [rows,N] or OutputLayout.NM for [N,rows]");
         }
-        checkOutput(*out, {rows, dims.n_dim}, values, device);
+        checkOutput(output, {rows, dims.n_dim}, values, device);
     }
     const c10::Stream selected = selectStream(stream, device);
     const int64_t required_m   = std::max(m_dim, capacity_m ? checkInteger(*capacity_m, "capacity_m") : 0);
-    GroupGemmCombineRS& reduce = operators<GroupGemmCombineRS>().get(
-        OperatorKey{context.processGroup(), device.index(), dims},
-        [&] { return std::make_unique<GroupGemmCombineRS>(context, dims, device, required_m); });
-    return reduce.forward(input, weight, routing, expert_weight, sizes, m_dim, required_m, out, selected);
+    GroupGemmCombineRS& reduce =
+        operators<GroupGemmCombineRS>().get(OperatorKey{context.processGroup(), device.index(), dims}, [&] {
+            return std::make_unique<GroupGemmCombineRS>(context, dims, device.index(), required_m,
+                                                        nativeStream(c10::cuda::getCurrentCUDAStream(device.index())));
+        });
+    OperatorLock lock(reduce.mutex());
+    HipStreamGuard stream_guard{c10::cuda::CUDAStream(selected)};
+    const at::Tensor local_ids     = routing.to(at::kCPU);
+    const at::Tensor local_weights = expert_weight.to(at::kCPU);
+    checkTokenCounts(context, sizes);
+    const at::Tensor group_ids     = gatherGroupRows(context, local_ids, sizes);
+    const at::Tensor group_weights = gatherGroupRows(context, local_weights, sizes);
+    checkRouting(group_ids, dims.num_experts);
+    const at::Tensor ids     = toDevice(group_ids, device);
+    const at::Tensor weights = toDevice(group_weights, device);
+    const std::array<Binding, 5> bindings{
+        {{input, 0},
+         {weight, tensorVersion(weight)},
+         {ids, reduce.freshVersion()},
+         {weights, reduce.freshVersion()},
+         {output, 0}}
+    };
+    const DescribedTensors<5> described(bindings, selected);
+    reduce.forward(sizes, m_dim, required_m, described.native, nativeStream(c10::cuda::CUDAStream(selected)));
+    if (!output.is_inference()) { output.unsafeGetTensorImpl()->bump_version(); }
+    reduce.keepAlive(weight, ids, weights);
+    return output;
 }
 
 }  // namespace

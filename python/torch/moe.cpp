@@ -789,29 +789,29 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
 
 }  // namespace
 
-void bindMoe(py::module_& module) {
-    py::native_enum<WeightLayout>(module, "WeightLayout", "enum.Enum",
+void bindMoE(py::module_& module) {
+    py::module_ moe = module.def_submodule("moe", "MoE experts");
+    py::native_enum<WeightLayout>(moe, "WeightLayout", "enum.Enum",
                                   "Dimension order of an expert weight, outermost first.")
         .value("EKN", WeightLayout::EKN)
         .value("ENK", WeightLayout::ENK)
         .finalize();
-    py::native_enum<InputLayout>(module, "InputLayout", "enum.Enum", "Dimension order of an input, outermost first.")
+    py::native_enum<InputLayout>(moe, "InputLayout", "enum.Enum", "Dimension order of an input, outermost first.")
         .value("MK", InputLayout::MK)
         .value("KM", InputLayout::KM)
         .finalize();
-    py::native_enum<OutputLayout>(module, "OutputLayout", "enum.Enum", "Dimension order of an output, outermost first.")
+    py::native_enum<OutputLayout>(moe, "OutputLayout", "enum.Enum", "Dimension order of an output, outermost first.")
         .value("MN", OutputLayout::MN)
         .value("NM", OutputLayout::NM)
         .finalize();
-    module.def("ag_group_gemm", &agGroupGemm, py::arg("input"), py::arg("weight"), py::arg("routing"), py::kw_only(),
-               py::arg("etp_group") = py::none(), py::arg("capacity_m") = py::none(),
-               py::arg("weight_layout") = py::none(), py::arg("input_layout") = py::none(),
-               py::arg("output_layout") = py::none(), py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(),
-               py::arg("stream") = py::none(), kAGDoc);
-    module.def("group_gemm_combine_rs", &groupGemmCombineRS, py::arg("input"), py::arg("weight"), py::arg("routing"),
-               py::arg("expert_weight"), py::kw_only(), py::arg("etp_group") = py::none(),
-               py::arg("capacity_m") = py::none(), py::arg("weight_layout") = py::none(),
-               py::arg("input_layout") = py::none(), py::arg("output_layout") = py::none(),
-               py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(), py::arg("stream") = py::none(),
-               kRSDoc);
+    moe.def("ag_group_gemm", &agGroupGemm, py::arg("input"), py::arg("weight"), py::arg("routing"), py::kw_only(),
+            py::arg("etp_group") = py::none(), py::arg("capacity_m") = py::none(),
+            py::arg("weight_layout") = py::none(), py::arg("input_layout") = py::none(),
+            py::arg("output_layout") = py::none(), py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(),
+            py::arg("stream") = py::none(), kAGDoc);
+    moe.def("group_gemm_combine_rs", &groupGemmCombineRS, py::arg("input"), py::arg("weight"), py::arg("routing"),
+            py::arg("expert_weight"), py::kw_only(), py::arg("etp_group") = py::none(),
+            py::arg("capacity_m") = py::none(), py::arg("weight_layout") = py::none(),
+            py::arg("input_layout") = py::none(), py::arg("output_layout") = py::none(),
+            py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(), py::arg("stream") = py::none(), kRSDoc);
 }

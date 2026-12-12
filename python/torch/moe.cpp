@@ -30,27 +30,6 @@ namespace py = pybind11;
 
 namespace {
 
-constexpr const char* kAGDoc =
-    "Collective on every rank: AllGather + grouped GEMM.\n\n"
-    "input is this rank's tokens [rows,K] and routing is its [rows,topk] expert ids, -1 for a dropped choice. "
-    "weight is the first GEMM of every expert, EKN [E,K,N_local] or ENK [E,N_local,K]. Returns [M*topk,N_local] "
-    "whose row t*topk+c is token t's c-th choice, t counted over the whole group in rank order. rank_m_sizes "
-    "lists each rank's token count, the same on every rank; omitted means an equal count on every rank.\n\n"
-    "Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight or "
-    "a square activation. etp_group is the default process group when omitted. The calls on one ETP group share "
-    "a buffer on the device of input; capacity_m is its initial token capacity, taken from the first call when "
-    "omitted, and it grows when a call exceeds it.";
-constexpr const char* kRSDoc =
-    "Collective on every rank: grouped GEMM + weighted combine + ReduceScatter.\n\n"
-    "input is [M*topk,K_local] in the row order of ag_group_gemm and weight is the second GEMM of every expert, "
-    "EKN [E,K_local,N] or ENK [E,N,K_local]; routing and expert_weight are this rank's [rows,topk]. Returns this "
-    "rank's [rows,N]. rank_m_sizes lists each rank's token count, the same on every rank; omitted means an equal "
-    "count on every rank.\n\n"
-    "Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight or "
-    "a square activation. etp_group is the default process group when omitted. The calls on one ETP group share "
-    "a buffer on the device of input; capacity_m is its initial token capacity, taken from the first call when "
-    "omitted, and it grows when a call exceeds it.";
-
 // Keeps an imported module alive for the process lifetime: static destruction can run after the
 // interpreter is gone.
 template<typename Make>
@@ -836,10 +815,29 @@ void bindMoE(py::module_& module) {
             py::arg("etp_group") = py::none(), py::arg("capacity_m") = py::none(),
             py::arg("weight_layout") = py::none(), py::arg("input_layout") = py::none(),
             py::arg("output_layout") = py::none(), py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(),
-            py::arg("stream") = py::none(), kAGDoc);
+            py::arg("stream") = py::none(),
+            "Collective on every rank: AllGather + grouped GEMM.\n\n"
+            "input is this rank's tokens [rows,K] and routing is its [rows,topk] expert ids, -1 for a dropped choice. "
+            "weight is the first GEMM of every expert, EKN [E,K,N_local] or ENK [E,N_local,K]. Returns "
+            "[M*topk,N_local] whose row t*topk+c is token t's c-th choice, t counted over the whole group in rank "
+            "order. rank_m_sizes lists each rank's token count, the same on every rank; omitted means an equal count "
+            "on every rank.\n\n"
+            "Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight "
+            "or a square activation. etp_group is the default process group when omitted. The calls on one ETP group "
+            "share a buffer on the device of input; capacity_m is its initial token capacity, taken from the first "
+            "call when omitted, and it grows when a call exceeds it.");
     moe.def("group_gemm_combine_rs", &groupGemmCombineRS, py::arg("input"), py::arg("weight"), py::arg("routing"),
             py::arg("expert_weight"), py::kw_only(), py::arg("etp_group") = py::none(),
             py::arg("capacity_m") = py::none(), py::arg("weight_layout") = py::none(),
             py::arg("input_layout") = py::none(), py::arg("output_layout") = py::none(),
-            py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(), py::arg("stream") = py::none(), kRSDoc);
+            py::arg("rank_m_sizes") = py::none(), py::arg("out") = py::none(), py::arg("stream") = py::none(),
+            "Collective on every rank: grouped GEMM + weighted combine + ReduceScatter.\n\n"
+            "input is [M*topk,K_local] in the row order of ag_group_gemm and weight is the second GEMM of every "
+            "expert, EKN [E,K_local,N] or ENK [E,N,K_local]; routing and expert_weight are this rank's [rows,topk]. "
+            "Returns this rank's [rows,N]. rank_m_sizes lists each rank's token count, the same on every rank; omitted "
+            "means an equal count on every rank.\n\n"
+            "Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight "
+            "or a square activation. etp_group is the default process group when omitted. The calls on one ETP group "
+            "share a buffer on the device of input; capacity_m is its initial token capacity, taken from the first "
+            "call when omitted, and it grows when a call exceeds it.");
 }

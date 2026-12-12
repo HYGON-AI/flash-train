@@ -247,18 +247,28 @@ class DescribedTensors final {
     std::array<std::vector<int64_t>, Count> dimensions_{};
 };
 
-enum class WeightLayout : int { EKN, ENK };
-enum class InputLayout : int { MK, KM };
-enum class OutputLayout : int { MN, NM };
+// The SDK header does not declare these three yet; remove them here once it does.
+typedef enum {
+    FTRAIN_MOE_WEIGHT_LAYOUT_EKN = 0,
+    FTRAIN_MOE_WEIGHT_LAYOUT_ENK = 1,
+} FTrainMoEWeightLayout;
+typedef enum {
+    FTRAIN_MOE_INPUT_LAYOUT_MK = 0,
+    FTRAIN_MOE_INPUT_LAYOUT_KM = 1,
+} FTrainMoEInputLayout;
+typedef enum {
+    FTRAIN_MOE_OUTPUT_LAYOUT_MN = 0,
+    FTRAIN_MOE_OUTPUT_LAYOUT_NM = 1,
+} FTrainMoEOutputLayout;
 
-std::string layoutName(WeightLayout layout) { return layout == WeightLayout::EKN ? "EKN" : "ENK"; }
+std::string layoutName(FTrainMoEWeightLayout layout) { return layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN ? "EKN" : "ENK"; }
 
 struct MoeDims {
-    int64_t num_experts        = 0;
-    int64_t topk               = 0;
-    int64_t k_dim              = 0;
-    int64_t n_dim              = 0;
-    WeightLayout weight_layout = WeightLayout::EKN;
+    int64_t num_experts                 = 0;
+    int64_t topk                        = 0;
+    int64_t k_dim                       = 0;
+    int64_t n_dim                       = 0;
+    FTrainMoEWeightLayout weight_layout = FTRAIN_MOE_WEIGHT_LAYOUT_EKN;
 
     bool operator==(const MoeDims& other) const {
         return std::tie(num_experts, topk, k_dim, n_dim, weight_layout) ==
@@ -268,7 +278,7 @@ struct MoeDims {
 
 // The experts, the layout and N of a weight [E,K,N] (EKN) or [E,N,K] (ENK) for the GEMM whose K is the width
 // of input.
-MoeDims weightDims(const at::Tensor& weight, int64_t k_dim, const std::optional<WeightLayout>& weight_layout) {
+MoeDims weightDims(const at::Tensor& weight, int64_t k_dim, const std::optional<FTrainMoEWeightLayout>& weight_layout) {
     MoeDims dims;
     dims.num_experts     = checkInteger(weight.size(0), "the expert count, weight.shape[0]");
     dims.k_dim           = k_dim;
@@ -276,21 +286,21 @@ MoeDims weightDims(const at::Tensor& weight, int64_t k_dim, const std::optional<
     const int64_t third  = weight.size(2);
     if (weight_layout) {
         dims.weight_layout     = *weight_layout;
-        dims.n_dim             = *weight_layout == WeightLayout::EKN ? third : second;
-        const int64_t weight_k = *weight_layout == WeightLayout::EKN ? second : third;
+        dims.n_dim             = *weight_layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN ? third : second;
+        const int64_t weight_k = *weight_layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN ? second : third;
         if (weight_k != k_dim) {
             throw py::value_error(
                 "weight_layout is WeightLayout." + layoutName(*weight_layout) + ", which puts K at weight.shape[" +
-                (*weight_layout == WeightLayout::EKN ? "1" : "2") + "] = " + std::to_string(weight_k) +
+                (*weight_layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN ? "1" : "2") + "] = " + std::to_string(weight_k) +
                 ", but input has " + std::to_string(k_dim) + " columns");
         }
     } else if (second == k_dim && third == k_dim) {
         throw py::value_error(kSquareWeight);
     } else if (second == k_dim) {
-        dims.weight_layout = WeightLayout::EKN;
+        dims.weight_layout = FTRAIN_MOE_WEIGHT_LAYOUT_EKN;
         dims.n_dim         = third;
     } else if (third == k_dim) {
-        dims.weight_layout = WeightLayout::ENK;
+        dims.weight_layout = FTRAIN_MOE_WEIGHT_LAYOUT_ENK;
         dims.n_dim         = second;
     } else {
         throw py::value_error("neither weight.shape[1] nor weight.shape[2] is the " + std::to_string(k_dim) +
@@ -555,7 +565,7 @@ class AGGroupGemm final {
   private:
     // Every AG route of the existing SDK takes operator topk == 1, and the NT chunk routes need 8 ranks.
     static std::string routeFor(const MoeDims& dims, int64_t world_size) {
-        if (dims.weight_layout == WeightLayout::EKN) { return "ag_nn_ring_chunk"; }
+        if (dims.weight_layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN) { return "ag_nn_ring_chunk"; }
         return world_size == 8 ? "ag_nt_ring_chunk" : "ag_nt_a2a";
     }
 
@@ -658,7 +668,7 @@ class GroupGemmCombineRS final {
   private:
     void create(int64_t capacity_m, const std::vector<int64_t>& sizes) {
         const auto handle = reinterpret_cast<FTrainStream>(c10::cuda::getCurrentCUDAStream(device_.index()).stream());
-        const std::string sdk_route = dims_.weight_layout == WeightLayout::EKN ? "rs_nn" : "rs_nt";
+        const std::string sdk_route = dims_.weight_layout == FTRAIN_MOE_WEIGHT_LAYOUT_EKN ? "rs_nn" : "rs_nt";
         FTrainMoEReduceRSConfig config{};
         context_.check(ftrainMoEReduceRSConfigInit(&config));
         config.m_dim            = static_cast<int32_t>(capacity_m);
@@ -699,16 +709,17 @@ class GroupGemmCombineRS final {
 
 at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
                        py::object etp_group, const std::optional<int64_t>& capacity_m,
-                       const std::optional<WeightLayout>& weight_layout, const std::optional<InputLayout>& input_layout,
-                       const std::optional<OutputLayout>& output_layout,
+                       const std::optional<FTrainMoEWeightLayout>& weight_layout,
+                       const std::optional<FTrainMoEInputLayout>& input_layout,
+                       const std::optional<FTrainMoEOutputLayout>& output_layout,
                        const std::optional<std::vector<int64_t>>& rank_m_sizes, const std::optional<at::Tensor>& out,
                        std::optional<c10::Stream> stream) {
     MoeContext context(std::move(etp_group));
     // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
     const at::Device device = input.device();
     if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
-    if (input_layout == InputLayout::KM) { throw py::value_error(kInputKM); }
-    if (output_layout == OutputLayout::NM) { throw py::value_error(kOutputNM); }
+    if (input_layout == FTRAIN_MOE_INPUT_LAYOUT_KM) { throw py::value_error(kInputKM); }
+    if (output_layout == FTRAIN_MOE_OUTPUT_LAYOUT_NM) { throw py::value_error(kOutputNM); }
     if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
     if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
     if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
@@ -745,17 +756,17 @@ at::Tensor agGroupGemm(const at::Tensor& input, const at::Tensor& weight, const 
 at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& routing,
                               const at::Tensor& expert_weight, py::object etp_group,
                               const std::optional<int64_t>& capacity_m,
-                              const std::optional<WeightLayout>& weight_layout,
-                              const std::optional<InputLayout>& input_layout,
-                              const std::optional<OutputLayout>& output_layout,
+                              const std::optional<FTrainMoEWeightLayout>& weight_layout,
+                              const std::optional<FTrainMoEInputLayout>& input_layout,
+                              const std::optional<FTrainMoEOutputLayout>& output_layout,
                               const std::optional<std::vector<int64_t>>& rank_m_sizes,
                               const std::optional<at::Tensor>& out, std::optional<c10::Stream> stream) {
     MoeContext context(std::move(etp_group));
     // The operator and its buffer live on the device of input, whatever the calling thread's current device is.
     const at::Device device = input.device();
     if (!device.is_cuda()) { throw py::value_error("input must be on cuda"); }
-    if (input_layout == InputLayout::KM) { throw py::value_error(kInputKM); }
-    if (output_layout == OutputLayout::NM) { throw py::value_error(kOutputNM); }
+    if (input_layout == FTRAIN_MOE_INPUT_LAYOUT_KM) { throw py::value_error(kInputKM); }
+    if (output_layout == FTRAIN_MOE_OUTPUT_LAYOUT_NM) { throw py::value_error(kOutputNM); }
     if (input.dim() != 2) { throw py::value_error("input must be a 2-D tensor"); }
     if (weight.dim() != 3) { throw py::value_error("weight must be a 3-D tensor"); }
     if (routing.dim() != 2) { throw py::value_error("routing must be a 2-D tensor"); }
@@ -791,18 +802,20 @@ at::Tensor groupGemmCombineRS(const at::Tensor& input, const at::Tensor& weight,
 
 void bindMoE(py::module_& module) {
     py::module_ moe = module.def_submodule("moe", "MoE experts");
-    py::native_enum<WeightLayout>(moe, "WeightLayout", "enum.Enum",
-                                  "Dimension order of an expert weight, outermost first.")
-        .value("EKN", WeightLayout::EKN)
-        .value("ENK", WeightLayout::ENK)
+    py::native_enum<FTrainMoEWeightLayout>(moe, "WeightLayout", "enum.Enum",
+                                           "Dimension order of an expert weight, outermost first.")
+        .value("EKN", FTRAIN_MOE_WEIGHT_LAYOUT_EKN)
+        .value("ENK", FTRAIN_MOE_WEIGHT_LAYOUT_ENK)
         .finalize();
-    py::native_enum<InputLayout>(moe, "InputLayout", "enum.Enum", "Dimension order of an input, outermost first.")
-        .value("MK", InputLayout::MK)
-        .value("KM", InputLayout::KM)
+    py::native_enum<FTrainMoEInputLayout>(moe, "InputLayout", "enum.Enum",
+                                          "Dimension order of an input, outermost first.")
+        .value("MK", FTRAIN_MOE_INPUT_LAYOUT_MK)
+        .value("KM", FTRAIN_MOE_INPUT_LAYOUT_KM)
         .finalize();
-    py::native_enum<OutputLayout>(moe, "OutputLayout", "enum.Enum", "Dimension order of an output, outermost first.")
-        .value("MN", OutputLayout::MN)
-        .value("NM", OutputLayout::NM)
+    py::native_enum<FTrainMoEOutputLayout>(moe, "OutputLayout", "enum.Enum",
+                                           "Dimension order of an output, outermost first.")
+        .value("MN", FTRAIN_MOE_OUTPUT_LAYOUT_MN)
+        .value("NM", FTRAIN_MOE_OUTPUT_LAYOUT_NM)
         .finalize();
     moe.def("ag_group_gemm", &agGroupGemm, py::arg("input"), py::arg("weight"), py::arg("routing"), py::kw_only(),
             py::arg("etp_group") = py::none(), py::arg("capacity_m") = py::none(),

@@ -32,25 +32,25 @@ def rel_rms(a, b):
     return ((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt().clamp_min(1e-6)).item()
 
 
-def make_inputs(T, H, gate_in_kernel, seed=0):
+def make_inputs(T, H, gate_in_kernel, seed=0, K=128, V=128):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     r = lambda *s: torch.randn(*s, device="cuda", generator=gen)
-    x = {"q": (r(T, H, 128) * 0.3).bfloat16(), "k": (r(T, H, 128) * 0.3).bfloat16(),
-         "v": (r(T, H, 128) * 0.3).bfloat16(), "beta": r(T, H).sigmoid()}
+    x = {"q": (r(T, H, K) * 0.3).bfloat16(), "k": (r(T, H, K) * 0.3).bfloat16(),
+         "v": (r(T, H, V) * 0.3).bfloat16(), "beta": r(T, H).sigmoid()}
     if gate_in_kernel:
-        x["g"] = (r(T, H, 128) * 0.3).bfloat16()
+        x["g"] = (r(T, H, K) * 0.3).bfloat16()
         x["A_log"] = torch.log(1.0 + 15.0 * torch.rand(H, device="cuda", generator=gen))
-        x["dt_bias"] = r(H * 128) * 0.1
+        x["dt_bias"] = r(H * K) * 0.1
     else:
-        x["g"] = -torch.rand(T, H, 128, device="cuda", generator=gen) * 0.5
+        x["g"] = -torch.rand(T, H, K, device="cuda", generator=gen) * 0.5
     return x
 
 
-def make_d_o(T, H, seed):
+def make_d_o(T, H, seed, V=128):
     # seeded: the default CUDA generator's seed differs per process, which made the
     # tolerance checks (e.g. the 2-element dA_log of H = 2) vary from run to run
     gen = torch.Generator(device="cuda").manual_seed(seed)
-    return torch.randn(T, H, 128, device="cuda", generator=gen).bfloat16()
+    return torch.randn(T, H, V, device="cuda", generator=gen).bfloat16()
 
 
 def run(fn, x, d_o, **kw):
@@ -114,10 +114,9 @@ def test_packed_equals_separate():
         s += n
 
 
-def test_rejects_unsupported_head_dim():
-    x = make_inputs(64, 2, True)
-    x = {k: (t[..., :64].contiguous() if k in ("q", "k", "v", "g") else t) for k, t in x.items()}
-    x["dt_bias"] = x["dt_bias"][: 2 * 64]
+@pytest.mark.parametrize("K,V", [(192, 192), (128, 192)])
+def test_rejects_unsupported_head_dim(K, V):
+    x = make_inputs(64, 2, True, K=K, V=V)
     with pytest.raises(RuntimeError):
         ft.kimi_delta_attention(x["q"], x["k"], x["v"], x["g"], x["beta"], A_log=x["A_log"], dt_bias=x["dt_bias"])
 
@@ -494,9 +493,9 @@ def test_checkpoint_recompute_keeps_state():
         assert launches == want, (mode, launches)
 
 
-def make_h0(N, H, seed):
+def make_h0(N, H, seed, K=128, V=128):
     gen = torch.Generator(device="cuda").manual_seed(seed)
-    return torch.randn(N, H, 128, 128, device="cuda", generator=gen) * 0.1
+    return torch.randn(N, H, K, V, device="cuda", generator=gen) * 0.1
 
 
 def call(fn, x, **kw):
@@ -615,3 +614,137 @@ def test_chunk_aligned_split_chains_the_gradients(gate_in_kernel):
             assert rel_rms(b, a) < (1e-5 if name == "A_log" else 1e-2), name
         else:
             assert torch.equal(a, b), name
+
+
+@pytest.mark.parametrize("K,V", [(32, 32), (64, 64), (32, 64), (48, 48)])
+@pytest.mark.parametrize("gate_in_kernel", [True, False])
+@pytest.mark.parametrize("l2norm", [True, False])
+@pytest.mark.parametrize("T,H,cu", [(128, 4, None), (200, 3, [0, 0, 32, 97, 97, 200])])
+def test_small_head_dim_matches_fp64_reference(T, H, cu, K, V, gate_in_kernel, l2norm):
+    x = make_inputs(T, H, gate_in_kernel, seed=T + H + K + V, K=K, V=V)
+    d_o = make_d_o(T, H, seed=T + H + K + V + 1, V=V)
+    cu_t = torch.tensor(cu, dtype=torch.int32, device="cuda") if cu is not None else None
+    o, g = run(ft.kimi_delta_attention, x, d_o, cu_seqlens=cu_t, use_qk_l2norm_in_kernel=l2norm)
+    ro, rg = run(ft.kda_reference, x, d_o, cu_seqlens=cu_t, use_qk_l2norm_in_kernel=l2norm)
+    assert o.shape == (T, H, V) and o.is_contiguous()
+    assert torch.isfinite(o.float()).all()
+    assert rel_rms(o, ro) < TOL["o"], rel_rms(o, ro)
+    for name in x:
+        assert g[name].shape == x[name].shape
+        assert torch.isfinite(g[name].float()).all(), name
+        assert rel_rms(g[name], rg[name]) < TOL[name], (name, rel_rms(g[name], rg[name]))
+
+
+@pytest.mark.parametrize("B,T,H,K,V,dt_2d,v_first", [
+    (2, 32, 4, 32, 32, False, False),
+    (1, 128, 2, 32, 64, True, True),
+])
+def test_small_head_dim_chunk_kda_and_states(B, T, H, K, V, dt_2d, v_first):
+    x = make_inputs(B * T, H, True, seed=B * T + K + V, K=K, V=V)
+    if dt_2d:
+        x["dt_bias"] = x["dt_bias"].view(H, K)
+    h0 = make_h0(B, H, seed=K + V + 3, K=K, V=V)
+    d_o = make_d_o(B * T, H, seed=K + V + 4, V=V)
+    d_ht = make_h0(B, H, seed=K + V + 5, K=K, V=V)
+
+    leaves = {
+        n: (t.view(B, T, *t.shape[1:]) if n not in ("A_log", "dt_bias") else t).detach().clone().requires_grad_(True)
+        for n, t in x.items()
+    }
+    h0_in = (h0.transpose(-1, -2) if v_first else h0).detach().clone().requires_grad_(True)
+    o, ht = ft.chunk_kda(leaves["q"], leaves["k"], leaves["v"], leaves["g"], leaves["beta"],
+                         A_log=leaves["A_log"], dt_bias=leaves["dt_bias"], initial_state=h0_in,
+                         output_final_state=True, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
+                         safe_gate=True, lower_bound=-5.0, state_v_first=v_first)
+    assert o.shape == (B, T, H, V)
+    assert ht.shape == ((B, H, V, K) if v_first else (B, H, K, V))
+    dht_in = d_ht.transpose(-1, -2) if v_first else d_ht
+    grads = torch.autograd.grad((o, ht), list(leaves.values()) + [h0_in], (d_o.view(B, T, H, V), dht_in))
+    g = dict(zip(list(leaves) + ["h0"], grads))
+
+    cu = torch.arange(0, B * T + 1, T, dtype=torch.int32, device="cuda") if B > 1 else None
+    ro, rht, rg = run_state(ft.kda_reference, x, h0, d_o, d_ht, cu_seqlens=cu)
+    assert rel_rms(o.reshape(B * T, H, V), ro) < TOL["o"]
+    ht_kv = ht.transpose(-1, -2) if v_first else ht
+    assert rel_rms(ht_kv, rht) < TOL["o"]
+    for name in x:
+        assert g[name].shape == leaves[name].shape
+        assert rel_rms(g[name].reshape(rg[name].shape), rg[name]) < TOL[name], name
+    dh0_kv = g["h0"].transpose(-1, -2) if v_first else g["h0"]
+    assert rel_rms(dh0_kv, rg["h0"]) < 4e-2
+
+
+def test_small_head_dim_saved_routes_and_checkpoint_bit_identical():
+    import torch.utils.checkpoint as tuc
+    T, H, K, V = 192, 4, 32, 32
+    x = make_inputs(T, H, True, seed=71, K=K, V=V)
+    d_o = make_d_o(T, H, seed=72, V=V)
+    base = _with_env(RECOMPUTE, lambda: run(ft.kimi_delta_attention, x, d_o))
+    for route in ("h+qkn", "keep+qkn"):
+        cur = _with_env(ROUTES[route], lambda: run(ft.kimi_delta_attention, x, d_o))
+        assert torch.equal(base[0], cur[0]), route
+        for name in x:
+            assert torch.equal(base[1][name], cur[1][name]), (route, name)
+
+    leaves = {n: t.detach().clone().requires_grad_(True) for n, t in x.items()}
+    order = ("q", "k", "v", "g", "beta", "A_log", "dt_bias")
+    f = lambda q, k, v, g, beta, a, dt: ft.kimi_delta_attention(q, k, v, g, beta, A_log=a, dt_bias=dt)
+    o = tuc.checkpoint(f, *(leaves[n] for n in order), use_reentrant=True)
+    o.backward(d_o)
+    assert torch.equal(o.detach(), base[0])
+    for name in x:
+        assert torch.equal(leaves[name].grad, base[1][name]), name
+
+
+def test_small_head_dim_chunk_aligned_split_chains():
+    T, H, s, K, V = 192, 4, 64, 32, 32
+    x = make_inputs(T, H, True, seed=81, K=K, V=V)
+    d_o, d_ht = make_d_o(T, H, seed=82, V=V), make_h0(1, H, seed=83, K=K, V=V)
+    leaves = {n: t.detach().clone().requires_grad_(True) for n, t in x.items()}
+
+    def fwd(a, b, **kw):
+        part = {n: (t[a:b] if n not in ("A_log", "dt_bias") else t) for n, t in leaves.items()}
+        return call(ft.kimi_delta_attention, part, output_final_state=True, **kw)
+
+    o, ht = fwd(0, T)
+    full = torch.autograd.grad((o, ht), list(leaves.values()), (d_o, d_ht))
+    o1, h1 = fwd(0, s)
+    o2, h2 = fwd(s, T, initial_state=h1)
+    assert torch.equal(torch.cat([o1, o2]), o)
+    assert torch.equal(h2, ht)
+    split = torch.autograd.grad((o1, o2, h2), list(leaves.values()), (d_o[:s], d_o[s:], d_ht))
+    for name, a, b in zip(leaves, full, split):
+        if name in ("A_log", "dt_bias"):
+            assert rel_rms(b, a) < (1e-5 if name == "A_log" else 1e-2), name
+        else:
+            assert torch.equal(a, b), name
+
+
+@pytest.mark.parametrize("K,V", [(128, 128), (32, 32)])
+def test_unaligned_sliced_ports_match_aligned(K, V):
+    """Contiguous slices with non-16-byte-aligned data_ptr (e.g. headwise-CP A_log[2:4])."""
+    T, H = 64, 2
+    x = make_inputs(T + 1, H, True, seed=91 + K, K=K, V=V)
+    gen = torch.Generator(device="cuda").manual_seed(93)
+    a_full = torch.log(1.0 + 15.0 * torch.rand(H + 2, device="cuda", generator=gen))
+    d_o_full = make_d_o(T + 1, H, seed=92 + K, V=V)
+    # Keep sliced views directly as leaves so data_ptr() % 16 != 0 reaches kimi_delta_attention.
+    sliced = {
+        "q": x["q"][1:].detach().requires_grad_(True),
+        "k": x["k"][1:].detach().requires_grad_(True),
+        "v": x["v"][1:].detach().requires_grad_(True),
+        "g": x["g"][1:].detach().requires_grad_(True),
+        "beta": x["beta"][1:].detach().requires_grad_(True),
+        "A_log": a_full[2:4].detach().requires_grad_(True),
+        "dt_bias": x["dt_bias"].detach().requires_grad_(True),
+    }
+    d_o_sliced = d_o_full[1:]
+    assert sliced["A_log"].data_ptr() % 16 != 0
+    assert sliced["beta"].data_ptr() % 16 != 0
+    o_s = call(ft.kimi_delta_attention, sliced)
+    g_s = dict(zip(sliced, torch.autograd.grad(o_s, list(sliced.values()), d_o_sliced)))
+    aligned = {n: t.detach().clone() for n, t in sliced.items()}
+    o_a, g_a = run(ft.kimi_delta_attention, aligned, d_o_sliced.clone())
+    assert torch.equal(o_s.detach(), o_a)
+    for name in sliced:
+        assert torch.equal(g_s[name], g_a[name]), name

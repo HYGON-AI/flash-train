@@ -22,6 +22,7 @@ import math
 import os
 
 import torch
+import torch.nn.functional as F
 
 from ._flash_train_torch import kda_backward as _kda_backward
 from ._flash_train_torch import kda_forward as _kda_forward
@@ -29,12 +30,47 @@ from ._flash_train_torch import kda_forward as _kda_forward
 # The chunk algorithm's safe-gate range: the per-token log decay must stay >= this.
 DECAY_LOWER_BOUND = -5.0
 
+# Native (K, V) head dimensions supported directly by the compiled kernels, ordered by state size.
+# Smaller head dimensions are zero-padded to the smallest native host (mathematically exact).
+_NATIVE_HEAD_DIMS = ((128, 128),)
+
 # Saved-h (the forward saves the recurrent state h, 512 B per token and head, and the backward runs
 # no recurrence) is the default up to this many heads per call: measured faster than both the
 # backward recompute and the keep-state hand-over on gfx936 (H = 8 .. 64; at H = 64, Megatron-LM-k3
 # TP1, 1.03-1.08x over T 1K-32K); at H = 96 the forward's extra h store does not pay and the backward
 # recomputes (or takes the keep-state hand-over).
 SAVE_H_MAX_HEADS = 64
+
+
+def _resolve_padded_dims(k_dim, v_dim):
+    if k_dim <= 0 or v_dim <= 0:
+        return None
+    for kp, vp in _NATIVE_HEAD_DIMS:
+        if k_dim <= kp and v_dim <= vp:
+            return kp, vp
+    return None
+
+
+def _pad_last(x, pad):
+    return F.pad(x, (0, pad)) if pad else x
+
+
+def _pad_state(x, pad_k, pad_v):
+    if x is None or (pad_k == 0 and pad_v == 0):
+        return x
+    return F.pad(x, (0, pad_v, 0, pad_k))
+
+
+def _pad_dt_bias(dt_bias, heads, k_dim, pad_k):
+    if dt_bias is None or pad_k == 0:
+        return dt_bias
+    return F.pad(dt_bias.reshape(heads, k_dim), (0, pad_k)).contiguous()
+
+
+def _align16(x):
+    if x is not None and x.numel() > 0 and (x.data_ptr() & 15):
+        return x.clone(memory_format=torch.contiguous_format)
+    return x
 
 
 def _thd(x, name):
@@ -98,6 +134,25 @@ class _KdaFunction(torch.autograd.Function):
         else:   # the caller's choice: True saves h (no backward recurrence), False the minimal set
             save_h, save_qkn, keep = needs_bwd and disable_recompute, needs_bwd and l2norm, False
         save_qkn = save_qkn and q.numel() > 0
+        pad_k = pad_v = 0
+        dt_bias_shape = None
+        if q.dim() == 3 and k.dim() == 3 and v.dim() == 3 and g.dim() == 3:
+            H, K, V = q.shape[1], q.shape[2], v.shape[2]
+            host = _resolve_padded_dims(K, V)
+            if host is not None and (host[0] != K or host[1] != V):
+                if (k.shape[2] == K and g.shape[2] == K
+                        and (dt_bias is None or dt_bias.numel() == H * K)
+                        and (initial_state is None or (initial_state.dim() == 4
+                             and initial_state.shape[2] == K and initial_state.shape[3] == V))):
+                    pad_k, pad_v = host[0] - K, host[1] - V
+                    dt_bias_shape = dt_bias.shape if dt_bias is not None else None
+                    q, k, g = _pad_last(q, pad_k), _pad_last(k, pad_k), _pad_last(g, pad_k)
+                    v = _pad_last(v, pad_v)
+                    dt_bias = _pad_dt_bias(dt_bias, H, K, pad_k)
+                    initial_state = _pad_state(initial_state, pad_k, pad_v)
+        q, k, v, g = _align16(q), _align16(k), _align16(v), _align16(g)
+        beta, a_log, dt_bias = _align16(beta), _align16(a_log), _align16(dt_bias)
+        cu_seqlens, initial_state = _align16(cu_seqlens), _align16(initial_state)
         o, q_rstd, k_rstd, aqk, akk, qn, kn, h, state, final_state, _ws = _kda_forward(
             q, k, v, g, beta, a_log, dt_bias, cu_seqlens, scale, lower_bound, gate, l2norm, keep, save_qkn, save_h,
             initial_state=initial_state, output_final_state=output_final_state)
@@ -105,22 +160,50 @@ class _KdaFunction(torch.autograd.Function):
         ctx.save_for_backward(q_sv, k_sv, v, g, beta, a_log, dt_bias, cu_seqlens, q_rstd, k_rstd, aqk, akk,
                               qn, kn, h, state, initial_state)
         ctx.scale, ctx.lower_bound, ctx.gate, ctx.l2norm = scale, lower_bound, gate, l2norm
+        ctx.pad_k, ctx.pad_v, ctx.dt_bias_shape = pad_k, pad_v, dt_bias_shape
         ctx.set_materialize_grads(False)
-        return o, (final_state if output_final_state else None)
+        if pad_v:
+            o = o[..., :o.shape[-1] - pad_v].contiguous()
+        if output_final_state:
+            if pad_k or pad_v:
+                final_state = final_state[..., :final_state.shape[-2] - pad_k,
+                                          :final_state.shape[-1] - pad_v].contiguous()
+            return o, final_state
+        return o, None
 
     @staticmethod
     def backward(ctx, d_o, d_ht):
         (q, k, v, g, beta, a_log, dt_bias, cu_seqlens, q_rstd, k_rstd, aqk, akk, qn, kn, h, state,
          initial_state) = ctx.saved_tensors
         want_dh0 = ctx.needs_input_grad[13]
+        pad_k, pad_v = ctx.pad_k, ctx.pad_v
         if d_o is None:
             d_o = torch.zeros_like(v)
-        dht = d_ht.float().contiguous() if d_ht is not None else None
+        elif pad_v:
+            d_o = _pad_last(d_o, pad_v).contiguous()
+        else:
+            d_o = _align16(d_o.contiguous())
+        dht = d_ht.float() if d_ht is not None else None
+        if dht is not None:
+            dht = _align16(_pad_state(dht, pad_k, pad_v).contiguous())
         dq, dk, dv, dg, dbeta, da_log, ddt_bias, dh0, *_cp = _kda_backward(
-            d_o.contiguous(), q, k, v, g, beta, a_log, dt_bias, cu_seqlens, q_rstd, k_rstd, aqk, akk, qn, kn, h,
+            d_o, q, k, v, g, beta, a_log, dt_bias, cu_seqlens, q_rstd, k_rstd, aqk, akk, qn, kn, h,
             state, ctx.scale, ctx.lower_bound, ctx.gate, ctx.l2norm, initial_state, dht, want_dh0)
         if not ctx.gate:
             da_log = ddt_bias = None
+        if pad_k or pad_v:
+            K = dq.shape[-1] - pad_k
+            V = dv.shape[-1] - pad_v
+            if pad_k:
+                dq = dq[..., :K].contiguous()
+                dk = dk[..., :K].contiguous()
+                dg = dg[..., :K].contiguous()
+                if ddt_bias is not None:
+                    ddt_bias = ddt_bias[..., :K].reshape(ctx.dt_bias_shape).contiguous()
+            if pad_v:
+                dv = dv[..., :V].contiguous()
+            if want_dh0:
+                dh0 = dh0[..., :K, :V].contiguous()
         return (dq, dk, dv, dg, dbeta, da_log, ddt_bias, None, None, None, None, None, None,
                 dh0 if want_dh0 else None, None)
 
@@ -131,14 +214,16 @@ def kimi_delta_attention(q, k, v, g, beta, *, cu_seqlens=None, scale=None, A_log
     """KDA forward (differentiable) on the current stream; returns o [T, H, V] (bf16), or
     (o, final_state) with ``output_final_state``.
 
-    ``initial_state``: fp32 [N, H, 128, 128] (key-major, FLA's [N, H, K, V]; N = 1 without
+    ``initial_state``: fp32 [N, H, K, V] (key-major, FLA's [N, H, K, V]; N = 1 without
     cu_seqlens), each sequence's start state instead of zero. ``final_state`` (same layout) is
     each sequence's state after its last token. Both are differentiable: the backward takes the
     final state's gradient (dht) and returns the initial state's (dh0).
 
-    q, k, v: bf16 [T, H, 128]; beta: post-activation [T, H] (computed in fp32);
-    g: bf16 raw gate with ``A_log`` (fp32-able [H]) / ``dt_bias`` ([H, 128] or [H*128]),
-    else the per-token log decay (fp32). ``cu_seqlens``: int32 [N + 1] on the device.
+    q, k: bf16 [T, H, K]; v: bf16 [T, H, V] (1 <= K, V <= 128; K = V = 128 runs directly on the
+    native kernels, smaller dimensions are zero-padded to 128); beta: post-activation [T, H]
+    (computed in fp32); g: bf16 raw gate [T, H, K] with ``A_log`` (fp32-able [H]) / ``dt_bias``
+    ([H, K] or [H*K]), else the per-token log decay (fp32). ``cu_seqlens``: int32 [N + 1] on the
+    device.
     ``check_decay`` (precomputed-g contract only) verifies g >= -5, the range the chunk
     algorithm requires (one device reduction and a host read per call).
     ``disable_recompute`` (FLA's meaning) chooses what the forward keeps for the backward; every
@@ -147,7 +232,7 @@ def kimi_delta_attention(q, k, v, g, beta, *, cu_seqlens=None, scale=None, A_log
     activation-checkpoint recompute; True: always save h, the backward runs no recurrence;
     False: the minimal set (FLA's default memory), the backward recomputes the recurrence.
     Raises RuntimeError (FTRAIN_STATUS_UNSUPPORTED) for configurations no flash-train
-    implementation supports: the G2 kernels run on gfx936 / gfx938 with K = V = 128.
+    implementation supports (e.g. K > 128 or V > 128, or unsupported device architectures).
     """
     q, k, v, g = (_thd(t, n) for t, n in ((q, "q"), (k, "k"), (v, "v"), (g, "g")))
     beta_in = _thd(beta.unsqueeze(-1), "beta").squeeze(-1) if beta.dim() == 3 else beta.contiguous()
@@ -290,6 +375,20 @@ class _KdaCpFunction(torch.autograd.Function):
         H, K, V = q.shape[1], q.shape[2], v.shape[2]
         if K != V:
             raise NotImplementedError("chunk_kda: cp_context needs K == V")
+        pad_k = pad_v = 0
+        dt_bias_shape = None
+        if q.dim() == 3 and k.dim() == 3 and v.dim() == 3 and g.dim() == 3:
+            host = _resolve_padded_dims(K, V)
+            if host is not None and (host[0] != K or host[1] != V):
+                if k.shape[2] == K and g.shape[2] == K and (dt_bias is None or dt_bias.numel() == H * K):
+                    pad_k, pad_v = host[0] - K, host[1] - V
+                    dt_bias_shape = dt_bias.shape if dt_bias is not None else None
+                    q, k, g = _pad_last(q, pad_k), _pad_last(k, pad_k), _pad_last(g, pad_k)
+                    v = _pad_last(v, pad_v)
+                    dt_bias = _pad_dt_bias(dt_bias, H, K, pad_k)
+        q, k, v, g = _align16(q), _align16(k), _align16(v), _align16(g)
+        beta, a_log, dt_bias, cu_seqlens = _align16(beta), _align16(a_log), _align16(dt_bias), _align16(cu_seqlens)
+        Kp, Vp = K + pad_k, V + pad_v
         args = (q, k, v, g, beta, a_log, dt_bias, cu_seqlens)
         base = dict(scale=scale, lower_bound=lower_bound, gate_in_kernel=gate, l2norm_qk=l2norm)
         # Phase 1: the preprocessing (which phases 2 and 3 reuse) plus a state-only recurrence --
@@ -301,19 +400,28 @@ class _KdaCpFunction(torch.autograd.Function):
         # A rank inside one sequence (CP >= 3) also needs the transition matrix M: phase 6 carries
         # [S_loc | M] as one K x (V + K) state through one recurrence pass, M from I with a zero value term.
         with_m = nseq == 1 and pre > 0 and post > 0
-        eye = (torch.eye(K, device=q.device, dtype=torch.float32).expand(1, H, K, K).contiguous()
-               if with_m else None)
+        if with_m:
+            eye_k = torch.eye(K, device=q.device, dtype=torch.float32)
+            if pad_k:
+                eye_k = F.pad(eye_k, (0, pad_k, 0, pad_k))
+            eye = eye_k.expand(1, H, Kp, Kp).contiguous()
+        else:
+            eye = None
         f1 = _kda_forward(*args, **base, save_qkn=save_qkn, output_final_state=wants_summary,
                           initial_state=eye, cp_phase=6 if with_m else (1 if wants_summary else 4))
         o_buf, q_rstd, k_rstd, aqk, akk, qn, kn = f1[0], f1[1], f1[2], f1[3], f1[4], f1[5], f1[6]
         ws = f1[10]
-        s_loc = (f1[9][nseq - 1:nseq] if wants_summary  # with_m: nseq == 1, f1[9] is [S_loc; M]
-                 else q.new_zeros(1, H, K, V, dtype=torch.float32))
+        if wants_summary:
+            s_loc = f1[9][nseq - 1:nseq]  # with_m: nseq == 1, f1[9] is [S_loc; M]
+            if pad_k or pad_v:
+                s_loc = s_loc[..., :K, :V]
+        else:
+            s_loc = q.new_zeros(1, H, K, V, dtype=torch.float32)
         # Phase 2: the transition matrix, only on the ranks a later rank composes it from (the
         # first summary of a composition multiplies a zero state, the last rank's is never read).
         reuse = dict(cp_workspace=ws, cp_out=o_buf)
         if with_m:
-            m = f1[9][1:]
+            m = f1[9][1:, :, :K, :K] if pad_k else f1[9][1:]
         else:
             m = s_loc.new_zeros(1, H, K, K)
         # Only M of the ranks inside a sequence is ever read: at its first rank M multiplies a zero
@@ -326,9 +434,12 @@ class _KdaCpFunction(torch.autograd.Function):
         for j in range(rank - pre, rank):
             sj = gathered[j, ..., K:] if need_m else gathered[j]
             h = sj if h is None else torch.matmul(gathered[j, ..., :K], h) + sj
-        h0 = hm.new_zeros(nseq, H, K, V)
+        h0 = hm.new_zeros(nseq, H, Kp, Vp)
         if h is not None:
-            h0[0] = h
+            if pad_k or pad_v:
+                h0[0, :, :K, :V] = h
+            else:
+                h0[0] = h
         # Phase 3: the ordinary recurrence from h0 on phase 1's preprocessing.
         f3 = _kda_forward(*args, **base, keep_state=keep, save_h=save_h, initial_state=h0, cp_phase=3, **reuse)
         o, saved_h, state = f3[0], f3[7], f3[8]
@@ -338,17 +449,23 @@ class _KdaCpFunction(torch.autograd.Function):
         ctx.scale, ctx.lower_bound, ctx.gate, ctx.l2norm = scale, lower_bound, gate, l2norm
         ctx.group, ctx.rank, ctx.world, ctx.need_m = group, rank, world, need_m
         ctx.pre, ctx.post = pre, post
+        ctx.pad_k, ctx.pad_v, ctx.dt_bias_shape = pad_k, pad_v, dt_bias_shape
         ctx.set_materialize_grads(False)
-        return o
+        return o[..., :V].contiguous() if pad_v else o
 
     @staticmethod
     def backward(ctx, d_o):
         import torch.distributed as dist
         (q, k, v, g, beta, a_log, dt_bias, cu_seqlens, q_rstd, k_rstd, aqk, akk, qn, kn, saved_h, state, h0,
          gathered) = ctx.saved_tensors
+        pad_k, pad_v = ctx.pad_k, ctx.pad_v
         if d_o is None:
             d_o = torch.zeros_like(v)
-        args = (d_o.contiguous(), q, k, v, g, beta, a_log, dt_bias, cu_seqlens, q_rstd, k_rstd, aqk, akk, qn, kn,
+        elif pad_v:
+            d_o = _pad_last(d_o, pad_v).contiguous()
+        else:
+            d_o = _align16(d_o.contiguous())
+        args = (d_o, q, k, v, g, beta, a_log, dt_bias, cu_seqlens, q_rstd, k_rstd, aqk, akk, qn, kn,
                 saved_h, state)
         base = dict(scale=ctx.scale, lower_bound=ctx.lower_bound, gate_in_kernel=ctx.gate, l2norm_qk=ctx.l2norm,
                     initial_state=h0)
@@ -360,8 +477,12 @@ class _KdaCpFunction(torch.autograd.Function):
                            cp_phase=1 if wants_summary else 4)
         ws, dqk = b1[8], b1[9]
         K = gathered.shape[2]
-        shape = (gathered.shape[1], K, gathered.shape[3] - K) if ctx.need_m else tuple(gathered.shape[1:])
-        d_loc = b1[7][0] if wants_summary else gathered.new_zeros(shape)
+        V = gathered.shape[3] - K if ctx.need_m else gathered.shape[3]
+        shape = (gathered.shape[1], K, V)
+        if wants_summary:
+            d_loc = b1[7][0, :, :K, :V] if (pad_k or pad_v) else b1[7][0]
+        else:
+            d_loc = gathered.new_zeros(shape)
         dgath = gathered.new_empty(world, *shape)
         dist.all_gather_into_tensor(dgath, d_loc.contiguous(), group=ctx.group)
         x = None
@@ -370,7 +491,10 @@ class _KdaCpFunction(torch.autograd.Function):
         dht = None
         if x is not None:
             dht = h0.new_zeros(h0.shape)
-            dht[-1] = x
+            if pad_k or pad_v:
+                dht[-1, :, :K, :V] = x
+            else:
+                dht[-1] = x
         # Phase 2 (the backward's second phase): the recurrence again from the merged dht, then
         # the input gradients, on phase 1's preprocessing and in its buffers.
         dq, dk, dv, dg, dbeta, da_log, ddt_bias = _kda_backward(
@@ -378,6 +502,15 @@ class _KdaCpFunction(torch.autograd.Function):
             cp_outs=[dqk, b1[2], b1[3], b1[4], b1[5], b1[6]])[:7]
         if not ctx.gate:
             da_log = ddt_bias = None
+        if pad_k or pad_v:
+            if pad_k:
+                dq = dq[..., :K].contiguous()
+                dk = dk[..., :K].contiguous()
+                dg = dg[..., :K].contiguous()
+                if ddt_bias is not None:
+                    ddt_bias = ddt_bias[..., :K].reshape(ctx.dt_bias_shape).contiguous()
+            if pad_v:
+                dv = dv[..., :V].contiguous()
         return (dq, dk, dv, dg, dbeta, da_log, ddt_bias, None, None, None, None, None, None, None, None, None)
 
 

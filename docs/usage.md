@@ -66,7 +66,7 @@ o.sum().backward()                                      # 支持 autograd：q/k/
   - 传 `A_log`/`dt_bias` 时，g 是原始 gate，算子内部计算 `lower_bound·sigmoid(exp(A_log)·(g+dt_bias))`，用于 Kimi K3，`lower_bound` 取 [-5, 0)；
   - 不传时，g 是 FP32 的逐 token log 衰减（cuDNN-frontend PR #556 契约），要求 ≥ -5；`check_decay=True`（默认）会检查这一点。
 - `use_qk_l2norm_in_kernel=True`（默认）表示在算子内部对 q/k 做 l2 归一化，eps 为 1e-6。
-- 当前实现为手写 HIP 内核（`G2KdaForward`/`G2KdaBackward`），gfx936 与 gfx938 共用一套源码、运行时按架构分派（gfx938 另有专属优化路径）；只支持 K = V = 128，其他配置抛 `RuntimeError`（`FTRAIN_STATUS_UNSUPPORTED`）。确定性：只用固定顺序归约，不用原子操作。
+- 当前实现为手写 HIP 内核（`G2KdaForward`/`G2KdaBackward`），gfx936 与 gfx938 共用一套源码、运行时按架构分派（gfx938 另有专属优化路径）；原生内核支持 K = V = 128，PyTorch 接口（`kimi_delta_attention` / `chunk_kda`）对 `1 <= K, V <= 128` 做了零填充兼容（数学等价，`K = V = 128` 零开销直通），超过 128 抛 `RuntimeError`（`FTRAIN_STATUS_UNSUPPORTED`）。确定性：只用固定顺序归约，不用原子操作。
 - 精度：与 FP64 参考（`ft.kda_reference`）相比，相对 RMS 误差约 0.3–0.7%，判据为 o < 2e-2、dq/dk/dv < 4e-2、门控侧梯度 < 6e-2（与 PR #556 一致）。
 - 暂不支持初始状态和最终状态（训练从零状态开始，K3 不使用）。
 
@@ -102,7 +102,7 @@ KDA 的 HIP kernel（G2）已经编译在 flash-train 里（`libflash_train.so`�
 2. 把 Megatron 里的 `from fla.ops.kda import chunk_kda` 换成 `from flash_train.torch import chunk_kda`，参数不动；
 3. 照原来的命令启动训练，用打印或 profiler 确认 KDA 走的是 flash-train。
 
-**环境要求**：gfx936（BW1000）与 gfx938（BW1100 / BW1102 / BW1300）；K = V = 128（K3 满足）。**同一个 wheel 同时支持两种架构**：CMake 按 `gfx936;gfx938` 编成一个胖包，运行时按 `gcnArchName` 自动分派——gfx936 走 mk3 基线，gfx938 走其专属优化（`__gfx938__` / 运行时判断包起来）。调用方不需要区分卡型，也不需要装两个包。CP 的验证在 `megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-1009` 镜像（DTK 26.10、torch 2.11、Python 3.12）里做。
+**环境要求**：gfx936（BW1000）与 gfx938（BW1100 / BW1102 / BW1300）；PyTorch 接口支持 `1 <= K, V <= 128`（`K = V = 128` 走原生高性能路径，更小维度零填充兼容；`cp_context` 要求 `K == V`）。**同一个 wheel 同时支持两种架构**：CMake 按 `gfx936;gfx938` 编成一个胖包，运行时按 `gcnArchName` 自动分派——gfx936 走 mk3 基线，gfx938 走其专属优化（`__gfx938__` / 运行时判断包起来）。调用方不需要区分卡型，也不需要装两个包。CP 的验证在 `megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-1009` 镜像（DTK 26.10、torch 2.11、Python 3.12）里做。
 
 #### 输入形状：B / T / H 的含义
 
@@ -113,7 +113,7 @@ KDA 的 HIP kernel（G2）已经编译在 flash-train 里（`libflash_train.so`�
 | B | 张量的 batch 维 |
 | T | 每条样本的序列长度，不包含 B |
 | H | 本卡上的 KDA head 数，即总 head 数 / TP（K3 为 96/TP，TP8 时 H = 12） |
-| 128 | head_dim（K = V = 128） |
+| D | head_dim（`1 <= K, V <= 128`，默认/原生最优为 `K = V = 128`） |
 
 q / k / v / g 都是 `[B, T, H, 128]`，beta 是 `[B, T, H]`，A_log 是 `[H]`，dt_bias 是 `[H*128]`（或 `[H, 128]`），所以 B / T / H 确定后所有输入的形状都确定了。
 

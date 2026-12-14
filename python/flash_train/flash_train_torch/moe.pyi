@@ -44,9 +44,14 @@ def ag_group_gemm(
     lists each rank's token count, the same on every rank; omitted means an equal count on every rank.
 
     Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight or
-    a square activation. etp_group is the default process group when omitted. The calls on one ETP group share
-    a buffer on the device of input; capacity_m is its initial token capacity, taken from the first call when
-    omitted, and it grows when a call exceeds it.
+    a square activation. etp_group is the default process group when omitted and must use Gloo. The calls on one
+    ETP group share buffers on the device of input: a call uses the smallest one that holds it, otherwise a new
+    one is made for capacity_m tokens, or for the call's own size when omitted, and the buffers no rank uses any
+    more are released.
+
+    One thread at a time uses the buffers of an ETP group and device: a call that finds them in use fails at
+    once, before its first collective. A later call on another stream waits on the device for the work an earlier
+    call left running.
     """
     ...
 
@@ -73,8 +78,13 @@ def group_gemm_combine_rs(
     count on every rank.
 
     Every layout is derived from the shapes and must be given only where they are ambiguous, a square weight or
-    a square activation. etp_group is the default process group when omitted. The calls on one ETP group share
-    a buffer on the device of input; capacity_m is its initial token capacity, taken from the first call when
-    omitted, and it grows when a call exceeds it.
+    a square activation. etp_group is the default process group when omitted and must use Gloo. The calls on one
+    ETP group share buffers on the device of input: a call uses the smallest one that holds it, otherwise a new
+    one is made, for capacity_m tokens or else for the rank count times the largest token count of the group,
+    and the buffers no rank uses any more are released.
+
+    One thread at a time uses the buffers of an ETP group and device: a call that finds them in use fails at
+    once, before its first collective. A later call on another stream waits on the device for the work an earlier
+    call left running.
     """
     ...

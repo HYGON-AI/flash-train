@@ -5,4 +5,4 @@
 
 import torch
 
-from . import moe
+from . import dsa, moe

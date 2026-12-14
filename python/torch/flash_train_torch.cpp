@@ -5,9 +5,11 @@
 
 namespace py = pybind11;
 
+void bindDsa(py::module_& module);
 void bindMoE(py::module_& module);
 
 PYBIND11_MODULE(flash_train_torch, m) {
     m.doc() = "flash-train PyTorch bindings";
+    bindDsa(m);
     bindMoE(m);
 }

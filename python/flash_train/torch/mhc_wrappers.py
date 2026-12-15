@@ -52,7 +52,7 @@ class FusedSinkhorn(torch.autograd.Function):
         ctx, input_logits: Tensor, num_iterations: int, eps: float = 1e-6
     ) -> Tensor:
         output, m_init = _sinkhorn_fwd(
-            logits=input_logits, num_iterations=int(num_iterations), eps=float(eps)
+            logits=input_logits.contiguous(), num_iterations=int(num_iterations), eps=float(eps)
         )
         ctx.save_for_backward(m_init)
         ctx.num_iterations = int(num_iterations)

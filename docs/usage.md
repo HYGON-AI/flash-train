@@ -61,7 +61,7 @@ o.sum().backward()                                      # 支持 autograd：q/k/
 
 要点：
 
-- 布局为打包 THD：`q/k/v/o` 是 `[T, H, 128]` 的 BF16；`cu_seqlens`（int32 `[N+1]`）把 T 行切成互不相关的序列，每条序列从零状态开始，长度任意（不必是 64 的倍数，可以为 0）。省略时视为一条序列。
+- 布局为打包 THD：`q/k` 为 `[T, H, K]`、`v/o` 为 `[T, H, V]` 的 BF16（`1 <= K, V <= 128`，原生内核为 `K = V = 128`）；`cu_seqlens`（int32 `[N+1]`）把 T 行切成互不相关的序列，每条序列从零状态开始，长度任意（不必是 64 的倍数，可以为 0）。省略时视为一条序列。
 - 两种 gate 契约：
   - 传 `A_log`/`dt_bias` 时，g 是原始 gate，算子内部计算 `lower_bound·sigmoid(exp(A_log)·(g+dt_bias))`，用于 Kimi K3，`lower_bound` 取 [-5, 0)；
   - 不传时，g 是 FP32 的逐 token log 衰减（cuDNN-frontend PR #556 契约），要求 ≥ -5；`check_decay=True`（默认）会检查这一点。
@@ -92,7 +92,7 @@ o, _ = chunk_kda(q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias, lower_bound=-5.
 
 ### 在 Megatron 中使用 KDA（与 FLA 的 `chunk_kda` 对齐）
 
-`flash_train.torch.chunk_kda` 的签名与 FLA 的 `fla.ops.kda.chunk_kda` 相同，输入为 `[B, T, H, 128]`，返回 `(o, None)`。Megatron 侧只需要换 import，调用参数不变，**不需要设置任何 flash-train 的环境变量**。
+`flash_train.torch.chunk_kda` 的签名与 FLA 的 `fla.ops.kda.chunk_kda` 相同，输入为 `[B, T, H, D]`（`1 <= K, V <= 128`），返回 `(o, None)`。Megatron 侧只需要换 import，调用参数不变，**不需要设置任何 flash-train 的环境变量**。
 
 KDA 的 HIP kernel（G2）已经编译在 flash-train 里（`libflash_train.so`），**不需要另外安装 hip_kda**。
 
@@ -106,7 +106,7 @@ KDA 的 HIP kernel（G2）已经编译在 flash-train 里（`libflash_train.so`�
 
 #### 输入形状：B / T / H 的含义
 
-`[B, T, H, 128]` 沿用 FLA `chunk_kda` 的约定，和“T = 总 token 数”的常见写法不完全一样：
+`[B, T, H, D]` 沿用 FLA `chunk_kda` 的约定，和“T = 总 token 数”的常见写法不完全一样：
 
 | 记号 | 含义 |
 |---|---|
@@ -115,7 +115,7 @@ KDA 的 HIP kernel（G2）已经编译在 flash-train 里（`libflash_train.so`�
 | H | 本卡上的 KDA head 数，即总 head 数 / TP（K3 为 96/TP，TP8 时 H = 12） |
 | D | head_dim（`1 <= K, V <= 128`，默认/原生最优为 `K = V = 128`） |
 
-q / k / v / g 都是 `[B, T, H, 128]`，beta 是 `[B, T, H]`，A_log 是 `[H]`，dt_bias 是 `[H*128]`（或 `[H, 128]`），所以 B / T / H 确定后所有输入的形状都确定了。
+`q / k / g` 为 `[B, T, H, K]`，`v / o` 为 `[B, T, H, V]`，`beta` 为 `[B, T, H]`，`A_log` 为 `[H]`，`dt_bias` 为 `[H*K]`（或 `[H, K]`）；直接传入真实维度即可（无需调用方手动补零）。
 
 两种输入方式：
 

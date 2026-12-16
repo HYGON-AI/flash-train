@@ -35,7 +35,6 @@ namespace g2 {
 
 #ifndef G2_F32_MMAC32_DEFINED
 #define G2_F32_MMAC32_DEFINED
-typedef float f2 __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ f4 mmac32(f2 a, f2 b, f4 c) {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
     return __builtin_amdgcn_mmac_f32_16x16x8f32(a, b, c);
@@ -65,9 +64,13 @@ __device__ __forceinline__ void wave_lds_order() {
     __builtin_amdgcn_sched_barrier(0);
 }
 __device__ __forceinline__ v4bh pack4(f4 x) {
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_cvt_pk_bf16_f32)
+    return g2_bf_pack4(x);
+#else
     v4bh r;
     r[0] = bf_rne(x[0]); r[1] = bf_rne(x[1]); r[2] = bf_rne(x[2]); r[3] = bf_rne(x[3]);
     return r;
+#endif
 }
 __device__ __forceinline__ constexpr int pidx(int rb, int cb) { return rb * (rb - 1) / 2 + cb; }
 __device__ __forceinline__ float lo_bf(uint32_t w) { return bf2f((short)(w & 0xffffu)); }

@@ -60,6 +60,9 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
     auto iA = [](int t, int j) { return (size_t)t * kPadJ3 + j; };
 #endif
     const int cl = g2_row_len<VL>(p.clen, i);
+    if constexpr (VL) {
+        if (cl == 0) return;  // trailing slack chunk: no valid rows, no downstream consumer
+    }
     // varlen: ONE uniform branch per CTA -- full chunks run the unmasked body (M=1)
     g2_vl_dispatch<VL>(cl, [&](auto mode_) {
     constexpr int M = decltype(mode_)::value;
@@ -181,7 +184,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         // row-major Aqk (4 scalar loads per lane, L1-hot) with the causal zeroing --
         // FLA's upper-triangle garbage must not leak in.
         __syncthreads();
-        if (p.dVn != nullptr)
+        if (p.dVn != nullptr) {
         if (p.aNdo == nullptr) {   // kra P-34b: production route, no dead store in the loop
         #pragma unroll   // kra P-34: all loads in flight before the first wait
         for (int it_ = 0; it_ < 8; ++it_) {
@@ -224,6 +227,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             if (p.aNdo != nullptr)   // kra P-20: production route -- s4b reads do row-major
                 *reinterpret_cast<v4bh*>(p.aNdo + nblk3 + (size_t)(4 * (j & 15)
                     + 64 * ((vq & 15) >> 2) + 256 * (vq >> 4) + 2048 * (j >> 4))) = dv_;
+        }
         }
         }
         __syncthreads();
@@ -270,10 +274,14 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             }
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) {                       // C-form: vec store
+#if defined(__gfx938__)
+                *reinterpret_cast<v4bh*>(p.dVn + nblk + (size_t)(vt + 8 * wv) * 256 + l * 4) = g2_bf_pack4(acc[vt]);
+#else
                 v4bh x;
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) x[e] = bf_rne(acc[vt][e]);
                 *reinterpret_cast<v4bh*>(p.dVn + nblk + (size_t)(vt + 8 * wv) * 256 + l * 4) = x;
+#endif
             }
         }
     });

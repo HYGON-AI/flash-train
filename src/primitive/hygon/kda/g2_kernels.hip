@@ -74,6 +74,7 @@ __global__ void __launch_bounds__(128)
     kda_to_gn_kernel(const float* __restrict__ g, const int* __restrict__ ctok, const int* __restrict__ clen, int H,
                      int NT, float* __restrict__ gn) {
     const int i = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    if (clen && clen[i] == 0) return;
     const long row = ctok ? (long)ctok[i] + clen[i] - 1 : (long)i * 64 + 63;
     const int a = d >> 4, b = (d >> 2) & 3, c = d & 3;
     gn[(((size_t)h * NT + i) * 8 + a) * 16 + c * 4 + b] = g[((size_t)row * H + h) * 128 + d];
@@ -86,6 +87,7 @@ __global__ void __launch_bounds__(128)
     kda_gn_all_kernel(const float* __restrict__ g, const int* __restrict__ ctok, const int* __restrict__ clen, int H,
                       int NT, float* __restrict__ raw, float* __restrict__ gn, float* __restrict__ gnat, int kp) {
     const int i = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    if (clen && clen[i] == 0) return;
     const long row = ctok ? (long)ctok[i] + clen[i] - 1 : (long)i * 64 + 63;
     const int a = d >> 4, b = (d >> 2) & 3, c = d & 3;
     const size_t o = (((size_t)h * NT + i) * 8 + a) * 16 + c * 4 + b;

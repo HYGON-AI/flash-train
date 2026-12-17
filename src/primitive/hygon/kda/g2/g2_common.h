@@ -205,6 +205,24 @@ __device__ __forceinline__ float msum(float x) {        // sum over the 16 lanes
     x += __shfl_xor(x, 1, 64); x += __shfl_xor(x, 2, 64); x += __shfl_xor(x, 4, 64); x += __shfl_xor(x, 8, 64);
     return x;
 }
+#if defined(__gfx938__)
+// Fast 32-lane xor-tree reduction (off = 1, 2, 4, 8, 16) via DPP + ds_swizzle BitMode (bit15=0);
+// used on non-LDS-saturated kernels (bwd_tail) where eliminating ds_bpermute saves VGPRs and ALU.
+__device__ __forceinline__ float g2_sum32_dpp(float x) {
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xB1, 0xf, 0xf, true));
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4E, 0xf, 0xf, true));
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x101F));
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x201F));
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
+    return x;
+}
+// Broadcast lane (16*q + j) to all 16 lanes in each 16-lane group via ds_swizzle BitMode (bit15=0):
+// and=0x10 (keep bit 4), or=j, xor=0 -> (j << 5) | 0x10; zero ds_bpermute_b32.
+template <int J>
+__device__ __forceinline__ float g2_bcast_m(float x) {
+    return __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), (J << 5) | 0x10));
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // The ONE native-layout addressing authority (REVIEW_S3-12 §1).  Three rounds
@@ -273,10 +291,13 @@ __device__ __forceinline__ T* g2_glb(T* x) {
 // independent.  0 = chunk-fastest (blockIdx.x = chunk); 1 = head-fastest; 2 = diagonal (i = (L/H + hh) % NT);
 // 3 = M adjacent heads per chunk (M | H).
 __device__ __forceinline__ void g2_cta_order(int order, int m, int H, int NT, int& i, int& hh) {
+    if (order == 0) { i = (int)blockIdx.x; hh = (int)blockIdx.y; return; }
     const int L = blockIdx.y * gridDim.x + blockIdx.x;
-    if (order == 0) { i = blockIdx.x; hh = blockIdx.y; }
-    else if (order == 3) { const int r = L / m; hh = (r / NT) * m + L % m; i = r % NT; }
-    else { hh = L % H; i = order == 1 ? L / H : (L / H + hh) % NT; }
+    if (order == 3) {
+        const int r = L / m; hh = (r / NT) * m + L % m; i = r % NT;
+    } else {
+        hh = L % H; i = order == 1 ? L / H : (L / H + hh) % NT;
+    }
 }
 
 __device__ __forceinline__ size_t g2_nat_blk(int i, int hh, int H, int NT,

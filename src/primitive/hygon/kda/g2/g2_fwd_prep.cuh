@@ -579,8 +579,14 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             }
             const size_t qb0 = nblk + (size_t)(2048 * rb + 256 * (cbase >> 4) + 4 * m
                                + 128 * ((cbase >> 3) & 1));
+#if defined(__gfx938__)
+            // Non-temporal QgA/Kn stores avoid evicting R and Kb from L2 before prep_b (unread by prep_b).
+            st8_nt(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk)), qg[0]);
+            st8_nt(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64)), qg[1]);
+#else
             *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk))) = qg[0];        // nblk % 512 == 0
             *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64))) = qg[1];
+#endif
 #if defined(__gfx938__)
             __builtin_amdgcn_sched_barrier(0);
 #endif
@@ -597,7 +603,11 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 const int dim = 16 * (U >> 8) + (U & 15), tok = 16 * ((U >> 6) & 3) + 4 * ((U >> 4) & 3);
                 h[s] = *reinterpret_cast<const v4bh*>(T2 + t2i(dim, tok, half));
             }
+#if defined(__gfx938__)
+            st16x2_nt(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);   // kra P-61e
+#else
             st16x2(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);   // kra P-61e
+#endif
         }
         lds_barrier();
         }   // half
@@ -730,6 +740,35 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
 #define KDA_P938B2 1
 #endif
 
+#if defined(__gfx938__)
+template <int J>
+__device__ __forceinline__ void prep_b_tri_step(f4& row, const f4& raw, int m) {
+    // ds_swizzle BitMode broadcast (zero ds_bpermute) + packed v_pk_fma_f32; for J<=3, e>=J has col 4*q4+e >= J (0)
+    const float aj = __shfl(raw[J & 3], 16 * (J >> 2) + m, 64);
+    const f2 aj2 = {aj, aj};
+    if constexpr (J == 1) {
+        const float rj0 = g2_bcast_m<1>(row[0]);
+        if (m > 1) row[0] = fmaf(aj, rj0, row[0]);
+    } else if constexpr (J == 2) {
+        const f2 rj01 = {g2_bcast_m<2>(row[0]), g2_bcast_m<2>(row[1])};
+        const f2 n01 = __builtin_elementwise_fma(aj2, rj01, f2{row[0], row[1]});
+        if (m > 2) { row[0] = n01.x; row[1] = n01.y; }
+    } else if constexpr (J == 3) {
+        const f2 rj01 = {g2_bcast_m<3>(row[0]), g2_bcast_m<3>(row[1])};
+        const float rj2 = g2_bcast_m<3>(row[2]);
+        const f2 n01 = __builtin_elementwise_fma(aj2, rj01, f2{row[0], row[1]});
+        const float n2 = fmaf(aj, rj2, row[2]);
+        if (m > 3) { row[0] = n01.x; row[1] = n01.y; row[2] = n2; }
+    } else {
+        const f2 rj01 = {g2_bcast_m<J>(row[0]), g2_bcast_m<J>(row[1])};
+        const f2 rj23 = {g2_bcast_m<J>(row[2]), g2_bcast_m<J>(row[3])};
+        const f2 n01 = __builtin_elementwise_fma(aj2, rj01, f2{row[0], row[1]});
+        const f2 n23 = __builtin_elementwise_fma(aj2, rj23, f2{row[2], row[3]});
+        if (m > J) { row[0] = n01.x; row[1] = n01.y; row[2] = n23.x; row[3] = n23.y; }
+    }
+}
+#endif
+
 // fis::s_post verbatim except the T2 pass-0 operand: Kb (already bf16(kn * beta * 2^g)).
 template <int I, int M>
 __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const float* Rg,
@@ -848,6 +887,15 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
         for (int e = 0; e < 4; ++e) raw[e] = (4 * q4 + e < m) ? -Ld[e] * bm : 0.f;
         f4 row = raw;
         // j = 0: row 0 of raw is identically 0 (4*q4+e < 0 is false); j = 15: m > 15 is always false.
+#if defined(__gfx938__)
+        prep_b_tri_step<1>(row, raw, m);  prep_b_tri_step<2>(row, raw, m);
+        prep_b_tri_step<3>(row, raw, m);  prep_b_tri_step<4>(row, raw, m);
+        prep_b_tri_step<5>(row, raw, m);  prep_b_tri_step<6>(row, raw, m);
+        prep_b_tri_step<7>(row, raw, m);  prep_b_tri_step<8>(row, raw, m);
+        prep_b_tri_step<9>(row, raw, m);  prep_b_tri_step<10>(row, raw, m);
+        prep_b_tri_step<11>(row, raw, m); prep_b_tri_step<12>(row, raw, m);
+        prep_b_tri_step<13>(row, raw, m); prep_b_tri_step<14>(row, raw, m);
+#else
         #pragma unroll
         for (int j = 1; j < 15; ++j) {
             f4 rj;
@@ -857,6 +905,7 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
             #pragma unroll
             for (int e = 0; e < 4; ++e) row[e] = (m > j) ? fmaf(aj, rj[e], row[e]) : row[e];
         }
+#endif
         #pragma unroll
         for (int e = 0; e < 4; ++e) if (4 * q4 + e == m) row[e] += 1.f;
         Ai[I] = row;
@@ -948,19 +997,26 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
     for (int pass = 0; pass < 2; ++pass) {
 #if defined(__gfx938__)
         if (pass == 1 && p.stop == 4) return;
+        v4bh x0a[4], x1a[4];
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const uint32_t o32 = row_off_p + 32u * (uint32_t)it;
+            if (rok_p) {
+                ld16x2(reinterpret_cast<const bf16*>(pb_at(pass == 0 ? p.Kb + cta_k : p.v + cta_k, o32)),
+                       x0a[it], x1a[it]);
+            } else {
+                x0a[it] = v4bh{0, 0, 0, 0}; x1a[it] = v4bh{0, 0, 0, 0};
+            }
+        }
         #pragma unroll
         for (int it = 0; it < 4; ++it) {
             const int cq = 8 * (tid_p & 3) + 32 * it;
-            const uint32_t o32 = row_off_p + 32u * (uint32_t)it;
-            v4bh x0 = v4bh{0, 0, 0, 0}, x1 = v4bh{0, 0, 0, 0};
             if (pass == 0) {
-                if (rok_p) ld16x2(reinterpret_cast<const bf16*>(pb_at(p.Kb + cta_k, o32)), x0, x1);
                 #pragma unroll
                 for (int d = 0; d < 8; ++d)
-                    T2[prepb_t2i(cq + d, row_p)] = d < 4 ? x0[d & 3] : x1[d & 3];
+                    T2[prepb_t2i(cq + d, row_p)] = d < 4 ? x0a[it][d & 3] : x1a[it][d & 3];
             } else {
-                if (rok_p) ld16x2(reinterpret_cast<const bf16*>(pb_at(p.v + cta_k, o32)), x0, x1);
-                const u2x u0 = __builtin_bit_cast(u2x, x0), u1 = __builtin_bit_cast(u2x, x1);
+                const u2x u0 = __builtin_bit_cast(u2x, x0a[it]), u1 = __builtin_bit_cast(u2x, x1a[it]);
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
                     const uint32_t src_w = kt < 2 ? u0[kt] : u1[kt - 2];

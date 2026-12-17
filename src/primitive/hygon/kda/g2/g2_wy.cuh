@@ -1281,7 +1281,14 @@ __device__ __forceinline__ void s4b_tail(const WyS4BParams& p, S4BSmem& sm, cons
     // kra P-88: head-fastest grid when launched as dim3(H, NT).  kra P-96: the launcher says so explicitly --
     // inferring it from gridDim fell back to chunk-fastest whenever H == NT (e.g. T 4096 / H 64).
     const bool hf_ = p.hf != 0;
+#if defined(__gfx938__)
+    // gfx938: non-trivial SGPR chunk-index select (hf == 2 dev switch) keeps k_/q_/dq_bf/dk_bf as CTA-uniform
+    // SGPR loop-induction pointers (s_add_u32 += 32, 241 vs 249 VGPR, -40 v_add_co/v_addc_co -> -28..178 us).
+    const int i = hf_ ? (p.hf == 2 ? p.NT - 1 - (int)blockIdx.y : (int)blockIdx.y) : (int)blockIdx.x;
+    const int hh = hf_ ? (int)blockIdx.x : (int)blockIdx.y, H = p.H;
+#else
     const int i = hf_ ? (int)blockIdx.y : (int)blockIdx.x, hh = hf_ ? (int)blockIdx.x : (int)blockIdx.y, H = p.H;
+#endif
     const int R = H * kD, RA = H * kBT;
     const size_t cb = g2_rm_tok(tok0, hh, H, kD), cbA = g2_rm_tok(tok0, hh, H, kBT);
     const size_t cbAp = g2_rm_tok((long)i * kBT, hh, H, kBT);   // dA handoff (chunk-padded)
@@ -1619,7 +1626,12 @@ p3_wy_s4b_kernel(WyS4BParams p) {
     // kra P-88: head-fastest grid when launched as dim3(H, NT).  kra P-96: the launcher says so explicitly --
     // inferring it from gridDim fell back to chunk-fastest whenever H == NT (e.g. T 4096 / H 64).
     const bool hf_ = p.hf != 0;
+#if defined(__gfx938__)
+    const int i = hf_ ? (p.hf == 2 ? p.NT - 1 - (int)blockIdx.y : (int)blockIdx.y) : (int)blockIdx.x;
+    const int hh = hf_ ? (int)blockIdx.x : (int)blockIdx.y, H = p.H;
+#else
     const int i = hf_ ? (int)blockIdx.y : (int)blockIdx.x, hh = hf_ ? (int)blockIdx.x : (int)blockIdx.y, H = p.H;
+#endif
     const int tr = 16 * r + m;
     const long tok0 = g2_row_tok<VL>(p.ctok, i);
         const int cl = g2_row_len<VL>(p.clen, i);
@@ -1718,7 +1730,7 @@ extern "C" int g2_wy_s4_split_r2(const void* q_kgb, const void* k, const void* v
                        (float*)dq, (float*)dk, (float*)dg, (float*)db, scale, T, H, NT,
                        ctok, clen, (const bf16*)do_row, (const bf16*)vnc};
         const dim3 s4grd = g2::g2_env_long("KDA_G2_S4_HF", 1) ? dim3(H, NT) : dim3(NT, H);   // kra P-88 (default on)
-        pb.hf = g2::g2_env_long("KDA_G2_S4_HF", 1) != 0;   // kra P-96
+        pb.hf = g2::g2_env_long("KDA_G2_S4_HF", 1) ? (g2::g2_env_long("KDA_G2_S4B_REV", 0) ? 2 : 1) : 0;   // kra P-96
         pb.dq_bf = (short*)dq_bf; pb.dk_bf = (short*)dk_bf;
         pb.vna = vna;
         const bool fast938 = g2::g2_cur_gfx938() && do_ == nullptr && v_new == nullptr && vna != 0;

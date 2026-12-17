@@ -327,8 +327,17 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                 float s = 0.f;
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) s += sDA[j * 64 + tid];
+#if defined(__gfx938__)
+                s += __shfl_xor(s, 32, 64);
+                s += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x401F));
+                s += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x201F));
+                s += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x101F));
+                s += __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(__float_as_int(s), 0x4E, 0xf, 0xf, true));
+                s += __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(__float_as_int(s), 0xB1, 0xf, 0xf, true));
+#else
                 #pragma unroll
                 for (int off = 32; off > 0; off >>= 1) s += __shfl_xor(s, off, 64);   // a + b == b + a: lanes agree
+#endif
                 if (tid == 0) p.dA_part[(size_t)hh * p.NT + i] = s;
             }
 #else
@@ -463,9 +472,8 @@ __global__ void __launch_bounds__(256) g2_bwd_tail_kernel(TailParams p) {
                             p1 = q1.x + q1.y;
                         }
                         float dot = p0 + p1;               // baseline step off=1 in-lane!
-                        #pragma unroll
-                        for (int off = 1; off < 32; off <<= 1)
-                            dot += __shfl_xor(dot, off, 64);  // 32-lane sub-wave tree (bit-identical to 64-lane)
+                        // 32-lane sub-wave tree (off = 1, 2, 4, 8, 16): zero ds_bpermute_b32 (DPP + ds_swizzle, bit-identical)
+                        dot = g2_sum32_dpp(dot);
                         f4 dx;
                         {
                             #pragma clang fp contract(off)

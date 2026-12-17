@@ -936,12 +936,12 @@ extern "C" int g2_dhu_v8b(const void* KgA, const void* Qg, const void* Wb, const
     if (const char* e = g2::g2_getenv("KDA_G2_R1A_DHU")) dhu4 = atoi(e);
     // kra P-24: at deep saturation cap dhu at 1 CTA/CU (33 KB LDS per CTA): the operands shared
     // by a head's 4 V-slab CTAs then stay in L2.
-    // kra P-938dt: gfx938 re-sweep (H = 64, 256 CTAs): off 1.13x at NT = 16, 1.01x at 32, 0.97x at 64, 0.83-0.93x at
-    // 128-512 -- short chains have too few steps for the L2 sharing to pay; check average chunks per segment (not total
-    // NT) so packed varlen SFT short segments (nseg=8..24, avg ~8-16 chunks) are not throttled to 1 CTA/CU.
+    // kra P-938dt2: with st8_nt on HbN (bypassing L2) and 100-VGPR dhu_v8b, throttling to 1 CTA/CU (33 KB LDS)
+    // hurts every dense H>=48 grid on gfx938 (4K/64 -82us, 8K/64 -170us, 16K/64 -212us, 16K/48 -172us).
+    // Keep dthrottle on gfx936; default off on gfx938 (overridable via KDA_G2_DHU_THROTTLE_MIN_NT).
     const long avg_nt = (T / kBT) / (nseg > 0 ? nseg : 1);
     const bool dthrottle = ctas >= g2_env_long("KDA_G2_DHU_THROTTLE_MIN_CTAS", 192) &&
-                           (!g2_cur_gfx938() || avg_nt >= g2_env_long("KDA_G2_DHU_THROTTLE_MIN_NT", 64));
+                           (!g2_cur_gfx938() || avg_nt >= g2_env_long("KDA_G2_DHU_THROTTLE_MIN_NT", 1 << 30));
     auto dyn = [&](auto kern) -> size_t { return dthrottle ? g2_lds_topup(kern, 33 * 1024) : 0; };
     // kra P-22d: linear aN(dv2) emit only in the latency-bound regime (few CTAs); at deep saturation
     // the scattered stores pace the loads (R21).  KDA_G2_DHU_LIN=0/1 forces it.

@@ -71,6 +71,22 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
         const size_t nblk = (size_t)(hh * p.NT + i) * 8192;       // Vn / dVn native
         const size_t nblk3 = g2_nat_blk(i, hh, p.H, p.NT, true, 8192);   // aN_do's (i*H+hh)
 #if defined(__gfx938__)
+        // gfx938: CTA-uniform SGPR bases + 32-bit byte offsets (saddr global ops, kills ~218 64-bit address ops)
+        auto dat = [](auto* base, uint32_t e) {
+            using E = std::remove_pointer_t<decltype(base)>;
+            return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base)
+                                        + e * (uint32_t)sizeof(E));
+        };
+        const short* const do_b = p.do_ + vbase;
+        const size_t abase = g2_rm_tok(t0, hh, p.H, kBT);
+        const short* const a_b = p.A + abase;
+        float* const da_b = p.dA + abase;
+        const short* const vn_b = p.Vn + nblk;
+        short* const vna_b = p.VnA ? p.VnA + nblk : nullptr;
+        short* const dot_b = p.dOT + nblk;
+        short* const dvn_b = p.dVn + nblk;
+        const uint32_t rs_v32 = (uint32_t)p.H * kV;
+        const uint32_t rs_a32 = (uint32_t)p.H * kBT;
         // kra P-938d: every global operand of both passes issued up front (pass 1's do rows, pass 2's do tile and A^T
         // gathers): their latency hid nowhere before (SQTT: vmcnt waits 32% of dav).  Same loads, same values.
         v4bh dfa[8], dva[8], afa[4];
@@ -79,13 +95,13 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             const bool dok = g2_row_ok<M>(rdo, cl);
             #pragma unroll
             for (int vs = 0; vs < 8; ++vs)
-                dfa[vs] = dok ? *reinterpret_cast<const v4bh*>(p.do_ + g2_rm_tok(t0 + rdo, hh, p.H, kV) + 16 * vs + (l >> 4) * 4)
+                dfa[vs] = dok ? *reinterpret_cast<const v4bh*>(dat(do_b, (uint32_t)rdo * rs_v32 + (uint32_t)(16 * vs + (l >> 4) * 4)))
                               : v4bh{0, 0, 0, 0};
             #pragma unroll
             for (int it_ = 0; it_ < 8; ++it_) {
                 const int t = tid + 256 * it_;
                 const int j = t >> 5, vq = (t & 31) << 2;
-                dva[it_] = g2_row_ok<M>(j, cl) ? *reinterpret_cast<const v4bh*>(p.do_ + vbase + (size_t)j * rstride + vq)
+                dva[it_] = g2_row_ok<M>(j, cl) ? *reinterpret_cast<const v4bh*>(dat(do_b, (uint32_t)j * rs_v32 + (uint32_t)vq))
                                                : v4bh{0, 0, 0, 0};
             }
             const int tp = 16 * wv + (l & 15);
@@ -95,7 +111,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
                 for (int e = 0; e < 4; ++e) {
                     const int t = 16 * js + 4 * (l >> 4) + e;
                     afa[js][e] = (t >= tp && g2_row_ok<M>(t, cl)) ?
-                        *reinterpret_cast<const short*>(p.A + g2_rm_tok(t0 + t, hh, p.H, kBT) + tp) : 0;
+                        *dat(a_b, (uint32_t)t * rs_a32 + (uint32_t)tp) : 0;
                 }
         }
 #endif
@@ -106,7 +122,25 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
 
         // ---- pass 1: dA = do @ vT, reduction over v (8 tiles), 4 j-tile outputs
         // (dA == nullptr skips the pass -- bisection hook, bindings never pass null)
-        if (p.dA != nullptr)
+        if (p.dA != nullptr) {
+#if defined(__gfx938__)
+        v4bh vqa[8];
+        #pragma unroll
+        for (int it_ = 0; it_ < 8; ++it_) {
+            const int t = tid + 256 * it_;
+            const int sb = t >> 6, c = t & 63;
+            vqa[it_] = *reinterpret_cast<const v4bh*>(dat(vn_b, (uint32_t)(sb * 256 + c * 4)));
+        }
+        #pragma unroll
+        for (int it_ = 0; it_ < 8; ++it_) {
+            const int t = tid + 256 * it_;
+            const int sb = t >> 6, c = t & 63;
+            const int d0 = sb >> 3, d1 = sb & 7, m = c & 15, q = c >> 4;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e)
+                slab[i1(16 * d0 + m, 16 * d1 + q + 4 * e)] = vqa[it_][e];
+        }
+#else
         #pragma unroll   // kra P-34: all loads in flight before the first wait
         for (int it_ = 0; it_ < 8; ++it_) {
             const int t = tid + 256 * it_;
@@ -116,6 +150,8 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             #pragma unroll
             for (int e = 0; e < 4; ++e)
                 slab[i1(16 * d0 + m, 16 * d1 + q + 4 * e)] = vq[e];
+        }
+#endif
         }
         __syncthreads();
         // kra P-938va: the staged [j][v] tile IS v_new's A form: fragment (row tile a, column tile vt) of lane (q, m) =
@@ -129,8 +165,13 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             const int t = tid + 256 * it_;
             const int g = t >> 6, c = t & 63, a = g >> 2, vt = 2 * (g & 3);
             const int r = 16 * a + (c & 15), cc = 4 * (c >> 4);
+#if defined(__gfx938__)
+            st16x2(dat(vna_b, (uint32_t)(g * 512 + c * 8)), *reinterpret_cast<const v4bh*>(slab + i1(r, 16 * vt + cc)),
+                   *reinterpret_cast<const v4bh*>(slab + i1(r, 16 * vt + 16 + cc)));
+#else
             st16x2(p.VnA + nblk + (size_t)g * 512 + c * 8, *reinterpret_cast<const v4bh*>(slab + i1(r, 16 * vt + cc)),
                    *reinterpret_cast<const v4bh*>(slab + i1(r, 16 * vt + 16 + cc)));
+#endif
         }
         if (p.dA != nullptr)
         {
@@ -174,8 +215,13 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             for (int it = 0; it < 4; ++it) {                      // 64 rows x 16 quads
                 const int c = tid + 256 * it, t = c >> 4, j = (c & 15) * 4;
                 if (!g2_row_ok<M>(t, cl)) continue;
+#if defined(__gfx938__)
+                *reinterpret_cast<f4*>(dat(da_b, (uint32_t)t * rs_a32 + (uint32_t)j)) =
+                    *reinterpret_cast<const f4*>(dAs + iA(t, j));
+#else
                 *reinterpret_cast<f4*>(p.dA + g2_rm_tok(t0 + t, hh, p.H, kBT) + j) =
                     *reinterpret_cast<const f4*>(dAs + iA(t, j));
+#endif
             }
         }
 
@@ -242,7 +288,11 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             const int v0 = ((x >> 2) & 15) + 16 * (x >> 10);
             const v4bh lo = *reinterpret_cast<const v4bh*>(slab + i2(v0, j0));
             const v4bh hi = *reinterpret_cast<const v4bh*>(slab + i2(v0 + 1, j0));
+#if defined(__gfx938__)
+            st16x2(dat(dot_b, (uint32_t)x), lo, hi);
+#else
             st16x2(p.dOT + nblk + x, lo, hi);
+#endif
         }
         if (p.dVn != nullptr)
         {
@@ -275,7 +325,7 @@ __global__ void __launch_bounds__(256) g2_dav_kernel(DavParams p_) {
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) {                       // C-form: vec store
 #if defined(__gfx938__)
-                *reinterpret_cast<v4bh*>(p.dVn + nblk + (size_t)(vt + 8 * wv) * 256 + l * 4) = g2_bf_pack4(acc[vt]);
+                *reinterpret_cast<v4bh*>(dat(dvn_b, (uint32_t)((vt + 8 * wv) * 256 + l * 4))) = g2_bf_pack4(acc[vt]);
 #else
                 v4bh x;
                 #pragma unroll

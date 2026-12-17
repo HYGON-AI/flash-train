@@ -1,6 +1,7 @@
 build/
 build-wheel/
 .cache/
+.ruff_cache/
 CMakeFiles/
 local/
 build-local

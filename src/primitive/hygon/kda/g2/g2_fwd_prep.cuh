@@ -256,7 +256,7 @@ __device__ __forceinline__ int prepb_t2i(int dim, int tok) {
 // L2N = false (kra P-94): q / k arrive already normalized (Megatron-LM-k3 runs FLA's l2norm before
 // the call, use_qk_l2norm_in_kernel=False): qn = q, kn = k bit for bit, so skipping the l2norm block
 // leaves every output equal to the X1 chain's (gate -> fwd_intra2_split -> to_gn) on the raw q / k.
-template <int GATE, bool VL, bool L2N = true>
+template <int GATE, bool VL, bool L2N = true, bool NT_QK = true>
 __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     using namespace fi2;
     // One 21 KB arena (3 CTAs/CU), phases alias it (floats):
@@ -580,9 +580,15 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             const size_t qb0 = nblk + (size_t)(2048 * rb + 256 * (cbase >> 4) + 4 * m
                                + 128 * ((cbase >> 3) & 1));
 #if defined(__gfx938__)
-            // Non-temporal QgA/Kn stores avoid evicting R and Kb from L2 before prep_b (unread by prep_b).
-            st8_nt(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk)), qg[0]);
-            st8_nt(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64)), qg[1]);
+            // Non-temporal QgA/Kn stores when H*NT exceeds L2 capacity (avoids evicting R/Kb before prep_b);
+            // compile-time NT_QK prevents SimplifyCFG from tail-merging and dropping !nontemporal metadata.
+            if constexpr (NT_QK) {
+                st8_nt(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk)), qg[0]);
+                st8_nt(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64)), qg[1]);
+            } else {
+                *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk))) = qg[0];
+                *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64))) = qg[1];
+            }
 #else
             *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk))) = qg[0];        // nblk % 512 == 0
             *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64))) = qg[1];
@@ -604,7 +610,10 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 h[s] = *reinterpret_cast<const v4bh*>(T2 + t2i(dim, tok, half));
             }
 #if defined(__gfx938__)
-            st16x2_nt(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);   // kra P-61e
+            if constexpr (NT_QK)
+                st16x2_nt(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);   // kra P-61e
+            else
+                st16x2(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);
 #else
             st16x2(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);   // kra P-61e
 #endif
@@ -1137,8 +1146,14 @@ extern "C" int g2_fwd_prep_l2n(const void* q, const void* k, const void* v, cons
     pa.order = (int)g2::g2_env_long("KDA_G2_PREPA_ORDER", o938 && H % 64 == 0 ? 2 : 0);
     pa.order_m = (int)g2::g2_env_long("KDA_G2_PREPA_ORDER_M", 4);
     if (pa.order == 3 && (pa.order_m < 1 || H % pa.order_m)) pa.order = 0;
+    // QgA + Kn = 32 KB * H * NT; bypass L2 only when >= 64 MB (2048 blocks) so small grids stay L2-warm for fwd_h.
+    const long nt_min = g2::g2_env_long("KDA_G2_PREPA_NT_MIN_BLKS", 2048);
+    const bool nt_qk = !o938 || ((long)H * NT >= nt_min);
     const dim3 grid(NT, H), blk(256);
-#define G2_PREP_A(GT, VLT, L2) hipLaunchKernelGGL((g2::r4::g2_fwd_prep_a_kernel<GT, VLT, L2>), grid, blk, 0, s, pa)
+#define G2_PREP_A(GT, VLT, L2) do { \
+    if (nt_qk) hipLaunchKernelGGL((g2::r4::g2_fwd_prep_a_kernel<GT, VLT, L2, true>), grid, blk, 0, s, pa); \
+    else       hipLaunchKernelGGL((g2::r4::g2_fwd_prep_a_kernel<GT, VLT, L2, false>), grid, blk, 0, s, pa); \
+} while (0)
     if (l2n) {
         if (gate) { if (ctok) G2_PREP_A(1, true, true); else G2_PREP_A(1, false, true); }
         else      { if (ctok) G2_PREP_A(0, true, true); else G2_PREP_A(0, false, true); }

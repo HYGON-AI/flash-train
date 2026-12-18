@@ -467,43 +467,160 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
     };
 
 #if defined(__gfx938__)
-    // gfx938 Wave 3b: guard i + 1 < c1 against dead last-chunk reloads, fuse GEMM-3 vB reads,
-    // and enable i == c0 zero-state skip when !ST && !KP (KP uses 164 VGPR -> keeping !KP avoids
-    // crossing the 168-VGPR 4-CTA/CU cliff on H=16 dense!).
+    // gfx938: peel zero-state chunk c0 when !ST && !KP, then keep the steady-state recurrence loop
+    // 100% branch-free (no runtime-optional VMEM ops inside the loop, preserving kra P-9 waitcnt pipelining!).
     constexpr bool DO_Z0 = !ST && !KP;
-    if constexpr (!DO_Z0) {
-        loadW(c0); loadG(c0, kb0, gl0); loadG(c0, kb1, gl1);
-        write_h(kb0, ht0, c0); write_h(kb1, ht1, c0);
-        if constexpr (PF) { loadQg(c0); loadAq(c0); }
-    } else {
-        if constexpr (PF) { loadAq(c0); }
-    }
-    loadU(c0, 0, uf0); loadU(c0, 1, uf1);
-    loadK(c0, kb0, kf0); loadK(c0, kb1, kf1);
-    for (int i = c0; i < c1; ++i) {
-        const long otok = g2_row_tok<VL>(p.ctok, i);
-        const int olen = g2_row_len<VL>(p.clen, i);
-        const bool has_nxt = (i + 1 < c1);
-        const int nxt = i + 1;
-        const bool z0 = DO_Z0 && (i == c0);
-        if (!z0) lds_barrier();
-        if (!PF && (hasO || hasOb)) {
-            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-            if (!z0) loadQg(i);
-            loadAq(i);
-            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+    int i_start = c0;
+    if constexpr (DO_Z0) {
+        const long otok = g2_row_tok<VL>(p.ctok, c0);
+        const int olen = g2_row_len<VL>(p.clen, c0);
+        const bool has_more = (c0 + 1 < c1);
+        loadU(c0, 0, uf0); loadU(c0, 1, uf1);
+        loadK(c0, kb0, kf0); loadK(c0, kb1, kf1);
+        if (hasO || hasOb) loadAq(c0);
+        if (has_more) {
+            loadW(c0 + 1);
+            loadG(c0 + 1, kb0, gl0); loadG(c0 + 1, kb1, gl1);
         }
-        if (z0) {
-            if (hasBN) {
-                bf16* hbn_i = p.HbN + ((size_t)i * p.H + bh) * 16384;
-                const v4bh z4 = v4bh{0, 0, 0, 0};
+        if (hasBN) {
+            bf16* hbn_i = p.HbN + ((size_t)c0 * p.H + bh) * 16384;
+            const v4bh z4 = v4bh{0, 0, 0, 0};
+            #pragma unroll
+            for (int vt = 0; vt < 2; ++vt) {
+                *reinterpret_cast<v4bh*>(fga(hbn_i, (uint32_t)((kb0 * 8 + (2 * vs + vt)) * 256 + l * 4))) = z4;
+                *reinterpret_cast<v4bh*>(fga(hbn_i, (uint32_t)((kb1 * 8 + (2 * vs + vt)) * 256 + l * 4))) = z4;
+            }
+        }
+        {
+            const u2x u0u = __builtin_bit_cast(u2x, uf0), u1u = __builtin_bit_cast(u2x, uf1);
+            const u2x x0u{g2_bf_rne2(g2_pk_sub(g2_bf2f2(u0u[0]), f2{0.f, 0.f})),
+                          g2_bf_rne2(g2_pk_sub(g2_bf2f2(u0u[1]), f2{0.f, 0.f}))};
+            const u2x x1u{g2_bf_rne2(g2_pk_sub(g2_bf2f2(u1u[0]), f2{0.f, 0.f})),
+                          g2_bf_rne2(g2_pk_sub(g2_bf2f2(u1u[1]), f2{0.f, 0.f}))};
+            const v4bh x0 = __builtin_bit_cast(v4bh, x0u), x1 = __builtin_bit_cast(v4bh, x1u);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int vc = VP ? 4 * q4 + e : c_col(l, e);
+                reinterpret_cast<short*>(vB)[(16 * 0 + vc) * kPadT + 16 * r1 + m] = x0[e];
+                reinterpret_cast<short*>(vB)[(16 * 1 + vc) * kPadT + 16 * r1 + m] = x1[e];
+            }
+            if constexpr (!VP) {
+                if (hasVn) {
+                    *reinterpret_cast<v4bh*>(p.Vn + (((chunk + c0) * 4 + r1) * 8 + 2 * vs + 0) * 256 + l * 4) = x0;
+                    *reinterpret_cast<v4bh*>(p.Vn + (((chunk + c0) * 4 + r1) * 8 + 2 * vs + 1) * 256 + l * 4) = x1;
+                }
+                if (hasAN)
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        reinterpret_cast<short*>(p.ANv)[((size_t)c0 * p.H + bh) * 8192 + (8 * r1 + 2 * vs + 0) * 256
+                               + (l >> 4) + 4 * (l & 15) + 64 * e] = x0[e];
+                        reinterpret_cast<short*>(p.ANv)[((size_t)c0 * p.H + bh) * 8192 + (8 * r1 + 2 * vs + 1) * 256
+                               + (l >> 4) + 4 * (l & 15) + 64 * e] = x1[e];
+                    }
+            }
+        }
+        if (has_more) { loadU(c0 + 1, 0, uf0); loadU(c0 + 1, 1, uf1); }
+        lds_barrier();
+        if constexpr (VP) if (hasVn || hasAN) {
+            v4bh x0, x1;
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                x0[e] = reinterpret_cast<const short*>(vB)[(16 * 0 + c_col(l, e)) * kPadT + 16 * r1 + m];
+                x1[e] = reinterpret_cast<const short*>(vB)[(16 * 1 + c_col(l, e)) * kPadT + 16 * r1 + m];
+            }
+            if (hasVn) {
+                *reinterpret_cast<v4bh*>(p.Vn + (((chunk + c0) * 4 + r1) * 8 + 2 * vs + 0) * 256 + l * 4) = x0;
+                *reinterpret_cast<v4bh*>(p.Vn + (((chunk + c0) * 4 + r1) * 8 + 2 * vs + 1) * 256 + l * 4) = x1;
+            }
+            if (hasAN)
                 #pragma unroll
-                for (int vt = 0; vt < 2; ++vt) {
-                    *reinterpret_cast<v4bh*>(fga(hbn_i, (uint32_t)((kb0 * 8 + (2 * vs + vt)) * 256 + l * 4))) = z4;
-                    *reinterpret_cast<v4bh*>(fga(hbn_i, (uint32_t)((kb1 * 8 + (2 * vs + vt)) * 256 + l * 4))) = z4;
+                for (int e = 0; e < 4; ++e) {
+                    reinterpret_cast<short*>(p.ANv)[((size_t)c0 * p.H + bh) * 8192 + (8 * r1 + 2 * vs + 0) * 256
+                           + (l >> 4) + 4 * (l & 15) + 64 * e] = x0[e];
+                    reinterpret_cast<short*>(p.ANv)[((size_t)c0 * p.H + bh) * 8192 + (8 * r1 + 2 * vs + 1) * 256
+                           + (l >> 4) + 4 * (l & 15) + 64 * e] = x1[e];
+                }
+        }
+        if (hasO || hasOb) {
+            #pragma unroll
+            for (int v1a = 0; v1a < 2; ++v1a) {
+                f4 oa = f4{0.f,0.f,0.f,0.f};
+                #pragma unroll
+                for (int st = 0; st < 4; ++st)
+                    oa = mmac(aqf[st], ld8(vB + (16 * v1a + (VP ? pi16(m) : m)) * kPadT + 16 * st + q4 * 4), oa);
+                f4 o;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) o[e] = fmaf(0.f, p.scale, oa[e]);
+                const int orow = 16 * r1 + m;
+                const bool ook = g2_row_ok<VL ? 2 : 0>(orow, olen);
+                const size_t tok = (size_t)(otok + orow);
+                const size_t obase = tok * rowT + (size_t)bh * kK + 32 * vs + 16 * v1a;
+                if constexpr (VP) {
+                    if (ook) {
+                        if (hasO) *reinterpret_cast<f4*>(p.O + obase + 4 * q4) = o;
+                        else *reinterpret_cast<v4bh*>(p.Ob + obase + 4 * q4) = g2_bf_pack4(o);
+                    }
+                } else if (hasO) {
+                    if (ook) {
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) p.O[obase + q4 + 4 * e] = o[e];
+                    }
+                } else {
+                    bf16* st_ = oStage[wv];
+                    const v4bh o4 = g2_bf_pack4(o);
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        reinterpret_cast<short*>(st_)[m * 16 + 4 * (e ^ ((m >> 2) & 3)) + q4] = o4[e];
+                    r1a_o_wave_order();
+                    const int m2 = l & 15, g2_ = l >> 4;
+                    const v4bh ov = *reinterpret_cast<const v4bh*>(
+                            reinterpret_cast<const short*>(st_) + m2 * 16 + 4 * (g2_ ^ ((m2 >> 2) & 3)));
+                    bf16* ob_i = p.Ob + ((size_t)otok * p.H + bh) * kK + 32 * vs + 16 * v1a;
+                    if (ook) *reinterpret_cast<v4bh*>(fga(ob_i, (uint32_t)orow * rowT32 + (uint32_t)(4 * g2_))) = ov;
                 }
             }
-        } else if constexpr (!BP) {
+        }
+        if constexpr (PF) { if (has_more) { loadQg(c0 + 1); loadAq(c0 + 1); } }
+        #pragma unroll
+        for (int vt = 0; vt < 2; ++vt) {
+            f4 upd0 = f4{0.f,0.f,0.f,0.f}, upd1 = f4{0.f,0.f,0.f,0.f};
+            #pragma unroll
+            for (int rt = 0; rt < 4; ++rt) {
+                const v4bh va = ld8(vB + (16 * vt + hrow) * kPadT + 16 * rt + q4 * 4);
+                upd0 = mmac(va, kf0[rt], upd0);
+                upd1 = mmac(va, kf1[rt], upd1);
+            }
+            ht0[vt] += upd0;
+            ht1[vt] += upd1;
+        }
+        if (has_more) {
+            if constexpr (!PF) { loadK(c0 + 1, kb0, kf0); loadK(c0 + 1, kb1, kf1); }
+            write_h(kb0, ht0, c0 + 1);
+            write_h(kb1, ht1, c0 + 1);
+            if constexpr (PF) {
+                __builtin_amdgcn_sched_barrier(0);
+                loadK(c0 + 1, kb0, kf0); loadK(c0 + 1, kb1, kf1);
+            }
+        }
+        i_start = c0 + 1;
+    } else {
+        loadW(c0); loadU(c0, 0, uf0); loadU(c0, 1, uf1);
+        loadG(c0, kb0, gl0); loadG(c0, kb1, gl1);
+        loadK(c0, kb0, kf0); loadK(c0, kb1, kf1);
+        write_h(kb0, ht0, c0); write_h(kb1, ht1, c0);
+        if constexpr (PF) { loadQg(c0); loadAq(c0); }
+    }
+    for (int i = i_start; i < c1; ++i) {
+        const long otok = g2_row_tok<VL>(p.ctok, i);
+        const int olen = g2_row_len<VL>(p.clen, i);
+        const int nxt = i + 1 < c1 ? i + 1 : i;
+        lds_barrier();
+        if (!PF && (hasO || hasOb)) {
+            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+            loadQg(i); loadAq(i);
+            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        }
+        if constexpr (!BP) {
             bN_emit(i, kb0);
             bN_emit(i, kb1);
         } else if (hasBN) {
@@ -517,31 +634,29 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
         }
         f4 acc0 = f4{0.f,0.f,0.f,0.f}, acc1 = f4{0.f,0.f,0.f,0.f};
         v4bh hbf0[8], hbf1[8];
-        if (!z0) {
-            if constexpr (KP) {
-                #pragma unroll
-                for (int kt = 0; kt < 8; ++kt) {
-                    hbf0[kt] = ld8(hB + (0 * 16 + (VP ? pi16(m) : m)) * kPadK + 16 * kt + q4 * 4);
-                    hbf1[kt] = ld8(hB + (1 * 16 + (VP ? pi16(m) : m)) * kPadK + 16 * kt + q4 * 4);
-                }
-                __builtin_amdgcn_sched_barrier(0);
-                #pragma unroll
-                for (int kt = 0; kt < 8; ++kt) {
-                    acc0 = mmac(wf[kt], hbf0[kt], acc0);
-                    acc1 = mmac(wf[kt], hbf1[kt], acc1);
-                }
-            } else {
-                #pragma unroll
-                for (int kt = 0; kt < 8; ++kt) {
-                    hbf0[kt] = ld8(hB + (0 * 16 + (VP ? pi16(m) : m)) * kPadK + 16 * kt + q4 * 4);
-                    hbf1[kt] = ld8(hB + (1 * 16 + (VP ? pi16(m) : m)) * kPadK + 16 * kt + q4 * 4);
-                    acc0 = mmac(wf[kt], hbf0[kt], acc0);
-                    acc1 = mmac(wf[kt], hbf1[kt], acc1);
-                }
+        if constexpr (KP) {
+            #pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                hbf0[kt] = ld8(hB + (0 * 16 + (VP ? pi16(m) : m)) * kPadK + 16 * kt + q4 * 4);
+                hbf1[kt] = ld8(hB + (1 * 16 + (VP ? pi16(m) : m)) * kPadK + 16 * kt + q4 * 4);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                acc0 = mmac(wf[kt], hbf0[kt], acc0);
+                acc1 = mmac(wf[kt], hbf1[kt], acc1);
+            }
+        } else {
+            #pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                hbf0[kt] = ld8(hB + (0 * 16 + (VP ? pi16(m) : m)) * kPadK + 16 * kt + q4 * 4);
+                hbf1[kt] = ld8(hB + (1 * 16 + (VP ? pi16(m) : m)) * kPadK + 16 * kt + q4 * 4);
+                acc0 = mmac(wf[kt], hbf0[kt], acc0);
+                acc1 = mmac(wf[kt], hbf1[kt], acc1);
             }
         }
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (has_nxt) loadW(nxt);
+        loadW(nxt);
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
         {
             const u2x u0u = __builtin_bit_cast(u2x, uf0), u1u = __builtin_bit_cast(u2x, uf1);
@@ -572,9 +687,9 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
             }
         }
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (has_nxt) { loadU(nxt, 0, uf0); loadU(nxt, 1, uf1); }
+        loadU(nxt, 0, uf0); loadU(nxt, 1, uf1);
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (!z0) {
+        {
             f4 d0, d1;
             if constexpr (GE) {
                 #pragma unroll
@@ -587,17 +702,17 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
             ht1[0] *= d1; ht1[1] *= d1;
         }
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (has_nxt) { loadG(nxt, kb0, gl0); loadG(nxt, kb1, gl1); }
+        loadG(nxt, kb0, gl0); loadG(nxt, kb1, gl1);
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
         f4 oh0 = f4{0.f,0.f,0.f,0.f}, oh1 = f4{0.f,0.f,0.f,0.f};
-        if (!z0 && (hasO || hasOb)) {
+        if (hasO || hasOb) {
             #pragma unroll
             for (int kt = 0; kt < 8; ++kt) {
                 oh0 = mmac(qgf[kt], hbf0[kt], oh0);
                 oh1 = mmac(qgf[kt], hbf1[kt], oh1);
             }
         }
-        if constexpr (PF) { if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0); if (has_nxt) loadQg(nxt); if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0); }
+        if constexpr (PF) { if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0); loadQg(nxt); if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0); }
         lds_barrier();
         if constexpr (VP) if (hasVn || hasAN) {
             v4bh x0, x1;
@@ -658,11 +773,12 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
                     const int m2 = l & 15, g2_ = l >> 4;
                     const v4bh ov = *reinterpret_cast<const v4bh*>(
                             reinterpret_cast<const short*>(st_) + m2 * 16 + 4 * (g2_ ^ ((m2 >> 2) & 3)));
-                    if (ook) *reinterpret_cast<v4bh*>(p.Ob + obase + 4 * g2_) = ov;
+                    bf16* ob_i = p.Ob + ((size_t)otok * p.H + bh) * kK + 32 * vs + 16 * v1a;
+                    if (ook) *reinterpret_cast<v4bh*>(fga(ob_i, (uint32_t)orow * rowT32 + (uint32_t)(4 * g2_))) = ov;
                 }
             }
         }
-        if constexpr (PF) { if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0); if (has_nxt) loadAq(nxt); if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0); }
+        if constexpr (PF) { if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0); loadAq(nxt); if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0); }
         if constexpr (KP) {
             v4bh vaf[2][4];
             #pragma unroll
@@ -701,16 +817,14 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4_kernel(FwdOParams p) {
         }
         if constexpr (!PF) {
             if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-            if (has_nxt) { loadK(nxt, kb0, kf0); loadK(nxt, kb1, kf1); }
+            loadK(nxt, kb0, kf0); loadK(nxt, kb1, kf1);
             if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
         }
-        if (has_nxt) {
-            write_h(kb0, ht0, nxt);
-            write_h(kb1, ht1, nxt);
-        }
+        write_h(kb0, ht0, nxt);
+        write_h(kb1, ht1, nxt);
         if constexpr (PF) {
             __builtin_amdgcn_sched_barrier(0);
-            if (has_nxt) { loadK(nxt, kb0, kf0); loadK(nxt, kb1, kf1); }
+            loadK(nxt, kb0, kf0); loadK(nxt, kb1, kf1);
         }
     }
 #else
@@ -1143,53 +1257,128 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
     };
 
 #if defined(__gfx938__)
-    // gfx938 Wave 3: skip dead W/G/Qg loads and zero-state MMACs on i == c0 when !ST,
-    // guard i + 1 < c1 against dead last-chunk reloads, and fuse GEMM-3 vB reads.
-    if constexpr (ST) {
-        loadW(c0); loadG(c0, kb0, gl0); loadG(c0, kb1, gl1);
-        write_h(kb0, ht0); write_h(kb1, ht1);
-    }
-    loadU(c0);
-    loadK(c0, kb0, kf0); loadK(c0, kb1, kf1);
-    for (int i = c0; i < c1; ++i) {
-        const long otok = g2_row_tok<VL>(p.ctok, i);
-        const int olen = g2_row_len<VL>(p.clen, i);
-        const bool has_nxt = (i + 1 < c1);
-        const int nxt = i + 1;
-        const bool z0 = !ST && (i == c0);
-        if (!z0) lds_barrier();
-        if (hasO || hasOb) {
-            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-            if (!z0) loadQg(i);
-            loadAq(i);
-            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+    // gfx938: peel zero-state chunk c0 when !ST, then keep the steady-state recurrence loop
+    // 100% branch-free (no runtime-optional VMEM ops inside the loop, preserving kra P-9 waitcnt pipelining!).
+    int i_start = c0;
+    if constexpr (!ST) {
+        const long otok = g2_row_tok<VL>(p.ctok, c0);
+        const int olen = g2_row_len<VL>(p.clen, c0);
+        const bool has_more = (c0 + 1 < c1);
+        loadU(c0);
+        loadK(c0, kb0, kf0); loadK(c0, kb1, kf1);
+        if (hasO || hasOb) loadAq(c0);
+        if (has_more) {
+            loadW(c0 + 1);
+            loadG(c0 + 1, kb0, gl0); loadG(c0 + 1, kb1, gl1);
         }
-        if (z0) {
-            if (hasBN) {
-                bf16* hbn_i = p.HbN + ((size_t)i * p.H + bh) * 16384;
-                const v4bh z4 = v4bh{0, 0, 0, 0};
+        if (hasBN) {
+            bf16* hbn_i = p.HbN + ((size_t)c0 * p.H + bh) * 16384;
+            const v4bh z4 = v4bh{0, 0, 0, 0};
+            #pragma unroll
+            for (int vt = 0; vt < NVH; ++vt) {
+                *reinterpret_cast<v4bh*>(fga(hbn_i, (uint32_t)((kb0 * 8 + (NVH * vs + vt)) * 256 + l * 4))) = z4;
+                *reinterpret_cast<v4bh*>(fga(hbn_i, (uint32_t)((kb1 * 8 + (NVH * vs + vt)) * 256 + l * 4))) = z4;
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < NVH; ++v) {
+            const u2x uu = __builtin_bit_cast(u2x, uf[v]);
+            const u2x xu{g2_bf_rne2(g2_pk_sub(g2_bf2f2(uu[0]), f2{0.f, 0.f})),
+                         g2_bf_rne2(g2_pk_sub(g2_bf2f2(uu[1]), f2{0.f, 0.f}))};
+            const v4bh x = __builtin_bit_cast(v4bh, xu);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e)
+                reinterpret_cast<short*>(vB)[(16 * v + c_col(l, e)) * kPadT + 16 * r1 + m] = x[e];
+            if (hasVn)
+                *reinterpret_cast<v4bh*>(p.Vn + (((chunk + c0) * 4 + r1) * 8 + NVH * vs + v) * 256 + l * 4) = x;
+            if (hasAN)
                 #pragma unroll
-                for (int vt = 0; vt < NVH; ++vt) {
-                    *reinterpret_cast<v4bh*>(fga(hbn_i, (uint32_t)((kb0 * 8 + (NVH * vs + vt)) * 256 + l * 4))) = z4;
-                    *reinterpret_cast<v4bh*>(fga(hbn_i, (uint32_t)((kb1 * 8 + (NVH * vs + vt)) * 256 + l * 4))) = z4;
+                for (int e = 0; e < 4; ++e)
+                    reinterpret_cast<short*>(p.ANv)[((size_t)c0 * p.H + bh) * 8192 + (8 * r1 + NVH * vs + v) * 256
+                           + (l >> 4) + 4 * (l & 15) + 64 * e] = x[e];
+        }
+        if (has_more) loadU(c0 + 1);
+        lds_barrier();
+        if (hasO || hasOb) {
+            #pragma unroll
+            for (int v1a = 0; v1a < NVH; ++v1a) {
+                f4 oa = f4{0.f,0.f,0.f,0.f};
+                #pragma unroll
+                for (int st = 0; st < 4; ++st)
+                    oa = mmac(aqf[st], ld8(vB + (16 * v1a + m) * kPadT + 16 * st + q4 * 4), oa);
+                f4 o;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) o[e] = fmaf(0.f, p.scale, oa[e]);
+                const int orow = 16 * r1 + m;
+                const bool ook = g2_row_ok<VL ? 2 : 0>(orow, olen);
+                const size_t tok = (size_t)(otok + orow);
+                const size_t obase = tok * rowT + (size_t)bh * kK + BVW * vs + 16 * v1a;
+                if (hasO) {
+                    if (ook) {
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) p.O[obase + q4 + 4 * e] = o[e];
+                    }
+                } else {
+                    bf16* st_ = oStage[wv];
+                    const v4bh o4 = g2_bf_pack4(o);
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        reinterpret_cast<short*>(st_)[m * 16 + 4 * (e ^ ((m >> 2) & 3)) + q4] = o4[e];
+                    r1a_o_wave_order();
+                    const int m2 = l & 15, g2_ = l >> 4;
+                    const v4bh ov = *reinterpret_cast<const v4bh*>(
+                            reinterpret_cast<const short*>(st_) + m2 * 16 + 4 * (g2_ ^ ((m2 >> 2) & 3)));
+                    bf16* ob_i = p.Ob + ((size_t)otok * p.H + bh) * kK + BVW * vs + 16 * v1a;
+                    if (ook) *reinterpret_cast<v4bh*>(fga(ob_i, (uint32_t)orow * rowT32 + (uint32_t)(4 * g2_))) = ov;
                 }
             }
-        } else {
-            bN_emit(i, kb0);
-            bN_emit(i, kb1);
         }
+        #pragma unroll
+        for (int vt = 0; vt < NVH; ++vt) {
+            f4 upd0 = f4{0.f,0.f,0.f,0.f}, upd1 = f4{0.f,0.f,0.f,0.f};
+            #pragma unroll
+            for (int rt = 0; rt < 4; ++rt) {
+                const v4bh va = ld8(vB + (16 * vt + m) * kPadT + 16 * rt + q4 * 4);
+                upd0 = mmac(va, kf0[rt], upd0);
+                upd1 = mmac(va, kf1[rt], upd1);
+            }
+            ht0[vt] += upd0;
+            ht1[vt] += upd1;
+        }
+        if (has_more) {
+            loadK(c0 + 1, kb0, kf0); loadK(c0 + 1, kb1, kf1);
+            write_h(kb0, ht0);
+            write_h(kb1, ht1);
+        }
+        i_start = c0 + 1;
+    } else {
+        loadW(c0); loadU(c0);
+        loadG(c0, kb0, gl0); loadG(c0, kb1, gl1);
+        loadK(c0, kb0, kf0); loadK(c0, kb1, kf1);
+        write_h(kb0, ht0); write_h(kb1, ht1);
+    }
+    for (int i = i_start; i < c1; ++i) {
+        const long otok = g2_row_tok<VL>(p.ctok, i);
+        const int olen = g2_row_len<VL>(p.clen, i);
+        const int nxt = i + 1 < c1 ? i + 1 : i;
+        lds_barrier();
+        if (hasO || hasOb) {
+            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+            loadQg(i); loadAq(i);
+            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        }
+        bN_emit(i, kb0);
+        bN_emit(i, kb1);
         f4 acc[NVH];
         #pragma unroll
         for (int v = 0; v < NVH; ++v) acc[v] = f4{0.f,0.f,0.f,0.f};
-        if (!z0) {
+        #pragma unroll
+        for (int kt = 0; kt < 8; ++kt)
             #pragma unroll
-            for (int kt = 0; kt < 8; ++kt)
-                #pragma unroll
-                for (int v = 0; v < NVH; ++v)
-                    acc[v] = mmac(wf[kt], ld8(hB + (16 * v + m) * kPadK + 16 * kt + q4 * 4), acc[v]);
-        }
+            for (int v = 0; v < NVH; ++v)
+                acc[v] = mmac(wf[kt], ld8(hB + (16 * v + m) * kPadK + 16 * kt + q4 * 4), acc[v]);
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (has_nxt) loadW(nxt);
+        loadW(nxt);
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
         #pragma unroll
         for (int v = 0; v < NVH; ++v) {
@@ -1209,9 +1398,9 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
                            + (l >> 4) + 4 * (l & 15) + 64 * e] = x[e];
         }
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (has_nxt) loadU(nxt);
+        loadU(nxt);
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (!z0) {
+        {
             f4 d0, d1;
             #pragma unroll
             for (int e = 0; e < 4; ++e) { d0[e] = g2_vcopy(gl0[e]); d1[e] = g2_vcopy(gl1[e]); }
@@ -1219,12 +1408,12 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
             for (int v = 0; v < NVH; ++v) { ht0[v] *= d0; ht1[v] *= d1; }
         }
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (has_nxt) { loadG(nxt, kb0, gl0); loadG(nxt, kb1, gl1); }
+        loadG(nxt, kb0, gl0); loadG(nxt, kb1, gl1);
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
         f4 oh[NVH];
         #pragma unroll
         for (int v = 0; v < NVH; ++v) oh[v] = f4{0.f,0.f,0.f,0.f};
-        if (!z0 && (hasO || hasOb)) {
+        if (hasO || hasOb) {
             #pragma unroll
             for (int kt = 0; kt < 8; ++kt)
                 #pragma unroll
@@ -1262,7 +1451,8 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
                     const int m2 = l & 15, g2_ = l >> 4;
                     const v4bh ov = *reinterpret_cast<const v4bh*>(
                             reinterpret_cast<const short*>(st_) + m2 * 16 + 4 * (g2_ ^ ((m2 >> 2) & 3)));
-                    if (ook) *reinterpret_cast<v4bh*>(p.Ob + obase + 4 * g2_) = ov;
+                    bf16* ob_i = p.Ob + ((size_t)otok * p.H + bh) * kK + BVW * vs + 16 * v1a;
+                    if (ook) *reinterpret_cast<v4bh*>(fga(ob_i, (uint32_t)orow * rowT32 + (uint32_t)(4 * g2_))) = ov;
                 }
             }
         }
@@ -1279,12 +1469,10 @@ __global__ void __launch_bounds__(256) g2_fwd_h_v8o4w_kernel(FwdOParams p) {
             ht1[vt] += upd1;
         }
         if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-        if (has_nxt) {
-            loadK(nxt, kb0, kf0); loadK(nxt, kb1, kf1);
-            if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
-            write_h(kb0, ht0);
-            write_h(kb1, ht1);
-        }
+        loadK(nxt, kb0, kf0); loadK(nxt, kb1, kf1);
+        if constexpr (MODE == 1) __builtin_amdgcn_sched_barrier(0);
+        write_h(kb0, ht0);
+        write_h(kb1, ht1);
     }
 #else
     loadW(c0); loadU(c0);

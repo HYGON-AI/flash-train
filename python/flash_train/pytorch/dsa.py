@@ -626,8 +626,6 @@ def run_compressor_input_compact_fwd(
         ratio,
         d_comp,
         compact_len // ratio,
-        None,
-        0,
     )
 
 

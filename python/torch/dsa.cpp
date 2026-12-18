@@ -3,10 +3,7 @@
 
 #include <array>
 #include <cstdint>
-#include <limits>
 #include <optional>
-#include <stdexcept>
-#include <string>
 #include <vector>
 
 #include <pybind11/pybind11.h>
@@ -17,830 +14,822 @@
 
 #include <flash_train/flash_train.h>
 
+#include "flash_train_torch.hpp"
+
 // The SDK header does not declare the DSA operators of the refactor yet; remove this block once it
 // does. A plan's ports follow the contract that common.h states for the operator's
-// ftrainPatternAdd<Op> function.
+// ftrainPatternAdd<Op> function. A plan's primitives start with the generic one at index 0; the
+// optimized one is at index 1 when the plan has it.
 
 extern "C" {
 
-typedef struct FTrainDSAIndexerFwdStruct* FTrainDSAIndexerFwd;
 typedef struct FTrainDSAIndexerFwdPlanStruct* FTrainDSAIndexerFwdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSAIndexerFwdOpCreate(FTrainDSAIndexerFwd* operation);
-FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanCreate(FTrainDSAIndexerFwd operation, FTrainStorageView q,
-                                                      FTrainStorageView k, FTrainStorageView w,
-                                                      FTrainStorageView scores, int64_t ratio, float sm_scale,
-                                                      FTrainDSAIndexerFwdPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor k;
+    FTrainTensor w;
+    FTrainTensor scores;
+    int64_t ratio;
+    float sm_scale;
+} FTrainDSAIndexerFwdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanCreate(FTrainDSAIndexerFwdPlan* plan,
+                                                      const FTrainDSAIndexerFwdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanDestroy(FTrainDSAIndexerFwdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanGetPrimsCount(FTrainDSAIndexerFwdPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanGetPrimName(FTrainDSAIndexerFwdPlan plan, uint32_t index,
+                                                           const char** name);
 FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanGetPrimWs(FTrainDSAIndexerFwdPlan plan, uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanExecutePrim(FTrainDSAIndexerFwdPlan plan, uint32_t index,
                                                            void* workspace, uint64_t workspace_bytes,
                                                            FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanDestroy(FTrainDSAIndexerFwdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSAIndexerFwdOpDestroy(FTrainDSAIndexerFwd operation);
 
-typedef struct FTrainDSAIndexerFwdThdStruct* FTrainDSAIndexerFwdThd;
 typedef struct FTrainDSAIndexerFwdThdPlanStruct* FTrainDSAIndexerFwdThdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdOpCreate(FTrainDSAIndexerFwdThd* operation);
-FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanCreate(
-    FTrainDSAIndexerFwdThd operation, FTrainStorageView q, FTrainStorageView k, FTrainStorageView w,
-    FTrainStorageView cu_seqlens_q, FTrainStorageView cu_seqlens_kv, FTrainStorageView q_causal_offsets,
-    FTrainStorageView scores, int64_t ratio, float sm_scale, int64_t max_seqlen_kv, FTrainDSAIndexerFwdThdPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor k;
+    FTrainTensor w;
+    FTrainTensor cu_seqlens_q;
+    FTrainTensor cu_seqlens_kv;
+    const FTrainTensor* q_causal_offsets;
+    FTrainTensor scores;
+    int64_t ratio;
+    float sm_scale;
+    int64_t max_seqlen_kv;
+} FTrainDSAIndexerFwdThdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanCreate(FTrainDSAIndexerFwdThdPlan* plan,
+                                                         const FTrainDSAIndexerFwdThdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanDestroy(FTrainDSAIndexerFwdThdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanGetPrimsCount(FTrainDSAIndexerFwdThdPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanGetPrimName(FTrainDSAIndexerFwdThdPlan plan, uint32_t index,
+                                                              const char** name);
 FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanGetPrimWs(FTrainDSAIndexerFwdThdPlan plan, uint32_t index,
                                                             uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanExecutePrim(FTrainDSAIndexerFwdThdPlan plan, uint32_t index,
                                                               void* workspace, uint64_t workspace_bytes,
                                                               FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanDestroy(FTrainDSAIndexerFwdThdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdOpDestroy(FTrainDSAIndexerFwdThd operation);
 
-typedef struct FTrainDSADenseIndexerScoreStruct* FTrainDSADenseIndexerScore;
 typedef struct FTrainDSADenseIndexerScorePlanStruct* FTrainDSADenseIndexerScorePlan;
 
-FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreOpCreate(FTrainDSADenseIndexerScore* operation);
-FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanCreate(FTrainDSADenseIndexerScore operation, FTrainStorageView q,
-                                                             FTrainStorageView k, FTrainStorageView w,
-                                                             FTrainStorageView out, FTrainStorageView denom,
-                                                             int64_t ratio, float sm_scale,
-                                                             FTrainDSADenseIndexerScorePlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor k;
+    FTrainTensor w;
+    FTrainTensor out;
+    FTrainTensor denom;
+    int64_t ratio;
+    float sm_scale;
+} FTrainDSADenseIndexerScoreArgs;
+
+FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanCreate(FTrainDSADenseIndexerScorePlan* plan,
+                                                             const FTrainDSADenseIndexerScoreArgs* args);
+FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanDestroy(FTrainDSADenseIndexerScorePlan plan);
+FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanGetPrimsCount(FTrainDSADenseIndexerScorePlan plan,
+                                                                    uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanGetPrimName(FTrainDSADenseIndexerScorePlan plan, uint32_t index,
+                                                                  const char** name);
 FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanGetPrimWs(FTrainDSADenseIndexerScorePlan plan, uint32_t index,
                                                                 uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanExecutePrim(FTrainDSADenseIndexerScorePlan plan, uint32_t index,
                                                                   void* workspace, uint64_t workspace_bytes,
                                                                   FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanDestroy(FTrainDSADenseIndexerScorePlan plan);
-FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreOpDestroy(FTrainDSADenseIndexerScore operation);
 
-typedef struct FTrainDSADenseIndexerScoreThdStruct* FTrainDSADenseIndexerScoreThd;
 typedef struct FTrainDSADenseIndexerScoreThdPlanStruct* FTrainDSADenseIndexerScoreThdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdOpCreate(FTrainDSADenseIndexerScoreThd* operation);
-FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanCreate(
-    FTrainDSADenseIndexerScoreThd operation, FTrainStorageView q, FTrainStorageView k, FTrainStorageView w,
-    FTrainStorageView cu_seqlens_q, FTrainStorageView cu_seqlens_kv, FTrainStorageView q_causal_offsets,
-    FTrainStorageView out, FTrainStorageView denom, int64_t ratio, float sm_scale, int64_t max_seqlen_kv,
-    FTrainDSADenseIndexerScoreThdPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor k;
+    FTrainTensor w;
+    FTrainTensor cu_seqlens_q;
+    FTrainTensor cu_seqlens_kv;
+    const FTrainTensor* q_causal_offsets;
+    FTrainTensor out;
+    FTrainTensor denom;
+    int64_t ratio;
+    float sm_scale;
+    int64_t max_seqlen_kv;
+} FTrainDSADenseIndexerScoreThdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanCreate(FTrainDSADenseIndexerScoreThdPlan* plan,
+                                                                const FTrainDSADenseIndexerScoreThdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanDestroy(FTrainDSADenseIndexerScoreThdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanGetPrimsCount(FTrainDSADenseIndexerScoreThdPlan plan,
+                                                                       uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanGetPrimName(FTrainDSADenseIndexerScoreThdPlan plan,
+                                                                     uint32_t index, const char** name);
 FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanGetPrimWs(FTrainDSADenseIndexerScoreThdPlan plan,
                                                                    uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanExecutePrim(FTrainDSADenseIndexerScoreThdPlan plan,
                                                                      uint32_t index, void* workspace,
                                                                      uint64_t workspace_bytes, FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanDestroy(FTrainDSADenseIndexerScoreThdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdOpDestroy(FTrainDSADenseIndexerScoreThd operation);
 
-typedef struct FTrainDSADenseAttnScoreStruct* FTrainDSADenseAttnScore;
 typedef struct FTrainDSADenseAttnScorePlanStruct* FTrainDSADenseAttnScorePlan;
 
-FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreOpCreate(FTrainDSADenseAttnScore* operation);
-FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanCreate(FTrainDSADenseAttnScore operation, FTrainStorageView q,
-                                                          FTrainStorageView k, FTrainStorageView lse,
-                                                          FTrainStorageView out, FTrainStorageView denom, int64_t ratio,
-                                                          float softmax_scale, FTrainDSADenseAttnScorePlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor k;
+    FTrainTensor lse;
+    FTrainTensor out;
+    FTrainTensor denom;
+    int64_t ratio;
+    float softmax_scale;
+} FTrainDSADenseAttnScoreArgs;
+
+FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanCreate(FTrainDSADenseAttnScorePlan* plan,
+                                                          const FTrainDSADenseAttnScoreArgs* args);
+FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanDestroy(FTrainDSADenseAttnScorePlan plan);
+FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanGetPrimsCount(FTrainDSADenseAttnScorePlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanGetPrimName(FTrainDSADenseAttnScorePlan plan, uint32_t index,
+                                                               const char** name);
 FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanGetPrimWs(FTrainDSADenseAttnScorePlan plan, uint32_t index,
                                                              uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanExecutePrim(FTrainDSADenseAttnScorePlan plan, uint32_t index,
                                                                void* workspace, uint64_t workspace_bytes,
                                                                FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanDestroy(FTrainDSADenseAttnScorePlan plan);
-FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreOpDestroy(FTrainDSADenseAttnScore operation);
 
-typedef struct FTrainDSADenseAttnScoreThdStruct* FTrainDSADenseAttnScoreThd;
 typedef struct FTrainDSADenseAttnScoreThdPlanStruct* FTrainDSADenseAttnScoreThdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdOpCreate(FTrainDSADenseAttnScoreThd* operation);
-FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanCreate(
-    FTrainDSADenseAttnScoreThd operation, FTrainStorageView q, FTrainStorageView k, FTrainStorageView lse,
-    FTrainStorageView cu_seqlens_q, FTrainStorageView cu_seqlens_kv, FTrainStorageView q_causal_offsets,
-    FTrainStorageView out, FTrainStorageView denom, int64_t ratio, float softmax_scale, int64_t max_seqlen_kv,
-    FTrainDSADenseAttnScoreThdPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor k;
+    FTrainTensor lse;
+    FTrainTensor cu_seqlens_q;
+    FTrainTensor cu_seqlens_kv;
+    const FTrainTensor* q_causal_offsets;
+    FTrainTensor out;
+    FTrainTensor denom;
+    int64_t ratio;
+    float softmax_scale;
+    int64_t max_seqlen_kv;
+} FTrainDSADenseAttnScoreThdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanCreate(FTrainDSADenseAttnScoreThdPlan* plan,
+                                                             const FTrainDSADenseAttnScoreThdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanDestroy(FTrainDSADenseAttnScoreThdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanGetPrimsCount(FTrainDSADenseAttnScoreThdPlan plan,
+                                                                    uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanGetPrimName(FTrainDSADenseAttnScoreThdPlan plan, uint32_t index,
+                                                                  const char** name);
 FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanGetPrimWs(FTrainDSADenseAttnScoreThdPlan plan, uint32_t index,
                                                                 uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanExecutePrim(FTrainDSADenseAttnScoreThdPlan plan, uint32_t index,
                                                                   void* workspace, uint64_t workspace_bytes,
                                                                   FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanDestroy(FTrainDSADenseAttnScoreThdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdOpDestroy(FTrainDSADenseAttnScoreThd operation);
 
-typedef struct FTrainDSASparseIndexerPredictStruct* FTrainDSASparseIndexerPredict;
 typedef struct FTrainDSASparseIndexerPredictPlanStruct* FTrainDSASparseIndexerPredictPlan;
 
-FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictOpCreate(FTrainDSASparseIndexerPredict* operation);
-FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanCreate(FTrainDSASparseIndexerPredict operation,
-                                                                FTrainStorageView q, FTrainStorageView k,
-                                                                FTrainStorageView w, FTrainStorageView topk_indices,
-                                                                FTrainStorageView predict, float sm_scale,
-                                                                bool topk_indices_global,
-                                                                FTrainDSASparseIndexerPredictPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor k;
+    FTrainTensor w;
+    FTrainTensor topk_indices;
+    FTrainTensor predict;
+    float sm_scale;
+    bool topk_indices_global;
+} FTrainDSASparseIndexerPredictArgs;
+
+FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanCreate(FTrainDSASparseIndexerPredictPlan* plan,
+                                                                const FTrainDSASparseIndexerPredictArgs* args);
+FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanDestroy(FTrainDSASparseIndexerPredictPlan plan);
+FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanGetPrimsCount(FTrainDSASparseIndexerPredictPlan plan,
+                                                                       uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanGetPrimName(FTrainDSASparseIndexerPredictPlan plan,
+                                                                     uint32_t index, const char** name);
 FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanGetPrimWs(FTrainDSASparseIndexerPredictPlan plan,
                                                                    uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanExecutePrim(FTrainDSASparseIndexerPredictPlan plan,
                                                                      uint32_t index, void* workspace,
                                                                      uint64_t workspace_bytes, FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanDestroy(FTrainDSASparseIndexerPredictPlan plan);
-FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictOpDestroy(FTrainDSASparseIndexerPredict operation);
 
-typedef struct FTrainDSASparseAttnTargetStruct* FTrainDSASparseAttnTarget;
 typedef struct FTrainDSASparseAttnTargetPlanStruct* FTrainDSASparseAttnTargetPlan;
 
-FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetOpCreate(FTrainDSASparseAttnTarget* operation);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanCreate(FTrainDSASparseAttnTarget operation, FTrainStorageView q,
-                                                            FTrainStorageView k, FTrainStorageView lse,
-                                                            FTrainStorageView topk_indices, FTrainStorageView target,
-                                                            float softmax_scale, bool topk_indices_global,
-                                                            FTrainDSASparseAttnTargetPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor k;
+    FTrainTensor lse;
+    FTrainTensor topk_indices;
+    FTrainTensor target;
+    float softmax_scale;
+    bool topk_indices_global;
+} FTrainDSASparseAttnTargetArgs;
+
+FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanCreate(FTrainDSASparseAttnTargetPlan* plan,
+                                                            const FTrainDSASparseAttnTargetArgs* args);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanDestroy(FTrainDSASparseAttnTargetPlan plan);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanGetPrimsCount(FTrainDSASparseAttnTargetPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanGetPrimName(FTrainDSASparseAttnTargetPlan plan, uint32_t index,
+                                                                 const char** name);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanGetPrimWs(FTrainDSASparseAttnTargetPlan plan, uint32_t index,
                                                                uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanExecutePrim(FTrainDSASparseAttnTargetPlan plan, uint32_t index,
                                                                  void* workspace, uint64_t workspace_bytes,
                                                                  FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanDestroy(FTrainDSASparseAttnTargetPlan plan);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetOpDestroy(FTrainDSASparseAttnTarget operation);
 
-typedef struct FTrainDSASparseAttnFwdStruct* FTrainDSASparseAttnFwd;
 typedef struct FTrainDSASparseAttnFwdPlanStruct* FTrainDSASparseAttnFwdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdOpCreate(FTrainDSASparseAttnFwd* operation);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanCreate(FTrainDSASparseAttnFwd operation, FTrainStorageView q,
-                                                         FTrainStorageView kv, FTrainStorageView attn_sink,
-                                                         FTrainStorageView topk_indices, FTrainStorageView topk_length,
-                                                         FTrainStorageView out, FTrainStorageView lse,
-                                                         float softmax_scale, FTrainDSASparseAttnFwdPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor kv;
+    FTrainTensor attn_sink;
+    FTrainTensor topk_indices;
+    const FTrainTensor* topk_length;
+    FTrainTensor out;
+    FTrainTensor lse;
+    float softmax_scale;
+} FTrainDSASparseAttnFwdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanCreate(FTrainDSASparseAttnFwdPlan* plan,
+                                                         const FTrainDSASparseAttnFwdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanDestroy(FTrainDSASparseAttnFwdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanGetPrimsCount(FTrainDSASparseAttnFwdPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanGetPrimName(FTrainDSASparseAttnFwdPlan plan, uint32_t index,
+                                                              const char** name);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanGetPrimWs(FTrainDSASparseAttnFwdPlan plan, uint32_t index,
                                                             uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanExecutePrim(FTrainDSASparseAttnFwdPlan plan, uint32_t index,
                                                               void* workspace, uint64_t workspace_bytes,
                                                               FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanDestroy(FTrainDSASparseAttnFwdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdOpDestroy(FTrainDSASparseAttnFwd operation);
 
-typedef struct FTrainDSASparseAttnFwdIndexerStruct* FTrainDSASparseAttnFwdIndexer;
 typedef struct FTrainDSASparseAttnFwdIndexerPlanStruct* FTrainDSASparseAttnFwdIndexerPlan;
 
-FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerOpCreate(FTrainDSASparseAttnFwdIndexer* operation);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanCreate(
-    FTrainDSASparseAttnFwdIndexer operation, FTrainStorageView q, FTrainStorageView kv, FTrainStorageView attn_sink,
-    FTrainStorageView topk_indices, FTrainStorageView topk_length, FTrainStorageView out, FTrainStorageView max_logits,
-    FTrainStorageView lse, FTrainStorageView lse_indexer, float softmax_scale, int64_t indexer_topk,
-    FTrainDSASparseAttnFwdIndexerPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor kv;
+    FTrainTensor attn_sink;
+    FTrainTensor topk_indices;
+    const FTrainTensor* topk_length;
+    FTrainTensor out;
+    FTrainTensor max_logits;
+    FTrainTensor lse;
+    FTrainTensor lse_indexer;
+    float softmax_scale;
+    int64_t indexer_topk;
+} FTrainDSASparseAttnFwdIndexerArgs;
+
+FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanCreate(FTrainDSASparseAttnFwdIndexerPlan* plan,
+                                                                const FTrainDSASparseAttnFwdIndexerArgs* args);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanDestroy(FTrainDSASparseAttnFwdIndexerPlan plan);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanGetPrimsCount(FTrainDSASparseAttnFwdIndexerPlan plan,
+                                                                       uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanGetPrimName(FTrainDSASparseAttnFwdIndexerPlan plan,
+                                                                     uint32_t index, const char** name);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanGetPrimWs(FTrainDSASparseAttnFwdIndexerPlan plan,
                                                                    uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanExecutePrim(FTrainDSASparseAttnFwdIndexerPlan plan,
                                                                      uint32_t index, void* workspace,
                                                                      uint64_t workspace_bytes, FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanDestroy(FTrainDSASparseAttnFwdIndexerPlan plan);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerOpDestroy(FTrainDSASparseAttnFwdIndexer operation);
 
-typedef struct FTrainDSASparseAttnBwdStruct* FTrainDSASparseAttnBwd;
 typedef struct FTrainDSASparseAttnBwdPlanStruct* FTrainDSASparseAttnBwdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdOpCreate(FTrainDSASparseAttnBwd* operation);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanCreate(FTrainDSASparseAttnBwd operation, FTrainStorageView q,
-                                                         FTrainStorageView kv, FTrainStorageView out,
-                                                         FTrainStorageView dout, FTrainStorageView lse,
-                                                         FTrainStorageView attn_sink, FTrainStorageView topk_indices,
-                                                         FTrainStorageView topk_length, FTrainStorageView dq,
-                                                         FTrainStorageView dkv, FTrainStorageView dsink,
-                                                         float softmax_scale, FTrainDSASparseAttnBwdPlan* plan);
+typedef struct {
+    FTrainTensor q;
+    FTrainTensor kv;
+    FTrainTensor out;
+    FTrainTensor dout;
+    FTrainTensor lse;
+    FTrainTensor attn_sink;
+    FTrainTensor topk_indices;
+    const FTrainTensor* topk_length;
+    FTrainTensor dq;
+    FTrainTensor dkv;
+    FTrainTensor dsink;
+    float softmax_scale;
+} FTrainDSASparseAttnBwdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanCreate(FTrainDSASparseAttnBwdPlan* plan,
+                                                         const FTrainDSASparseAttnBwdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanDestroy(FTrainDSASparseAttnBwdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanGetPrimsCount(FTrainDSASparseAttnBwdPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanGetPrimName(FTrainDSASparseAttnBwdPlan plan, uint32_t index,
+                                                              const char** name);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanGetPrimWs(FTrainDSASparseAttnBwdPlan plan, uint32_t index,
                                                             uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanExecutePrim(FTrainDSASparseAttnBwdPlan plan, uint32_t index,
                                                               void* workspace, uint64_t workspace_bytes,
                                                               FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanDestroy(FTrainDSASparseAttnBwdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdOpDestroy(FTrainDSASparseAttnBwd operation);
 
-typedef struct FTrainDSAIndexerBwdSparseStruct* FTrainDSAIndexerBwdSparse;
 typedef struct FTrainDSAIndexerBwdSparsePlanStruct* FTrainDSAIndexerBwdSparsePlan;
 
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparseOpCreate(FTrainDSAIndexerBwdSparse* operation);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanCreate(
-    FTrainDSAIndexerBwdSparse operation, FTrainStorageView index_q, FTrainStorageView weights,
-    FTrainStorageView index_k, FTrainStorageView attn_score, FTrainStorageView index_score,
-    FTrainStorageView topk_indices, FTrainStorageView grad_attn_score, FTrainStorageView dq, FTrainStorageView dw,
-    FTrainStorageView dk, float sm_scale, float loss_coeff, FTrainStorageView grad_loss, bool topk_indices_global,
-    FTrainDSAIndexerBwdSparsePlan* plan);
+typedef struct {
+    FTrainTensor index_q;
+    FTrainTensor weights;
+    FTrainTensor index_k;
+    FTrainTensor attn_score;
+    FTrainTensor index_score;
+    FTrainTensor topk_indices;
+    FTrainTensor grad_attn_score;
+    FTrainTensor dq;
+    FTrainTensor dw;
+    FTrainTensor dk;
+    float sm_scale;
+    float loss_coeff;
+    FTrainTensor grad_loss;
+    bool topk_indices_global;
+} FTrainDSAIndexerBwdSparseArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanCreate(FTrainDSAIndexerBwdSparsePlan* plan,
+                                                            const FTrainDSAIndexerBwdSparseArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanDestroy(FTrainDSAIndexerBwdSparsePlan plan);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanGetPrimsCount(FTrainDSAIndexerBwdSparsePlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanGetPrimName(FTrainDSAIndexerBwdSparsePlan plan, uint32_t index,
+                                                                 const char** name);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanGetPrimWs(FTrainDSAIndexerBwdSparsePlan plan, uint32_t index,
                                                                uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanExecutePrim(FTrainDSAIndexerBwdSparsePlan plan, uint32_t index,
                                                                  void* workspace, uint64_t workspace_bytes,
                                                                  FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanDestroy(FTrainDSAIndexerBwdSparsePlan plan);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparseOpDestroy(FTrainDSAIndexerBwdSparse operation);
 
-typedef struct FTrainDSAIndexerBwdDenseStruct* FTrainDSAIndexerBwdDense;
 typedef struct FTrainDSAIndexerBwdDensePlanStruct* FTrainDSAIndexerBwdDensePlan;
 
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseOpCreate(FTrainDSAIndexerBwdDense* operation);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanCreate(
-    FTrainDSAIndexerBwdDense operation, FTrainStorageView index_q, FTrainStorageView weights, FTrainStorageView index_k,
-    FTrainStorageView attn_score, FTrainStorageView attn_l1norm, FTrainStorageView index_score,
-    FTrainStorageView index_lse, FTrainStorageView grad_index_score, FTrainStorageView dq, FTrainStorageView dw,
-    FTrainStorageView dk, float sm_scale, float loss_coeff, FTrainStorageView grad_loss, int64_t ratio,
-    FTrainDSAIndexerBwdDensePlan* plan);
+typedef struct {
+    FTrainTensor index_q;
+    FTrainTensor weights;
+    FTrainTensor index_k;
+    FTrainTensor attn_score;
+    FTrainTensor attn_l1norm;
+    FTrainTensor index_score;
+    FTrainTensor index_lse;
+    FTrainTensor grad_index_score;
+    FTrainTensor dq;
+    FTrainTensor dw;
+    FTrainTensor dk;
+    float sm_scale;
+    float loss_coeff;
+    FTrainTensor grad_loss;
+    int64_t ratio;
+} FTrainDSAIndexerBwdDenseArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanCreate(FTrainDSAIndexerBwdDensePlan* plan,
+                                                           const FTrainDSAIndexerBwdDenseArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanDestroy(FTrainDSAIndexerBwdDensePlan plan);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanGetPrimsCount(FTrainDSAIndexerBwdDensePlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanGetPrimName(FTrainDSAIndexerBwdDensePlan plan, uint32_t index,
+                                                                const char** name);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanGetPrimWs(FTrainDSAIndexerBwdDensePlan plan, uint32_t index,
                                                               uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanExecutePrim(FTrainDSAIndexerBwdDensePlan plan, uint32_t index,
                                                                 void* workspace, uint64_t workspace_bytes,
                                                                 FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanDestroy(FTrainDSAIndexerBwdDensePlan plan);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseOpDestroy(FTrainDSAIndexerBwdDense operation);
 
-typedef struct FTrainDSAIndexerBwdDenseThdStruct* FTrainDSAIndexerBwdDenseThd;
 typedef struct FTrainDSAIndexerBwdDenseThdPlanStruct* FTrainDSAIndexerBwdDenseThdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdOpCreate(FTrainDSAIndexerBwdDenseThd* operation);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanCreate(
-    FTrainDSAIndexerBwdDenseThd operation, FTrainStorageView index_q, FTrainStorageView weights,
-    FTrainStorageView index_k, FTrainStorageView attn_score, FTrainStorageView attn_l1norm,
-    FTrainStorageView index_score, FTrainStorageView index_lse, FTrainStorageView cu_seqlens_q,
-    FTrainStorageView cu_seqlens_k, FTrainStorageView q_causal_offsets, FTrainStorageView grad_index_score,
-    FTrainStorageView dq, FTrainStorageView dw, FTrainStorageView dk, float sm_scale, float loss_coeff,
-    FTrainStorageView grad_loss, int64_t ratio, FTrainDSAIndexerBwdDenseThdPlan* plan);
+typedef struct {
+    FTrainTensor index_q;
+    FTrainTensor weights;
+    FTrainTensor index_k;
+    FTrainTensor attn_score;
+    FTrainTensor attn_l1norm;
+    FTrainTensor index_score;
+    FTrainTensor index_lse;
+    FTrainTensor cu_seqlens_q;
+    FTrainTensor cu_seqlens_k;
+    const FTrainTensor* q_causal_offsets;
+    FTrainTensor grad_index_score;
+    FTrainTensor dq;
+    FTrainTensor dw;
+    FTrainTensor dk;
+    float sm_scale;
+    float loss_coeff;
+    FTrainTensor grad_loss;
+    int64_t ratio;
+} FTrainDSAIndexerBwdDenseThdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanCreate(FTrainDSAIndexerBwdDenseThdPlan* plan,
+                                                              const FTrainDSAIndexerBwdDenseThdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanDestroy(FTrainDSAIndexerBwdDenseThdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanGetPrimsCount(FTrainDSAIndexerBwdDenseThdPlan plan,
+                                                                     uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanGetPrimName(FTrainDSAIndexerBwdDenseThdPlan plan, uint32_t index,
+                                                                   const char** name);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanGetPrimWs(FTrainDSAIndexerBwdDenseThdPlan plan, uint32_t index,
                                                                  uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanExecutePrim(FTrainDSAIndexerBwdDenseThdPlan plan, uint32_t index,
                                                                    void* workspace, uint64_t workspace_bytes,
                                                                    FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanDestroy(FTrainDSAIndexerBwdDenseThdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdOpDestroy(FTrainDSAIndexerBwdDenseThd operation);
 
-typedef struct FTrainDSAIndexerTopKStruct* FTrainDSAIndexerTopK;
 typedef struct FTrainDSAIndexerTopKPlanStruct* FTrainDSAIndexerTopKPlan;
 
-FTRAIN_API FTrainStatus ftrainDSAIndexerTopKOpCreate(FTrainDSAIndexerTopK* operation);
-FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanCreate(FTrainDSAIndexerTopK operation, FTrainStorageView input_values,
-                                                       FTrainStorageView seq_lens, FTrainStorageView out_indices,
-                                                       FTrainStorageView out_values, int64_t top_k, int64_t next_n,
-                                                       bool order_values, FTrainDSAIndexerTopKPlan* plan);
+typedef struct {
+    FTrainTensor input_values;
+    FTrainTensor seq_lens;
+    FTrainTensor out_indices;
+    const FTrainTensor* out_values;
+    int64_t top_k;
+    int64_t next_n;
+    bool order_values;
+} FTrainDSAIndexerTopKArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanCreate(FTrainDSAIndexerTopKPlan* plan,
+                                                       const FTrainDSAIndexerTopKArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanDestroy(FTrainDSAIndexerTopKPlan plan);
+FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanGetPrimsCount(FTrainDSAIndexerTopKPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanGetPrimName(FTrainDSAIndexerTopKPlan plan, uint32_t index,
+                                                            const char** name);
 FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanGetPrimWs(FTrainDSAIndexerTopKPlan plan, uint32_t index,
                                                           uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanExecutePrim(FTrainDSAIndexerTopKPlan plan, uint32_t index,
                                                             void* workspace, uint64_t workspace_bytes,
                                                             FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanDestroy(FTrainDSAIndexerTopKPlan plan);
-FTRAIN_API FTrainStatus ftrainDSAIndexerTopKOpDestroy(FTrainDSAIndexerTopK operation);
 
-typedef struct FTrainDSAThdCompressorCompactFwdStruct* FTrainDSAThdCompressorCompactFwd;
 typedef struct FTrainDSAThdCompressorCompactFwdPlanStruct* FTrainDSAThdCompressorCompactFwdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdOpCreate(FTrainDSAThdCompressorCompactFwd* operation);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanCreate(
-    FTrainDSAThdCompressorCompactFwd operation, FTrainStorageView hidden, FTrainStorageView halo,
-    FTrainStorageView cu_seqlens, FTrainStorageView compact, FTrainStorageView group_ids, FTrainStorageView positions,
-    FTrainStorageView local_cu, FTrainStorageView local_cu_comp, FTrainStorageView global_cu_comp, int64_t global_start,
-    int64_t ratio, int64_t compressor_halo, FTrainDSAThdCompressorCompactFwdPlan* plan);
+typedef struct {
+    FTrainTensor hidden;
+    FTrainTensor halo;
+    FTrainTensor cu_seqlens;
+    FTrainTensor compact;
+    FTrainTensor group_ids;
+    FTrainTensor positions;
+    FTrainTensor local_cu;
+    FTrainTensor local_cu_comp;
+    FTrainTensor global_cu_comp;
+    int64_t global_start;
+    int64_t ratio;
+    int64_t compressor_halo;
+} FTrainDSAThdCompressorCompactFwdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanCreate(FTrainDSAThdCompressorCompactFwdPlan* plan,
+                                                                   const FTrainDSAThdCompressorCompactFwdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanDestroy(FTrainDSAThdCompressorCompactFwdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanGetPrimsCount(FTrainDSAThdCompressorCompactFwdPlan plan,
+                                                                          uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanGetPrimName(FTrainDSAThdCompressorCompactFwdPlan plan,
+                                                                        uint32_t index, const char** name);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanGetPrimWs(FTrainDSAThdCompressorCompactFwdPlan plan,
                                                                       uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanExecutePrim(FTrainDSAThdCompressorCompactFwdPlan plan,
                                                                         uint32_t index, void* workspace,
                                                                         uint64_t workspace_bytes, FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanDestroy(FTrainDSAThdCompressorCompactFwdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdOpDestroy(FTrainDSAThdCompressorCompactFwd operation);
 
-typedef struct FTrainDSAThdCompressorCompactBwdStruct* FTrainDSAThdCompressorCompactBwd;
 typedef struct FTrainDSAThdCompressorCompactBwdPlanStruct* FTrainDSAThdCompressorCompactBwdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdOpCreate(FTrainDSAThdCompressorCompactBwd* operation);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanCreate(
-    FTrainDSAThdCompressorCompactBwd operation, FTrainStorageView grad_compact, FTrainStorageView cu_seqlens,
-    FTrainStorageView grad_hidden, FTrainStorageView grad_halo, int64_t global_start, int64_t ratio,
-    int64_t compressor_halo, FTrainDSAThdCompressorCompactBwdPlan* plan);
+typedef struct {
+    FTrainTensor grad_compact;
+    FTrainTensor cu_seqlens;
+    FTrainTensor grad_hidden;
+    FTrainTensor grad_halo;
+    int64_t global_start;
+    int64_t ratio;
+    int64_t compressor_halo;
+} FTrainDSAThdCompressorCompactBwdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanCreate(FTrainDSAThdCompressorCompactBwdPlan* plan,
+                                                                   const FTrainDSAThdCompressorCompactBwdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanDestroy(FTrainDSAThdCompressorCompactBwdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanGetPrimsCount(FTrainDSAThdCompressorCompactBwdPlan plan,
+                                                                          uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanGetPrimName(FTrainDSAThdCompressorCompactBwdPlan plan,
+                                                                        uint32_t index, const char** name);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanGetPrimWs(FTrainDSAThdCompressorCompactBwdPlan plan,
                                                                       uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanExecutePrim(FTrainDSAThdCompressorCompactBwdPlan plan,
                                                                         uint32_t index, void* workspace,
                                                                         uint64_t workspace_bytes, FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanDestroy(FTrainDSAThdCompressorCompactBwdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdOpDestroy(FTrainDSAThdCompressorCompactBwd operation);
 
-typedef struct FTrainDSAThdCompressorRankRowStruct* FTrainDSAThdCompressorRankRow;
 typedef struct FTrainDSAThdCompressorRankRowPlanStruct* FTrainDSAThdCompressorRankRowPlan;
 
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowOpCreate(FTrainDSAThdCompressorRankRow* operation);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanCreate(
-    FTrainDSAThdCompressorRankRow operation, FTrainStorageView cu_seqlens, FTrainStorageView cu_seqlens_comp,
-    FTrainStorageView rank_rows, int64_t local_rows, int64_t cp_size, int64_t ratio, int64_t compressor_halo,
-    int64_t capacity, FTrainDSAThdCompressorRankRowPlan* plan);
+typedef struct {
+    FTrainTensor cu_seqlens;
+    FTrainTensor cu_seqlens_comp;
+    FTrainTensor rank_rows;
+    int64_t local_rows;
+    int64_t cp_size;
+    int64_t ratio;
+    int64_t compressor_halo;
+    int64_t capacity;
+} FTrainDSAThdCompressorRankRowArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanCreate(FTrainDSAThdCompressorRankRowPlan* plan,
+                                                                const FTrainDSAThdCompressorRankRowArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanDestroy(FTrainDSAThdCompressorRankRowPlan plan);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanGetPrimsCount(FTrainDSAThdCompressorRankRowPlan plan,
+                                                                       uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanGetPrimName(FTrainDSAThdCompressorRankRowPlan plan,
+                                                                     uint32_t index, const char** name);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanGetPrimWs(FTrainDSAThdCompressorRankRowPlan plan,
                                                                    uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanExecutePrim(FTrainDSAThdCompressorRankRowPlan plan,
                                                                      uint32_t index, void* workspace,
                                                                      uint64_t workspace_bytes, FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanDestroy(FTrainDSAThdCompressorRankRowPlan plan);
-FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowOpDestroy(FTrainDSAThdCompressorRankRow operation);
 
-typedef struct FTrainDSAThdAttentionIndicesStruct* FTrainDSAThdAttentionIndices;
 typedef struct FTrainDSAThdAttentionIndicesPlanStruct* FTrainDSAThdAttentionIndicesPlan;
 
-FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesOpCreate(FTrainDSAThdAttentionIndices* operation);
-FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanCreate(
-    FTrainDSAThdAttentionIndices operation, FTrainStorageView cu_seqlens, FTrainStorageView cu_unpadded,
-    FTrainStorageView cu_compressed, FTrainStorageView compressed_topk, FTrainStorageView seq_to_rank_row,
-    FTrainStorageView indices, FTrainStorageView topk_length, FTrainStorageView physical_rows,
-    FTrainStorageView padding_mask, FTrainStorageView window_indices, int64_t global_start, int64_t window_halo,
-    int64_t window_size, int64_t ratio, int64_t compressed_width, int64_t sequence_major_rows, int64_t compressed_rows,
-    int64_t compressed_base, bool for_indexer_loss, bool compressed_is_sequence_major, bool compressed_topk_is_physical,
-    bool mask_padding_rows, FTrainDSAThdAttentionIndicesPlan* plan);
+typedef struct {
+    FTrainTensor cu_seqlens;
+    const FTrainTensor* cu_unpadded;
+    const FTrainTensor* cu_compressed;
+    const FTrainTensor* compressed_topk;
+    const FTrainTensor* seq_to_rank_row;
+    FTrainTensor indices;
+    const FTrainTensor* topk_length;
+    const FTrainTensor* physical_rows;
+    const FTrainTensor* padding_mask;
+    const FTrainTensor* window_indices;
+    int64_t global_start;
+    int64_t window_halo;
+    int64_t window_size;
+    int64_t ratio;
+    int64_t compressed_width;
+    int64_t sequence_major_rows;
+    int64_t compressed_rows;
+    int64_t compressed_base;
+    bool for_indexer_loss;
+    bool compressed_is_sequence_major;
+    bool compressed_topk_is_physical;
+    bool mask_padding_rows;
+} FTrainDSAThdAttentionIndicesArgs;
+
+FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanCreate(FTrainDSAThdAttentionIndicesPlan* plan,
+                                                               const FTrainDSAThdAttentionIndicesArgs* args);
+FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanDestroy(FTrainDSAThdAttentionIndicesPlan plan);
+FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanGetPrimsCount(FTrainDSAThdAttentionIndicesPlan plan,
+                                                                      uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanGetPrimName(FTrainDSAThdAttentionIndicesPlan plan,
+                                                                    uint32_t index, const char** name);
 FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanGetPrimWs(FTrainDSAThdAttentionIndicesPlan plan, uint32_t index,
                                                                   uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanExecutePrim(FTrainDSAThdAttentionIndicesPlan plan,
                                                                     uint32_t index, void* workspace,
                                                                     uint64_t workspace_bytes, FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanDestroy(FTrainDSAThdAttentionIndicesPlan plan);
-FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesOpDestroy(FTrainDSAThdAttentionIndices operation);
 
-typedef struct FTrainDSACompactifyStruct* FTrainDSACompactify;
 typedef struct FTrainDSACompactifyPlanStruct* FTrainDSACompactifyPlan;
 
-FTRAIN_API FTrainStatus ftrainDSACompactifyOpCreate(FTrainDSACompactify* operation);
-FTRAIN_API FTrainStatus ftrainDSACompactifyPlanCreate(FTrainDSACompactify operation, FTrainStorageView indices,
-                                                      FTrainStorageView output, FTrainStorageView topk_length,
-                                                      FTrainDSACompactifyPlan* plan);
+typedef struct {
+    FTrainTensor indices;
+    FTrainTensor output;
+    FTrainTensor topk_length;
+} FTrainDSACompactifyArgs;
+
+FTRAIN_API FTrainStatus ftrainDSACompactifyPlanCreate(FTrainDSACompactifyPlan* plan,
+                                                      const FTrainDSACompactifyArgs* args);
+FTRAIN_API FTrainStatus ftrainDSACompactifyPlanDestroy(FTrainDSACompactifyPlan plan);
+FTRAIN_API FTrainStatus ftrainDSACompactifyPlanGetPrimsCount(FTrainDSACompactifyPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSACompactifyPlanGetPrimName(FTrainDSACompactifyPlan plan, uint32_t index,
+                                                           const char** name);
 FTRAIN_API FTrainStatus ftrainDSACompactifyPlanGetPrimWs(FTrainDSACompactifyPlan plan, uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSACompactifyPlanExecutePrim(FTrainDSACompactifyPlan plan, uint32_t index,
                                                            void* workspace, uint64_t workspace_bytes,
                                                            FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSACompactifyPlanDestroy(FTrainDSACompactifyPlan plan);
-FTRAIN_API FTrainStatus ftrainDSACompactifyOpDestroy(FTrainDSACompactify operation);
 
-typedef struct FTrainDSACSACompressorFwdStruct* FTrainDSACSACompressorFwd;
 typedef struct FTrainDSACSACompressorFwdPlanStruct* FTrainDSACSACompressorFwdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdOpCreate(FTrainDSACSACompressorFwd* operation);
-FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanCreate(
-    FTrainDSACSACompressorFwd operation, FTrainStorageView kv, FTrainStorageView score, FTrainStorageView ape,
-    FTrainStorageView cu_seqlens, FTrainStorageView cu_seqlens_comp, FTrainStorageView compressed, int64_t ratio,
-    int64_t head_dim, int64_t coff, int64_t total_comp, FTrainDSACSACompressorFwdPlan* plan);
+typedef struct {
+    FTrainTensor kv;
+    FTrainTensor score;
+    FTrainTensor ape;
+    FTrainTensor cu_seqlens;
+    FTrainTensor cu_seqlens_comp;
+    FTrainTensor compressed;
+    int64_t ratio;
+    int64_t head_dim;
+    int64_t coff;
+    int64_t total_comp;
+} FTrainDSACSACompressorFwdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanCreate(FTrainDSACSACompressorFwdPlan* plan,
+                                                            const FTrainDSACSACompressorFwdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanDestroy(FTrainDSACSACompressorFwdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanGetPrimsCount(FTrainDSACSACompressorFwdPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanGetPrimName(FTrainDSACSACompressorFwdPlan plan, uint32_t index,
+                                                                 const char** name);
 FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanGetPrimWs(FTrainDSACSACompressorFwdPlan plan, uint32_t index,
                                                                uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanExecutePrim(FTrainDSACSACompressorFwdPlan plan, uint32_t index,
                                                                  void* workspace, uint64_t workspace_bytes,
                                                                  FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanDestroy(FTrainDSACSACompressorFwdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdOpDestroy(FTrainDSACSACompressorFwd operation);
 
-typedef struct FTrainDSACSACompressorBwdStruct* FTrainDSACSACompressorBwd;
 typedef struct FTrainDSACSACompressorBwdPlanStruct* FTrainDSACSACompressorBwdPlan;
 
-FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdOpCreate(FTrainDSACSACompressorBwd* operation);
-FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanCreate(
-    FTrainDSACSACompressorBwd operation, FTrainStorageView kv, FTrainStorageView score, FTrainStorageView ape,
-    FTrainStorageView cu_seqlens, FTrainStorageView cu_seqlens_comp, FTrainStorageView grad_compressed,
-    FTrainStorageView grad_kv, FTrainStorageView grad_score, FTrainStorageView grad_ape, int64_t ratio,
-    int64_t head_dim, int64_t coff, FTrainDSACSACompressorBwdPlan* plan);
+typedef struct {
+    FTrainTensor kv;
+    FTrainTensor score;
+    FTrainTensor ape;
+    FTrainTensor cu_seqlens;
+    FTrainTensor cu_seqlens_comp;
+    FTrainTensor grad_compressed;
+    FTrainTensor grad_kv;
+    FTrainTensor grad_score;
+    FTrainTensor grad_ape;
+    int64_t ratio;
+    int64_t head_dim;
+    int64_t coff;
+} FTrainDSACSACompressorBwdArgs;
+
+FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanCreate(FTrainDSACSACompressorBwdPlan* plan,
+                                                            const FTrainDSACSACompressorBwdArgs* args);
+FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanDestroy(FTrainDSACSACompressorBwdPlan plan);
+FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanGetPrimsCount(FTrainDSACSACompressorBwdPlan plan, uint32_t* count);
+FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanGetPrimName(FTrainDSACSACompressorBwdPlan plan, uint32_t index,
+                                                                 const char** name);
 FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanGetPrimWs(FTrainDSACSACompressorBwdPlan plan, uint32_t index,
                                                                uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanExecutePrim(FTrainDSACSACompressorBwdPlan plan, uint32_t index,
                                                                  void* workspace, uint64_t workspace_bytes,
                                                                  FTrainStream stream);
-FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanDestroy(FTrainDSACSACompressorBwdPlan plan);
-FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdOpDestroy(FTrainDSACSACompressorBwd operation);
 
 }  // extern "C"
 
-namespace py = pybind11;
+using namespace ftrain_torch;
 
 namespace {
 
-class HipDeviceGuard final {
-  public:
-    explicit HipDeviceGuard(int device) {
-        if (hipGetDevice(&previous_) != hipSuccess || hipSetDevice(device) != hipSuccess) {
-            throw std::runtime_error("Cannot select the DSA HIP device");
-        }
-    }
-    ~HipDeviceGuard() { static_cast<void>(hipSetDevice(previous_)); }
-
-  private:
-    int previous_ = 0;
-};
-
-void check(FTrainStatus status) {
-    if (status != FTRAIN_STATUS_SUCCESS) {
-        throw std::runtime_error("DSA C API failed (status " + std::to_string(status) + "): " + ftrainGetLastMessage());
-    }
-}
-
-void require(bool condition, const std::string& message) {
-    if (!condition) { throw py::value_error(message); }
-}
-
-std::string shapeString(at::IntArrayRef shape) {
-    std::string result = "(";
-    for (size_t index = 0; index < shape.size(); ++index) {
-        result += (index == 0 ? "" : ", ") + std::to_string(shape[index]);
-    }
-    return result + (shape.size() == 1 ? ",)" : ")");
-}
-
-std::string dtypeName(at::ScalarType type) {
-    switch (type) {
-        case at::kFloat: return "FP32";
-        case at::kHalf: return "FP16";
-        case at::kBFloat16: return "BF16";
-        case at::kDouble: return "FP64";
-        case at::kInt: return "int32";
-        case at::kLong: return "int64";
-        case at::kBool: return "bool";
-        case at::kByte: return "uint8";
-        default: return "torch dtype " + std::to_string(static_cast<int>(type));
-    }
-}
-
-std::string describe(const at::Tensor& tensor) {
-    if (!tensor.defined()) { return "None"; }
-    return "a " + dtypeName(tensor.scalar_type()) + " tensor of shape " + shapeString(tensor.sizes()) +
-           (tensor.is_contiguous() ? "" : " with strides " + shapeString(tensor.strides())) + " on " +
-           tensor.device().str();
-}
-
-bool floating(const at::Tensor& tensor) {
-    const at::ScalarType type = tensor.scalar_type();
-    return type == at::kFloat || type == at::kHalf || type == at::kBFloat16;
-}
-
-void checkDeviceTensor(const char* function, const at::Tensor& tensor, const char* name) {
-    require(
-        tensor.defined() && tensor.layout() == at::kStrided && !tensor.is_nested() && tensor.is_cuda(),
-        std::string(function) + ": " + name + " must be a strided tensor on a cuda device; got " + describe(tensor));
-}
-
-void checkRank(const char* function, const at::Tensor& tensor, const char* name, int64_t rank, const char* expected) {
-    require(tensor.dim() == rank, std::string(function) + ": " + name + " must be " + std::to_string(rank) + "-D " +
-                                      expected + "; got " + describe(tensor));
-}
-
-void checkDtype(const char* function, const at::Tensor& tensor, const char* name, at::ScalarType type,
-                const char* expected) {
-    require(tensor.scalar_type() == type,
-            std::string(function) + ": " + name + " must be " + expected + "; got " + describe(tensor));
-}
-
-void checkFloating(const char* function, const at::Tensor& tensor, const char* name) {
-    require(floating(tensor),
-            std::string(function) + ": " + name + " must be FP32, FP16 or BF16; got " + describe(tensor));
-}
-
-void checkThdTensor(const char* function, const at::Tensor& tensor, const char* name, at::Device device) {
-    checkDeviceTensor(function, tensor, name);
-    require(tensor.device() == device, std::string(function) + ": " + name + " must be on " + device.str() +
-                                           ", the device of the call's leading tensor; got " + describe(tensor));
-    require(floating(tensor) || tensor.scalar_type() == at::kInt || tensor.scalar_type() == at::kLong ||
-                tensor.scalar_type() == at::kBool,
-            std::string(function) + ": " + name + " must be FP32, FP16, BF16, int32, int64 or bool; got " +
-                describe(tensor));
-}
-
-FTrainNumericType numericType(at::ScalarType type) {
-    switch (type) {
-        case at::kBFloat16: return FTRAIN_NUMERIC_TYPE_BF16;
-        case at::kHalf: return FTRAIN_NUMERIC_TYPE_FP16;
-        case at::kFloat: return FTRAIN_NUMERIC_TYPE_FP32;
-        case at::kInt: return FTRAIN_NUMERIC_TYPE_INT32;
-        case at::kLong: return FTRAIN_NUMERIC_TYPE_INT64;
-        case at::kBool: return FTRAIN_NUMERIC_TYPE_UINT8;
-        default: throw std::runtime_error("DSA bindings met a dtype they cannot describe");
-    }
-}
-
-// The SDK's form of an optional port a call leaves out, as common.h prescribes for
-// ftrainPatternAddThdAttentionIndices.
-FTrainStorageView absent(FTrainNumericType type) {
-    static constexpr int64_t empty = 0;
-    return {nullptr, &empty, nullptr, 1, type, FTRAIN_INDEX_TYPE_CONTINUOUS, false};
-}
-
-// An undefined tensor is an absent optional port, described with absent_type.
-class Port final {
-  public:
-    Port(const at::Tensor& tensor) : tensor_(tensor) {}
-    Port(const at::Tensor& tensor, FTrainNumericType absent_type) : tensor_(tensor), absent_type_(absent_type) {}
-    const at::Tensor& tensor() const { return tensor_; }
-    FTrainNumericType absent_type() const { return absent_type_; }
-
-  private:
-    at::Tensor tensor_;
-    FTrainNumericType absent_type_ = FTRAIN_NUMERIC_TYPE_INT32;
-};
-
-// The dimension and stride arrays the views point into must outlive the call.
-class PortViews final {
-  public:
-    PortViews(std::initializer_list<Port> tensors) {
-        for (const Port& port : tensors) {
-            const at::Tensor& tensor = port.tensor();
-            if (!tensor.defined()) {
-                native.push_back(absent(port.absent_type()));
-                continue;
-            }
-            dimensions_.emplace_back(tensor.sizes().begin(), tensor.sizes().end());
-            strides_.emplace_back(tensor.strides().begin(), tensor.strides().end());
-            const bool continuous            = tensor.is_contiguous();
-            const FTrainIndexType index_type = continuous ? FTRAIN_INDEX_TYPE_CONTINUOUS : FTRAIN_INDEX_TYPE_INVALID;
-            native.push_back({tensor.data_ptr(), dimensions_.back().data(),
-                              continuous ? nullptr : strides_.back().data(),
-                              static_cast<uint8_t>(dimensions_.back().size()), numericType(tensor.scalar_type()),
-                              index_type, false});
-        }
-    }
-
-    std::vector<FTrainStorageView> native;
-
-  private:
-    std::vector<std::vector<int64_t>> dimensions_;
-    std::vector<std::vector<int64_t>> strides_;
-};
-
-at::Tensor floats(at::IntArrayRef shape, at::Device device) {
-    return at::empty(shape, at::TensorOptions().dtype(at::kFloat).device(device));
-}
-
-at::Tensor ints(at::IntArrayRef shape, at::Device device) {
-    return at::empty(shape, at::TensorOptions().dtype(at::kInt).device(device));
-}
-
-template<typename Op, typename Plan, auto Create, auto DestroyOp, auto DestroyPlan, auto WorkspaceBytes, auto Execute>
-class DsaCall final {
-  public:
-    explicit DsaCall(at::Device device) : device_(device) {
-        FTrainStatus status = FTRAIN_STATUS_INTERNAL_ERROR;
-        {
-            py::gil_scoped_release release;
-            HipDeviceGuard guard(device_.index());
-            status = Create(&op_);
-        }
-        check(status);
-    }
-    DsaCall(const DsaCall&)            = delete;
-    DsaCall& operator=(const DsaCall&) = delete;
-    ~DsaCall() {
-        if (plan_ != nullptr) { static_cast<void>(DestroyPlan(plan_)); }
-        static_cast<void>(DestroyOp(op_));
-    }
-
-    template<typename Make>
-    void run(c10::Stream stream, Make make) {
-        FTrainStatus status = FTRAIN_STATUS_INTERNAL_ERROR;
-        {
-            py::gil_scoped_release release;
-            HipDeviceGuard guard(device_.index());
-            status = make(op_, &plan_);
-        }
-        check(status);
-        uint64_t bytes = 0;
-        {
-            py::gil_scoped_release release;
-            HipDeviceGuard guard(device_.index());
-            status = WorkspaceBytes(plan_, 0, &bytes);
-        }
-        check(status);
-        at::Tensor workspace;
-        if (bytes != 0) {
-            workspace = at::empty({static_cast<int64_t>(bytes)}, at::TensorOptions().dtype(at::kByte).device(device_));
-        }
-        {
-            py::gil_scoped_release release;
-            HipDeviceGuard guard(device_.index());
-            status = Execute(plan_, 0, bytes == 0 ? nullptr : workspace.data_ptr(), bytes,
-                             reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
-        }
-        check(status);
-    }
-
-  private:
-    at::Device device_;
-    Op op_     = nullptr;
-    Plan plan_ = nullptr;
-};
-
-using IndexerFwdCall =
-    DsaCall<FTrainDSAIndexerFwd, FTrainDSAIndexerFwdPlan, ftrainDSAIndexerFwdOpCreate, ftrainDSAIndexerFwdOpDestroy,
-            ftrainDSAIndexerFwdPlanDestroy, ftrainDSAIndexerFwdPlanGetPrimWs, ftrainDSAIndexerFwdPlanExecutePrim>;
-using IndexerFwdThdCall = DsaCall<FTrainDSAIndexerFwdThd, FTrainDSAIndexerFwdThdPlan, ftrainDSAIndexerFwdThdOpCreate,
-                                  ftrainDSAIndexerFwdThdOpDestroy, ftrainDSAIndexerFwdThdPlanDestroy,
-                                  ftrainDSAIndexerFwdThdPlanGetPrimWs, ftrainDSAIndexerFwdThdPlanExecutePrim>;
-using DenseIndexerScoreCall =
-    DsaCall<FTrainDSADenseIndexerScore, FTrainDSADenseIndexerScorePlan, ftrainDSADenseIndexerScoreOpCreate,
-            ftrainDSADenseIndexerScoreOpDestroy, ftrainDSADenseIndexerScorePlanDestroy,
-            ftrainDSADenseIndexerScorePlanGetPrimWs, ftrainDSADenseIndexerScorePlanExecutePrim>;
-using DenseIndexerScoreThdCall =
-    DsaCall<FTrainDSADenseIndexerScoreThd, FTrainDSADenseIndexerScoreThdPlan, ftrainDSADenseIndexerScoreThdOpCreate,
-            ftrainDSADenseIndexerScoreThdOpDestroy, ftrainDSADenseIndexerScoreThdPlanDestroy,
-            ftrainDSADenseIndexerScoreThdPlanGetPrimWs, ftrainDSADenseIndexerScoreThdPlanExecutePrim>;
-using DenseAttnScoreCall =
-    DsaCall<FTrainDSADenseAttnScore, FTrainDSADenseAttnScorePlan, ftrainDSADenseAttnScoreOpCreate,
-            ftrainDSADenseAttnScoreOpDestroy, ftrainDSADenseAttnScorePlanDestroy, ftrainDSADenseAttnScorePlanGetPrimWs,
-            ftrainDSADenseAttnScorePlanExecutePrim>;
-using DenseAttnScoreThdCall =
-    DsaCall<FTrainDSADenseAttnScoreThd, FTrainDSADenseAttnScoreThdPlan, ftrainDSADenseAttnScoreThdOpCreate,
-            ftrainDSADenseAttnScoreThdOpDestroy, ftrainDSADenseAttnScoreThdPlanDestroy,
-            ftrainDSADenseAttnScoreThdPlanGetPrimWs, ftrainDSADenseAttnScoreThdPlanExecutePrim>;
-using SparseIndexerPredictCall =
-    DsaCall<FTrainDSASparseIndexerPredict, FTrainDSASparseIndexerPredictPlan, ftrainDSASparseIndexerPredictOpCreate,
-            ftrainDSASparseIndexerPredictOpDestroy, ftrainDSASparseIndexerPredictPlanDestroy,
-            ftrainDSASparseIndexerPredictPlanGetPrimWs, ftrainDSASparseIndexerPredictPlanExecutePrim>;
-using SparseAttnTargetCall =
-    DsaCall<FTrainDSASparseAttnTarget, FTrainDSASparseAttnTargetPlan, ftrainDSASparseAttnTargetOpCreate,
-            ftrainDSASparseAttnTargetOpDestroy, ftrainDSASparseAttnTargetPlanDestroy,
-            ftrainDSASparseAttnTargetPlanGetPrimWs, ftrainDSASparseAttnTargetPlanExecutePrim>;
-using SparseAttnFwdCall = DsaCall<FTrainDSASparseAttnFwd, FTrainDSASparseAttnFwdPlan, ftrainDSASparseAttnFwdOpCreate,
-                                  ftrainDSASparseAttnFwdOpDestroy, ftrainDSASparseAttnFwdPlanDestroy,
-                                  ftrainDSASparseAttnFwdPlanGetPrimWs, ftrainDSASparseAttnFwdPlanExecutePrim>;
-using SparseAttnFwdIndexerCall =
-    DsaCall<FTrainDSASparseAttnFwdIndexer, FTrainDSASparseAttnFwdIndexerPlan, ftrainDSASparseAttnFwdIndexerOpCreate,
-            ftrainDSASparseAttnFwdIndexerOpDestroy, ftrainDSASparseAttnFwdIndexerPlanDestroy,
-            ftrainDSASparseAttnFwdIndexerPlanGetPrimWs, ftrainDSASparseAttnFwdIndexerPlanExecutePrim>;
-using SparseAttnBwdCall = DsaCall<FTrainDSASparseAttnBwd, FTrainDSASparseAttnBwdPlan, ftrainDSASparseAttnBwdOpCreate,
-                                  ftrainDSASparseAttnBwdOpDestroy, ftrainDSASparseAttnBwdPlanDestroy,
-                                  ftrainDSASparseAttnBwdPlanGetPrimWs, ftrainDSASparseAttnBwdPlanExecutePrim>;
-using IndexerBwdSparseCall =
-    DsaCall<FTrainDSAIndexerBwdSparse, FTrainDSAIndexerBwdSparsePlan, ftrainDSAIndexerBwdSparseOpCreate,
-            ftrainDSAIndexerBwdSparseOpDestroy, ftrainDSAIndexerBwdSparsePlanDestroy,
-            ftrainDSAIndexerBwdSparsePlanGetPrimWs, ftrainDSAIndexerBwdSparsePlanExecutePrim>;
-using IndexerBwdDenseCall =
-    DsaCall<FTrainDSAIndexerBwdDense, FTrainDSAIndexerBwdDensePlan, ftrainDSAIndexerBwdDenseOpCreate,
-            ftrainDSAIndexerBwdDenseOpDestroy, ftrainDSAIndexerBwdDensePlanDestroy,
-            ftrainDSAIndexerBwdDensePlanGetPrimWs, ftrainDSAIndexerBwdDensePlanExecutePrim>;
-using IndexerBwdDenseThdCall =
-    DsaCall<FTrainDSAIndexerBwdDenseThd, FTrainDSAIndexerBwdDenseThdPlan, ftrainDSAIndexerBwdDenseThdOpCreate,
-            ftrainDSAIndexerBwdDenseThdOpDestroy, ftrainDSAIndexerBwdDenseThdPlanDestroy,
-            ftrainDSAIndexerBwdDenseThdPlanGetPrimWs, ftrainDSAIndexerBwdDenseThdPlanExecutePrim>;
-using IndexerTopKCall =
-    DsaCall<FTrainDSAIndexerTopK, FTrainDSAIndexerTopKPlan, ftrainDSAIndexerTopKOpCreate, ftrainDSAIndexerTopKOpDestroy,
-            ftrainDSAIndexerTopKPlanDestroy, ftrainDSAIndexerTopKPlanGetPrimWs, ftrainDSAIndexerTopKPlanExecutePrim>;
-using ThdCompressorCompactFwdCall =
-    DsaCall<FTrainDSAThdCompressorCompactFwd, FTrainDSAThdCompressorCompactFwdPlan,
-            ftrainDSAThdCompressorCompactFwdOpCreate, ftrainDSAThdCompressorCompactFwdOpDestroy,
-            ftrainDSAThdCompressorCompactFwdPlanDestroy, ftrainDSAThdCompressorCompactFwdPlanGetPrimWs,
-            ftrainDSAThdCompressorCompactFwdPlanExecutePrim>;
-using ThdCompressorCompactBwdCall =
-    DsaCall<FTrainDSAThdCompressorCompactBwd, FTrainDSAThdCompressorCompactBwdPlan,
-            ftrainDSAThdCompressorCompactBwdOpCreate, ftrainDSAThdCompressorCompactBwdOpDestroy,
-            ftrainDSAThdCompressorCompactBwdPlanDestroy, ftrainDSAThdCompressorCompactBwdPlanGetPrimWs,
-            ftrainDSAThdCompressorCompactBwdPlanExecutePrim>;
-using ThdCompressorRankRowCall =
-    DsaCall<FTrainDSAThdCompressorRankRow, FTrainDSAThdCompressorRankRowPlan, ftrainDSAThdCompressorRankRowOpCreate,
-            ftrainDSAThdCompressorRankRowOpDestroy, ftrainDSAThdCompressorRankRowPlanDestroy,
-            ftrainDSAThdCompressorRankRowPlanGetPrimWs, ftrainDSAThdCompressorRankRowPlanExecutePrim>;
-using ThdAttentionIndicesCall =
-    DsaCall<FTrainDSAThdAttentionIndices, FTrainDSAThdAttentionIndicesPlan, ftrainDSAThdAttentionIndicesOpCreate,
-            ftrainDSAThdAttentionIndicesOpDestroy, ftrainDSAThdAttentionIndicesPlanDestroy,
-            ftrainDSAThdAttentionIndicesPlanGetPrimWs, ftrainDSAThdAttentionIndicesPlanExecutePrim>;
-using CompactifyCall =
-    DsaCall<FTrainDSACompactify, FTrainDSACompactifyPlan, ftrainDSACompactifyOpCreate, ftrainDSACompactifyOpDestroy,
-            ftrainDSACompactifyPlanDestroy, ftrainDSACompactifyPlanGetPrimWs, ftrainDSACompactifyPlanExecutePrim>;
-using CSACompressorFwdCall =
-    DsaCall<FTrainDSACSACompressorFwd, FTrainDSACSACompressorFwdPlan, ftrainDSACSACompressorFwdOpCreate,
-            ftrainDSACSACompressorFwdOpDestroy, ftrainDSACSACompressorFwdPlanDestroy,
-            ftrainDSACSACompressorFwdPlanGetPrimWs, ftrainDSACSACompressorFwdPlanExecutePrim>;
-using CSACompressorBwdCall =
-    DsaCall<FTrainDSACSACompressorBwd, FTrainDSACSACompressorBwdPlan, ftrainDSACSACompressorBwdOpCreate,
-            ftrainDSACSACompressorBwdOpDestroy, ftrainDSACSACompressorBwdPlanDestroy,
-            ftrainDSACSACompressorBwdPlanGetPrimWs, ftrainDSACSACompressorBwdPlanExecutePrim>;
-
-void checkPrefixes(const char* function, const at::Tensor& cu_seqlens_q, const char* q_name,
-                   const at::Tensor& cu_seqlens_kv, const char* kv_name,
-                   const std::optional<at::Tensor>& q_causal_offsets) {
-    checkDeviceTensor(function, cu_seqlens_q, q_name);
-    checkDtype(function, cu_seqlens_q, q_name, at::kInt, "int32");
-    checkDeviceTensor(function, cu_seqlens_kv, kv_name);
-    checkDtype(function, cu_seqlens_kv, kv_name, at::kInt, "int32");
-    if (q_causal_offsets) {
-        checkDeviceTensor(function, *q_causal_offsets, "q_causal_offsets");
-        checkDtype(function, *q_causal_offsets, "q_causal_offsets", at::kInt, "int32");
-    }
-}
-
-struct GradLoss {
-    // The host form's view points into this object, which must outlive the call.
-    FTrainStorageView view() const {
-        if (tensor.defined()) {
-            return {
-                tensor.data_ptr(), nullptr, nullptr, 0, FTRAIN_NUMERIC_TYPE_FP32, FTRAIN_INDEX_TYPE_CONTINUOUS, false};
-        }
-        return {const_cast<float*>(&value),   nullptr, nullptr, 0, FTRAIN_NUMERIC_TYPE_FP32,
-                FTRAIN_INDEX_TYPE_CONTINUOUS, true};
-    }
-
-    at::Tensor tensor;
-    float value = 1.0F;
-};
-
-// torch registers no pybind class for its tensors, so an isinstance query does not recognize them
-// and torch's own caster is asked.
-bool asTensor(const py::object& object, at::Tensor& tensor) {
-    py::detail::type_caster<at::Tensor> caster;
-    if (!caster.load(object, false)) { return false; }
-    tensor = caster;
-    return true;
-}
-
-void checkOneElement(const at::Tensor& tensor, const char* function) {
-    require(tensor.numel() == 1, std::string(function) + ": grad_loss must hold one element; got " + describe(tensor));
-}
-
-float hostNumber(const py::object& grad_loss, const char* function) {
-    try {
-        return static_cast<float>(grad_loss.cast<double>());
-    }
-    catch (const py::cast_error&) {
-        throw py::type_error(std::string(function) + ": grad_loss must be a number or a tensor holding one element");
-    }
-}
-
-GradLoss gradLoss(const py::object& grad_loss, const char* function, const at::Device& device) {
-    GradLoss loss;
-    at::Tensor tensor;
-    if (asTensor(grad_loss, tensor)) {
-        checkOneElement(tensor, function);
-        if (tensor.is_cuda()) {
-            require(tensor.device() == device, std::string(function) + ": grad_loss must be on " + device.str() +
-                                                   ", the device of index_q; got " + describe(tensor));
-            loss.tensor = tensor.to(at::kFloat);
-            return loss;
-        }
-        loss.value = static_cast<float>(tensor.item<double>());
-        return loss;
-    }
-    loss.value = hostNumber(grad_loss, function);
-    return loss;
-}
+using IndexerFwdPlan    = Plan<FTrainDSAIndexerFwdPlan, FTrainDSAIndexerFwdArgs, ftrainDSAIndexerFwdPlanCreate,
+                               ftrainDSAIndexerFwdPlanDestroy>;
+using IndexerFwdThdPlan = Plan<FTrainDSAIndexerFwdThdPlan, FTrainDSAIndexerFwdThdArgs, ftrainDSAIndexerFwdThdPlanCreate,
+                               ftrainDSAIndexerFwdThdPlanDestroy>;
+using DenseIndexerScorePlan = Plan<FTrainDSADenseIndexerScorePlan, FTrainDSADenseIndexerScoreArgs,
+                                   ftrainDSADenseIndexerScorePlanCreate, ftrainDSADenseIndexerScorePlanDestroy>;
+using DenseIndexerScoreThdPlan =
+    Plan<FTrainDSADenseIndexerScoreThdPlan, FTrainDSADenseIndexerScoreThdArgs, ftrainDSADenseIndexerScoreThdPlanCreate,
+         ftrainDSADenseIndexerScoreThdPlanDestroy>;
+using DenseAttnScorePlan    = Plan<FTrainDSADenseAttnScorePlan, FTrainDSADenseAttnScoreArgs,
+                                   ftrainDSADenseAttnScorePlanCreate, ftrainDSADenseAttnScorePlanDestroy>;
+using DenseAttnScoreThdPlan = Plan<FTrainDSADenseAttnScoreThdPlan, FTrainDSADenseAttnScoreThdArgs,
+                                   ftrainDSADenseAttnScoreThdPlanCreate, ftrainDSADenseAttnScoreThdPlanDestroy>;
+using SparseIndexerPredictPlan =
+    Plan<FTrainDSASparseIndexerPredictPlan, FTrainDSASparseIndexerPredictArgs, ftrainDSASparseIndexerPredictPlanCreate,
+         ftrainDSASparseIndexerPredictPlanDestroy>;
+using SparseAttnTargetPlan = Plan<FTrainDSASparseAttnTargetPlan, FTrainDSASparseAttnTargetArgs,
+                                  ftrainDSASparseAttnTargetPlanCreate, ftrainDSASparseAttnTargetPlanDestroy>;
+using SparseAttnFwdPlan = Plan<FTrainDSASparseAttnFwdPlan, FTrainDSASparseAttnFwdArgs, ftrainDSASparseAttnFwdPlanCreate,
+                               ftrainDSASparseAttnFwdPlanDestroy>;
+using SparseAttnFwdIndexerPlan =
+    Plan<FTrainDSASparseAttnFwdIndexerPlan, FTrainDSASparseAttnFwdIndexerArgs, ftrainDSASparseAttnFwdIndexerPlanCreate,
+         ftrainDSASparseAttnFwdIndexerPlanDestroy>;
+using SparseAttnBwdPlan = Plan<FTrainDSASparseAttnBwdPlan, FTrainDSASparseAttnBwdArgs, ftrainDSASparseAttnBwdPlanCreate,
+                               ftrainDSASparseAttnBwdPlanDestroy>;
+using IndexerBwdSparsePlan   = Plan<FTrainDSAIndexerBwdSparsePlan, FTrainDSAIndexerBwdSparseArgs,
+                                    ftrainDSAIndexerBwdSparsePlanCreate, ftrainDSAIndexerBwdSparsePlanDestroy>;
+using IndexerBwdDensePlan    = Plan<FTrainDSAIndexerBwdDensePlan, FTrainDSAIndexerBwdDenseArgs,
+                                    ftrainDSAIndexerBwdDensePlanCreate, ftrainDSAIndexerBwdDensePlanDestroy>;
+using IndexerBwdDenseThdPlan = Plan<FTrainDSAIndexerBwdDenseThdPlan, FTrainDSAIndexerBwdDenseThdArgs,
+                                    ftrainDSAIndexerBwdDenseThdPlanCreate, ftrainDSAIndexerBwdDenseThdPlanDestroy>;
+using IndexerTopKPlan        = Plan<FTrainDSAIndexerTopKPlan, FTrainDSAIndexerTopKArgs, ftrainDSAIndexerTopKPlanCreate,
+                                    ftrainDSAIndexerTopKPlanDestroy>;
+using ThdCompressorCompactFwdPlan =
+    Plan<FTrainDSAThdCompressorCompactFwdPlan, FTrainDSAThdCompressorCompactFwdArgs,
+         ftrainDSAThdCompressorCompactFwdPlanCreate, ftrainDSAThdCompressorCompactFwdPlanDestroy>;
+using ThdCompressorCompactBwdPlan =
+    Plan<FTrainDSAThdCompressorCompactBwdPlan, FTrainDSAThdCompressorCompactBwdArgs,
+         ftrainDSAThdCompressorCompactBwdPlanCreate, ftrainDSAThdCompressorCompactBwdPlanDestroy>;
+using ThdCompressorRankRowPlan =
+    Plan<FTrainDSAThdCompressorRankRowPlan, FTrainDSAThdCompressorRankRowArgs, ftrainDSAThdCompressorRankRowPlanCreate,
+         ftrainDSAThdCompressorRankRowPlanDestroy>;
+using ThdAttentionIndicesPlan = Plan<FTrainDSAThdAttentionIndicesPlan, FTrainDSAThdAttentionIndicesArgs,
+                                     ftrainDSAThdAttentionIndicesPlanCreate, ftrainDSAThdAttentionIndicesPlanDestroy>;
+using CompactifyPlan          = Plan<FTrainDSACompactifyPlan, FTrainDSACompactifyArgs, ftrainDSACompactifyPlanCreate,
+                                     ftrainDSACompactifyPlanDestroy>;
+using CSACompressorFwdPlan    = Plan<FTrainDSACSACompressorFwdPlan, FTrainDSACSACompressorFwdArgs,
+                                     ftrainDSACSACompressorFwdPlanCreate, ftrainDSACSACompressorFwdPlanDestroy>;
+using CSACompressorBwdPlan    = Plan<FTrainDSACSACompressorBwdPlan, FTrainDSACSACompressorBwdArgs,
+                                     ftrainDSACSACompressorBwdPlanCreate, ftrainDSACSACompressorBwdPlanDestroy>;
 
 at::Tensor indexerFwd(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w, int64_t ratio, double sm_scale) {
-    checkDeviceTensor("indexer_fwd", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("indexer_fwd", k, "k");
-    checkDeviceTensor("indexer_fwd", w, "w");
-    checkRank("indexer_fwd", q, "q", 4, "[B,Sq,Hq,D]");
-    checkRank("indexer_fwd", k, "k", 4, "[B,Sk,1,D]");
-    checkRank("indexer_fwd", w, "w", 3, "[B,Sq,Hq]");
-    at::Tensor scores = floats({q.size(0), q.size(1), k.size(1)}, device);
-    checkFloating("indexer_fwd", q, "q");
-    checkFloating("indexer_fwd", k, "k");
-    checkFloating("indexer_fwd", w, "w");
+    REQUIRE(q.is_cuda(), "indexer_fwd: q must be a tensor on a cuda device");
+    REQUIRE(k.is_cuda(), "indexer_fwd: k must be a tensor on a cuda device");
+    REQUIRE(w.is_cuda(), "indexer_fwd: w must be a tensor on a cuda device");
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, k, w, scores}
-    };
-    IndexerFwdCall(device).run(stream, [&](FTrainDSAIndexerFwd operation, FTrainDSAIndexerFwdPlan* plan) {
-        return ftrainDSAIndexerFwdPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                             views.native[3], ratio, static_cast<float>(sm_scale), plan);
-    });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor scores = emptyOnCurrentDevice({q.size(0), q.size(1), k.size(1)}, at::kFloat);
+
+    const FTrainDSAIndexerFwdArgs args{asFTrainTensor(q),
+                                       asFTrainTensor(k),
+                                       asFTrainTensor(w),
+                                       asFTrainTensor(scores),
+                                       ratio,
+                                       static_cast<float>(sm_scale)};
+
+    IndexerFwdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerFwdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "indexer_fwd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSAIndexerFwdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return scores;
 }
 
 at::Tensor indexerFwdThd(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w, const at::Tensor& cu_seqlens_q,
                          const at::Tensor& cu_seqlens_kv, int64_t ratio, double sm_scale, int64_t max_seqlen_kv,
                          const std::optional<at::Tensor>& q_causal_offsets) {
-    checkDeviceTensor("indexer_fwd_thd", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("indexer_fwd_thd", k, "k");
-    checkDeviceTensor("indexer_fwd_thd", w, "w");
-    checkPrefixes("indexer_fwd_thd", cu_seqlens_q, "cu_seqlens_q", cu_seqlens_kv, "cu_seqlens_kv", q_causal_offsets);
-    checkRank("indexer_fwd_thd", q, "q", 3, "[Tq,Hq,D]");
-    checkRank("indexer_fwd_thd", k, "k", 3, "[Tk,1,D]");
-    checkRank("indexer_fwd_thd", w, "w", 2, "[Tq,Hq]");
-    require(max_seqlen_kv > 0, "indexer_fwd_thd: max_seqlen_kv must be positive; got " + std::to_string(max_seqlen_kv));
-    at::Tensor scores = floats({q.size(0), max_seqlen_kv}, device);
-    checkFloating("indexer_fwd_thd", q, "q");
-    checkFloating("indexer_fwd_thd", k, "k");
-    checkFloating("indexer_fwd_thd", w, "w");
+    REQUIRE(q.is_cuda(), "indexer_fwd_thd: q must be a tensor on a cuda device");
+    REQUIRE(k.is_cuda(), "indexer_fwd_thd: k must be a tensor on a cuda device");
+    REQUIRE(w.is_cuda(), "indexer_fwd_thd: w must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_q.is_cuda(), "indexer_fwd_thd: cu_seqlens_q must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_kv.is_cuda(), "indexer_fwd_thd: cu_seqlens_kv must be a tensor on a cuda device");
+    if (q_causal_offsets) {
+        REQUIRE(q_causal_offsets->is_cuda(), "indexer_fwd_thd: q_causal_offsets must be a tensor on a cuda device");
+    }
+    REQUIRE(max_seqlen_kv > 0, "indexer_fwd_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, k, w, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets.value_or(at::Tensor()), scores}
-    };
-    IndexerFwdThdCall(device).run(stream, [&](FTrainDSAIndexerFwdThd operation, FTrainDSAIndexerFwdThdPlan* plan) {
-        return ftrainDSAIndexerFwdThdPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                views.native[3], views.native[4], views.native[5], views.native[6],
-                                                ratio, static_cast<float>(sm_scale), max_seqlen_kv, plan);
-    });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor scores = emptyOnCurrentDevice({q.size(0), max_seqlen_kv}, at::kFloat);
+
+    const std::optional<FTrainTensor> offsets =
+        q_causal_offsets ? std::optional(asFTrainTensor(*q_causal_offsets)) : std::nullopt;
+    const FTrainDSAIndexerFwdThdArgs args{asFTrainTensor(q),
+                                          asFTrainTensor(k),
+                                          asFTrainTensor(w),
+                                          asFTrainTensor(cu_seqlens_q),
+                                          asFTrainTensor(cu_seqlens_kv),
+                                          offsets ? &*offsets : nullptr,
+                                          asFTrainTensor(scores),
+                                          ratio,
+                                          static_cast<float>(sm_scale),
+                                          max_seqlen_kv};
+
+    IndexerFwdThdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerFwdThdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "indexer_fwd_thd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerFwdThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSAIndexerFwdThdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return scores;
 }
 
 std::vector<at::Tensor> denseIndexerScore(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w, int64_t ratio,
                                           double sm_scale) {
-    checkDeviceTensor("dense_indexer_score", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("dense_indexer_score", k, "k");
-    checkDeviceTensor("dense_indexer_score", w, "w");
-    checkRank("dense_indexer_score", q, "q", 4, "[B,Sq,Hq,D]");
-    checkRank("dense_indexer_score", k, "k", 4, "[B,Sk,1,D]");
-    checkRank("dense_indexer_score", w, "w", 3, "[B,Sq,Hq]");
-    at::Tensor out   = floats({q.size(0), q.size(1), k.size(1)}, device);
-    at::Tensor denom = floats({q.size(0), q.size(1)}, device);
-    checkFloating("dense_indexer_score", q, "q");
-    checkFloating("dense_indexer_score", k, "k");
-    checkFloating("dense_indexer_score", w, "w");
+    REQUIRE(q.is_cuda(), "dense_indexer_score: q must be a tensor on a cuda device");
+    REQUIRE(k.is_cuda(), "dense_indexer_score: k must be a tensor on a cuda device");
+    REQUIRE(w.is_cuda(), "dense_indexer_score: w must be a tensor on a cuda device");
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, k, w, out, denom}
-    };
-    DenseIndexerScoreCall(device).run(
-        stream, [&](FTrainDSADenseIndexerScore operation, FTrainDSADenseIndexerScorePlan* plan) {
-            return ftrainDSADenseIndexerScorePlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                        views.native[3], views.native[4], ratio,
-                                                        static_cast<float>(sm_scale), plan);
-        });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor out   = emptyOnCurrentDevice({q.size(0), q.size(1), k.size(1)}, at::kFloat);
+    at::Tensor denom = emptyOnCurrentDevice({q.size(0), q.size(1)}, at::kFloat);
+
+    const FTrainDSADenseIndexerScoreArgs args{asFTrainTensor(q),
+                                              asFTrainTensor(k),
+                                              asFTrainTensor(w),
+                                              asFTrainTensor(out),
+                                              asFTrainTensor(denom),
+                                              ratio,
+                                              static_cast<float>(sm_scale)};
+
+    DenseIndexerScorePlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSADenseIndexerScorePlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "dense_indexer_score: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSADenseIndexerScorePlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSADenseIndexerScorePlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -848,59 +837,106 @@ std::vector<at::Tensor> denseIndexerScoreThd(const at::Tensor& q, const at::Tens
                                              const at::Tensor& cu_seqlens_q, const at::Tensor& cu_seqlens_kv,
                                              int64_t ratio, double sm_scale, int64_t max_seqlen_kv,
                                              const std::optional<at::Tensor>& q_causal_offsets) {
-    checkDeviceTensor("dense_indexer_score_thd", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("dense_indexer_score_thd", k, "k");
-    checkDeviceTensor("dense_indexer_score_thd", w, "w");
-    checkPrefixes("dense_indexer_score_thd", cu_seqlens_q, "cu_seqlens_q", cu_seqlens_kv, "cu_seqlens_kv",
-                  q_causal_offsets);
-    checkRank("dense_indexer_score_thd", q, "q", 3, "[Tq,Hq,D]");
-    checkRank("dense_indexer_score_thd", k, "k", 3, "[Tk,1,D]");
-    checkRank("dense_indexer_score_thd", w, "w", 2, "[Tq,Hq]");
-    require(max_seqlen_kv > 0,
-            "dense_indexer_score_thd: max_seqlen_kv must be positive; got " + std::to_string(max_seqlen_kv));
-    at::Tensor out   = floats({q.size(0), max_seqlen_kv}, device);
-    at::Tensor denom = floats({q.size(0)}, device);
-    checkFloating("dense_indexer_score_thd", q, "q");
-    checkFloating("dense_indexer_score_thd", k, "k");
-    checkFloating("dense_indexer_score_thd", w, "w");
+    REQUIRE(q.is_cuda(), "dense_indexer_score_thd: q must be a tensor on a cuda device");
+    REQUIRE(k.is_cuda(), "dense_indexer_score_thd: k must be a tensor on a cuda device");
+    REQUIRE(w.is_cuda(), "dense_indexer_score_thd: w must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_q.is_cuda(), "dense_indexer_score_thd: cu_seqlens_q must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_kv.is_cuda(), "dense_indexer_score_thd: cu_seqlens_kv must be a tensor on a cuda device");
+    if (q_causal_offsets) {
+        REQUIRE(q_causal_offsets->is_cuda(),
+                "dense_indexer_score_thd: q_causal_offsets must be a tensor on a cuda device");
+    }
+    REQUIRE(max_seqlen_kv > 0, "dense_indexer_score_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, k, w, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets.value_or(at::Tensor()), out, denom}
-    };
-    DenseIndexerScoreThdCall(device).run(
-        stream, [&](FTrainDSADenseIndexerScoreThd operation, FTrainDSADenseIndexerScoreThdPlan* plan) {
-            return ftrainDSADenseIndexerScoreThdPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                           views.native[3], views.native[4], views.native[5],
-                                                           views.native[6], views.native[7], ratio,
-                                                           static_cast<float>(sm_scale), max_seqlen_kv, plan);
-        });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor out   = emptyOnCurrentDevice({q.size(0), max_seqlen_kv}, at::kFloat);
+    at::Tensor denom = emptyOnCurrentDevice({q.size(0)}, at::kFloat);
+
+    const std::optional<FTrainTensor> offsets =
+        q_causal_offsets ? std::optional(asFTrainTensor(*q_causal_offsets)) : std::nullopt;
+    const FTrainDSADenseIndexerScoreThdArgs args{asFTrainTensor(q),
+                                                 asFTrainTensor(k),
+                                                 asFTrainTensor(w),
+                                                 asFTrainTensor(cu_seqlens_q),
+                                                 asFTrainTensor(cu_seqlens_kv),
+                                                 offsets ? &*offsets : nullptr,
+                                                 asFTrainTensor(out),
+                                                 asFTrainTensor(denom),
+                                                 ratio,
+                                                 static_cast<float>(sm_scale),
+                                                 max_seqlen_kv};
+
+    DenseIndexerScoreThdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSADenseIndexerScoreThdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "dense_indexer_score_thd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSADenseIndexerScoreThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSADenseIndexerScoreThdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
 std::vector<at::Tensor> denseAttnScore(const at::Tensor& q, const at::Tensor& k, const at::Tensor& lse, int64_t ratio,
                                        double softmax_scale) {
-    checkDeviceTensor("dense_attn_score", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("dense_attn_score", k, "k");
-    checkDeviceTensor("dense_attn_score", lse, "lse");
-    checkRank("dense_attn_score", q, "q", 4, "[B,Sq,Hq,D]");
-    checkRank("dense_attn_score", k, "k", 4, "[B,Sk,1,D]");
-    checkRank("dense_attn_score", lse, "lse", 3, "[B,Sq,Hq]");
-    at::Tensor out   = floats({q.size(0), q.size(1), k.size(1)}, device);
-    at::Tensor denom = floats({q.size(0), q.size(1)}, device);
-    checkDtype("dense_attn_score", lse, "lse", at::kFloat, "FP32");
-    checkFloating("dense_attn_score", q, "q");
-    checkFloating("dense_attn_score", k, "k");
+    REQUIRE(q.is_cuda(), "dense_attn_score: q must be a tensor on a cuda device");
+    REQUIRE(k.is_cuda(), "dense_attn_score: k must be a tensor on a cuda device");
+    REQUIRE(lse.is_cuda(), "dense_attn_score: lse must be a tensor on a cuda device");
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, k, lse, out, denom}
-    };
-    DenseAttnScoreCall(device).run(stream, [&](FTrainDSADenseAttnScore operation, FTrainDSADenseAttnScorePlan* plan) {
-        return ftrainDSADenseAttnScorePlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                 views.native[3], views.native[4], ratio,
-                                                 static_cast<float>(softmax_scale), plan);
-    });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor out   = emptyOnCurrentDevice({q.size(0), q.size(1), k.size(1)}, at::kFloat);
+    at::Tensor denom = emptyOnCurrentDevice({q.size(0), q.size(1)}, at::kFloat);
+
+    const FTrainDSADenseAttnScoreArgs args{asFTrainTensor(q),
+                                           asFTrainTensor(k),
+                                           asFTrainTensor(lse),
+                                           asFTrainTensor(out),
+                                           asFTrainTensor(denom),
+                                           ratio,
+                                           static_cast<float>(softmax_scale)};
+
+    DenseAttnScorePlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSADenseAttnScorePlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "dense_attn_score: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSADenseAttnScorePlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSADenseAttnScorePlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -908,33 +944,60 @@ std::vector<at::Tensor> denseAttnScoreThd(const at::Tensor& q, const at::Tensor&
                                           const at::Tensor& cu_seqlens_q, const at::Tensor& cu_seqlens_kv,
                                           int64_t ratio, double softmax_scale, int64_t max_seqlen_kv,
                                           const std::optional<at::Tensor>& q_causal_offsets) {
-    checkDeviceTensor("dense_attn_score_thd", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("dense_attn_score_thd", k, "k");
-    checkDeviceTensor("dense_attn_score_thd", lse, "lse");
-    checkPrefixes("dense_attn_score_thd", cu_seqlens_q, "cu_seqlens_q", cu_seqlens_kv, "cu_seqlens_kv",
-                  q_causal_offsets);
-    checkRank("dense_attn_score_thd", q, "q", 3, "[Tq,Hq,D]");
-    checkRank("dense_attn_score_thd", k, "k", 3, "[Tk,1,D]");
-    checkRank("dense_attn_score_thd", lse, "lse", 2, "[Tq,Hq]");
-    require(max_seqlen_kv > 0,
-            "dense_attn_score_thd: max_seqlen_kv must be positive; got " + std::to_string(max_seqlen_kv));
-    at::Tensor out   = floats({q.size(0), max_seqlen_kv}, device);
-    at::Tensor denom = floats({q.size(0)}, device);
-    checkDtype("dense_attn_score_thd", lse, "lse", at::kFloat, "FP32");
-    checkFloating("dense_attn_score_thd", q, "q");
-    checkFloating("dense_attn_score_thd", k, "k");
+    REQUIRE(q.is_cuda(), "dense_attn_score_thd: q must be a tensor on a cuda device");
+    REQUIRE(k.is_cuda(), "dense_attn_score_thd: k must be a tensor on a cuda device");
+    REQUIRE(lse.is_cuda(), "dense_attn_score_thd: lse must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_q.is_cuda(), "dense_attn_score_thd: cu_seqlens_q must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_kv.is_cuda(), "dense_attn_score_thd: cu_seqlens_kv must be a tensor on a cuda device");
+    if (q_causal_offsets) {
+        REQUIRE(q_causal_offsets->is_cuda(),
+                "dense_attn_score_thd: q_causal_offsets must be a tensor on a cuda device");
+    }
+    REQUIRE(max_seqlen_kv > 0, "dense_attn_score_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, k, lse, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets.value_or(at::Tensor()), out, denom}
-    };
-    DenseAttnScoreThdCall(device).run(
-        stream, [&](FTrainDSADenseAttnScoreThd operation, FTrainDSADenseAttnScoreThdPlan* plan) {
-            return ftrainDSADenseAttnScoreThdPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                        views.native[3], views.native[4], views.native[5],
-                                                        views.native[6], views.native[7], ratio,
-                                                        static_cast<float>(softmax_scale), max_seqlen_kv, plan);
-        });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor out   = emptyOnCurrentDevice({q.size(0), max_seqlen_kv}, at::kFloat);
+    at::Tensor denom = emptyOnCurrentDevice({q.size(0)}, at::kFloat);
+
+    const std::optional<FTrainTensor> offsets =
+        q_causal_offsets ? std::optional(asFTrainTensor(*q_causal_offsets)) : std::nullopt;
+    const FTrainDSADenseAttnScoreThdArgs args{asFTrainTensor(q),
+                                              asFTrainTensor(k),
+                                              asFTrainTensor(lse),
+                                              asFTrainTensor(cu_seqlens_q),
+                                              asFTrainTensor(cu_seqlens_kv),
+                                              offsets ? &*offsets : nullptr,
+                                              asFTrainTensor(out),
+                                              asFTrainTensor(denom),
+                                              ratio,
+                                              static_cast<float>(softmax_scale),
+                                              max_seqlen_kv};
+
+    DenseAttnScoreThdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSADenseAttnScoreThdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "dense_attn_score_thd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSADenseAttnScoreThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSADenseAttnScoreThdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -943,43 +1006,62 @@ std::vector<at::Tensor> denseAttnScoreThd(const at::Tensor& q, const at::Tensor&
 std::vector<at::Tensor> indexerBwdDense(const at::Tensor& index_q, const at::Tensor& weights, const at::Tensor& index_k,
                                         const at::Tensor& attn_score, const at::Tensor& attn_l1norm,
                                         const at::Tensor& index_score, const at::Tensor& index_lse, double sm_scale,
-                                        double loss_coeff, const py::object& grad_loss, int64_t ratio) {
-    checkDeviceTensor("indexer_bwd_dense", index_q, "index_q");
-    const at::Device device = index_q.device();
-    GradLoss loss           = gradLoss(grad_loss, "indexer_bwd_dense", device);
-    checkDeviceTensor("indexer_bwd_dense", weights, "weights");
-    checkDeviceTensor("indexer_bwd_dense", index_k, "index_k");
-    checkDeviceTensor("indexer_bwd_dense", attn_score, "attn_score");
-    checkDeviceTensor("indexer_bwd_dense", attn_l1norm, "attn_l1norm");
-    checkDeviceTensor("indexer_bwd_dense", index_score, "index_score");
-    checkDeviceTensor("indexer_bwd_dense", index_lse, "index_lse");
-    checkRank("indexer_bwd_dense", index_q, "index_q", 4, "[B,Sq,H,D]");
-    checkRank("indexer_bwd_dense", weights, "weights", 3, "[B,Sq,H]");
-    checkRank("indexer_bwd_dense", index_k, "index_k", 3, "[B,Sk,D]");
-    checkRank("indexer_bwd_dense", attn_score, "attn_score", 3, "[B,Sq,Sk]");
-    checkRank("indexer_bwd_dense", index_lse, "index_lse", 2, "[B,Sq]");
+                                        double loss_coeff, const at::Tensor& grad_loss, int64_t ratio) {
+    REQUIRE(index_q.is_cuda(), "indexer_bwd_dense: index_q must be a tensor on a cuda device");
+    REQUIRE(weights.is_cuda(), "indexer_bwd_dense: weights must be a tensor on a cuda device");
+    REQUIRE(index_k.is_cuda(), "indexer_bwd_dense: index_k must be a tensor on a cuda device");
+    REQUIRE(attn_score.is_cuda(), "indexer_bwd_dense: attn_score must be a tensor on a cuda device");
+    REQUIRE(attn_l1norm.is_cuda(), "indexer_bwd_dense: attn_l1norm must be a tensor on a cuda device");
+    REQUIRE(index_score.is_cuda(), "indexer_bwd_dense: index_score must be a tensor on a cuda device");
+    REQUIRE(index_lse.is_cuda(), "indexer_bwd_dense: index_lse must be a tensor on a cuda device");
+    REQUIRE(grad_loss.is_cuda(), "indexer_bwd_dense: grad_loss must be a tensor on a cuda device");
+
+    const at::Device device  = index_q.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
     at::Tensor dq = at::empty_like(index_q);
     at::Tensor dw = at::empty_like(weights);
     at::Tensor dk = at::empty_like(index_k);
-    checkDtype("indexer_bwd_dense", attn_score, "attn_score", at::kFloat, "FP32");
-    checkDtype("indexer_bwd_dense", attn_l1norm, "attn_l1norm", at::kFloat, "FP32");
-    checkDtype("indexer_bwd_dense", index_score, "index_score", at::kFloat, "FP32");
-    checkDtype("indexer_bwd_dense", index_lse, "index_lse", at::kFloat, "FP32");
-    checkFloating("indexer_bwd_dense", index_q, "index_q");
-    checkFloating("indexer_bwd_dense", weights, "weights");
-    checkFloating("indexer_bwd_dense", index_k, "index_k");
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {index_q, weights, index_k, attn_score, attn_l1norm, index_score, index_lse, index_score, dq, dw, dk}
-    };
-    const FTrainStorageView loss_view = loss.view();
-    IndexerBwdDenseCall(device).run(
-        stream, [&](FTrainDSAIndexerBwdDense operation, FTrainDSAIndexerBwdDensePlan* plan) {
-            return ftrainDSAIndexerBwdDensePlanCreate(
-                operation, views.native[0], views.native[1], views.native[2], views.native[3], views.native[4],
-                views.native[5], views.native[6], views.native[7], views.native[8], views.native[9], views.native[10],
-                static_cast<float>(sm_scale), static_cast<float>(loss_coeff), loss_view, ratio, plan);
-        });
+
+    const FTrainDSAIndexerBwdDenseArgs args{asFTrainTensor(index_q),
+                                            asFTrainTensor(weights),
+                                            asFTrainTensor(index_k),
+                                            asFTrainTensor(attn_score),
+                                            asFTrainTensor(attn_l1norm),
+                                            asFTrainTensor(index_score),
+                                            asFTrainTensor(index_lse),
+                                            asFTrainTensor(index_score),
+                                            asFTrainTensor(dq),
+                                            asFTrainTensor(dw),
+                                            asFTrainTensor(dk),
+                                            static_cast<float>(sm_scale),
+                                            static_cast<float>(loss_coeff),
+                                            asFTrainTensor(grad_loss),
+                                            ratio};
+
+    IndexerBwdDensePlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerBwdDensePlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "indexer_bwd_dense: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerBwdDensePlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSAIndexerBwdDensePlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {index_score, dq, dw, dk};
 }
 
@@ -988,48 +1070,74 @@ std::vector<at::Tensor> indexerBwdDenseThd(const at::Tensor& index_q, const at::
                                            const at::Tensor& attn_l1norm, const at::Tensor& index_score,
                                            const at::Tensor& index_lse, const at::Tensor& cu_seqlens_q,
                                            const at::Tensor& cu_seqlens_k, double sm_scale, double loss_coeff,
-                                           const py::object& grad_loss, int64_t ratio,
+                                           const at::Tensor& grad_loss, int64_t ratio,
                                            const std::optional<at::Tensor>& q_causal_offsets) {
-    checkDeviceTensor("indexer_bwd_dense_thd", index_q, "index_q");
-    const at::Device device = index_q.device();
-    GradLoss loss           = gradLoss(grad_loss, "indexer_bwd_dense_thd", device);
-    checkDeviceTensor("indexer_bwd_dense_thd", weights, "weights");
-    checkDeviceTensor("indexer_bwd_dense_thd", index_k, "index_k");
-    checkDeviceTensor("indexer_bwd_dense_thd", attn_score, "attn_score");
-    checkDeviceTensor("indexer_bwd_dense_thd", attn_l1norm, "attn_l1norm");
-    checkDeviceTensor("indexer_bwd_dense_thd", index_score, "index_score");
-    checkDeviceTensor("indexer_bwd_dense_thd", index_lse, "index_lse");
-    checkPrefixes("indexer_bwd_dense_thd", cu_seqlens_q, "cu_seqlens_q", cu_seqlens_k, "cu_seqlens_k",
-                  q_causal_offsets);
-    checkRank("indexer_bwd_dense_thd", index_q, "index_q", 3, "[Tq,H,D]");
-    checkRank("indexer_bwd_dense_thd", weights, "weights", 2, "[Tq,H]");
-    checkRank("indexer_bwd_dense_thd", index_k, "index_k", 2, "[Tk,D]");
-    checkRank("indexer_bwd_dense_thd", attn_score, "attn_score", 2, "[Tq,W]");
-    checkRank("indexer_bwd_dense_thd", index_lse, "index_lse", 1, "[Tq]");
+    REQUIRE(index_q.is_cuda(), "indexer_bwd_dense_thd: index_q must be a tensor on a cuda device");
+    REQUIRE(weights.is_cuda(), "indexer_bwd_dense_thd: weights must be a tensor on a cuda device");
+    REQUIRE(index_k.is_cuda(), "indexer_bwd_dense_thd: index_k must be a tensor on a cuda device");
+    REQUIRE(attn_score.is_cuda(), "indexer_bwd_dense_thd: attn_score must be a tensor on a cuda device");
+    REQUIRE(attn_l1norm.is_cuda(), "indexer_bwd_dense_thd: attn_l1norm must be a tensor on a cuda device");
+    REQUIRE(index_score.is_cuda(), "indexer_bwd_dense_thd: index_score must be a tensor on a cuda device");
+    REQUIRE(index_lse.is_cuda(), "indexer_bwd_dense_thd: index_lse must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_q.is_cuda(), "indexer_bwd_dense_thd: cu_seqlens_q must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_k.is_cuda(), "indexer_bwd_dense_thd: cu_seqlens_k must be a tensor on a cuda device");
+    if (q_causal_offsets) {
+        REQUIRE(q_causal_offsets->is_cuda(),
+                "indexer_bwd_dense_thd: q_causal_offsets must be a tensor on a cuda device");
+    }
+    REQUIRE(grad_loss.is_cuda(), "indexer_bwd_dense_thd: grad_loss must be a tensor on a cuda device");
+
+    const at::Device device  = index_q.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
     at::Tensor dq = at::empty_like(index_q);
     at::Tensor dw = at::empty_like(weights);
     at::Tensor dk = at::empty_like(index_k);
-    checkDtype("indexer_bwd_dense_thd", attn_score, "attn_score", at::kFloat, "FP32");
-    checkDtype("indexer_bwd_dense_thd", attn_l1norm, "attn_l1norm", at::kFloat, "FP32");
-    checkDtype("indexer_bwd_dense_thd", index_score, "index_score", at::kFloat, "FP32");
-    checkDtype("indexer_bwd_dense_thd", index_lse, "index_lse", at::kFloat, "FP32");
-    checkFloating("indexer_bwd_dense_thd", index_q, "index_q");
-    checkFloating("indexer_bwd_dense_thd", weights, "weights");
-    checkFloating("indexer_bwd_dense_thd", index_k, "index_k");
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {index_q, weights, index_k, attn_score, attn_l1norm, index_score, index_lse, cu_seqlens_q, cu_seqlens_k,
-         q_causal_offsets.value_or(at::Tensor()), index_score, dq, dw, dk}
-    };
-    const FTrainStorageView loss_view = loss.view();
-    IndexerBwdDenseThdCall(device).run(
-        stream, [&](FTrainDSAIndexerBwdDenseThd operation, FTrainDSAIndexerBwdDenseThdPlan* plan) {
-            return ftrainDSAIndexerBwdDenseThdPlanCreate(
-                operation, views.native[0], views.native[1], views.native[2], views.native[3], views.native[4],
-                views.native[5], views.native[6], views.native[7], views.native[8], views.native[9], views.native[10],
-                views.native[11], views.native[12], views.native[13], static_cast<float>(sm_scale),
-                static_cast<float>(loss_coeff), loss_view, ratio, plan);
-        });
+
+    const std::optional<FTrainTensor> offsets =
+        q_causal_offsets ? std::optional(asFTrainTensor(*q_causal_offsets)) : std::nullopt;
+    const FTrainDSAIndexerBwdDenseThdArgs args{asFTrainTensor(index_q),
+                                               asFTrainTensor(weights),
+                                               asFTrainTensor(index_k),
+                                               asFTrainTensor(attn_score),
+                                               asFTrainTensor(attn_l1norm),
+                                               asFTrainTensor(index_score),
+                                               asFTrainTensor(index_lse),
+                                               asFTrainTensor(cu_seqlens_q),
+                                               asFTrainTensor(cu_seqlens_k),
+                                               offsets ? &*offsets : nullptr,
+                                               asFTrainTensor(index_score),
+                                               asFTrainTensor(dq),
+                                               asFTrainTensor(dw),
+                                               asFTrainTensor(dk),
+                                               static_cast<float>(sm_scale),
+                                               static_cast<float>(loss_coeff),
+                                               asFTrainTensor(grad_loss),
+                                               ratio};
+
+    IndexerBwdDenseThdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerBwdDenseThdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "indexer_bwd_dense_thd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerBwdDenseThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSAIndexerBwdDenseThdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {index_score, dq, dw, dk};
 }
 
@@ -1038,170 +1146,291 @@ std::vector<at::Tensor> indexerBwdDenseThd(const at::Tensor& index_q, const at::
 std::vector<at::Tensor> indexerBwdSparse(const at::Tensor& index_q, const at::Tensor& weights,
                                          const at::Tensor& index_k, const at::Tensor& attn_score,
                                          const at::Tensor& index_score, const at::Tensor& topk_idxs, double sm_scale,
-                                         double loss_coeff, const py::object& grad_loss, bool topk_indices_global) {
-    checkDeviceTensor("indexer_bwd_sparse", index_q, "index_q");
-    const at::Device device = index_q.device();
-    checkDeviceTensor("indexer_bwd_sparse", weights, "weights");
-    checkDeviceTensor("indexer_bwd_sparse", index_k, "index_k");
-    checkDeviceTensor("indexer_bwd_sparse", attn_score, "attn_score");
-    checkDeviceTensor("indexer_bwd_sparse", index_score, "index_score");
-    checkDeviceTensor("indexer_bwd_sparse", topk_idxs, "topk_idxs");
-    checkRank("indexer_bwd_sparse", index_q, "index_q", 4, "[B,Sq,H,D]");
-    checkRank("indexer_bwd_sparse", weights, "weights", 3, "[B,Sq,H]");
-    checkRank("indexer_bwd_sparse", index_k, "index_k", 3, "[B,Sk,D]");
-    checkRank("indexer_bwd_sparse", attn_score, "attn_score", 3, "[B,Sq,K]");
-    GradLoss loss = gradLoss(grad_loss, "indexer_bwd_sparse", device);
+                                         double loss_coeff, const at::Tensor& grad_loss, bool topk_indices_global) {
+    REQUIRE(index_q.is_cuda(), "indexer_bwd_sparse: index_q must be a tensor on a cuda device");
+    REQUIRE(weights.is_cuda(), "indexer_bwd_sparse: weights must be a tensor on a cuda device");
+    REQUIRE(index_k.is_cuda(), "indexer_bwd_sparse: index_k must be a tensor on a cuda device");
+    REQUIRE(attn_score.is_cuda(), "indexer_bwd_sparse: attn_score must be a tensor on a cuda device");
+    REQUIRE(index_score.is_cuda(), "indexer_bwd_sparse: index_score must be a tensor on a cuda device");
+    REQUIRE(topk_idxs.is_cuda(), "indexer_bwd_sparse: topk_idxs must be a tensor on a cuda device");
+    REQUIRE(grad_loss.is_cuda(), "indexer_bwd_sparse: grad_loss must be a tensor on a cuda device");
+
+    const at::Device device  = index_q.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
     at::Tensor dq = at::empty_like(index_q);
     at::Tensor dw = at::empty_like(weights);
     at::Tensor dk = at::empty_like(index_k);
-    checkDtype("indexer_bwd_sparse", attn_score, "attn_score", at::kFloat, "FP32");
-    checkDtype("indexer_bwd_sparse", index_score, "index_score", at::kFloat, "FP32");
-    checkDtype("indexer_bwd_sparse", topk_idxs, "topk_idxs", at::kInt, "int32");
-    checkFloating("indexer_bwd_sparse", index_q, "index_q");
-    checkFloating("indexer_bwd_sparse", weights, "weights");
-    checkFloating("indexer_bwd_sparse", index_k, "index_k");
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {index_q, weights, index_k, attn_score, index_score, topk_idxs, attn_score, dq, dw, dk}
-    };
-    const FTrainStorageView loss_view = loss.view();
-    IndexerBwdSparseCall(device).run(
-        stream, [&](FTrainDSAIndexerBwdSparse operation, FTrainDSAIndexerBwdSparsePlan* plan) {
-            return ftrainDSAIndexerBwdSparsePlanCreate(
-                operation, views.native[0], views.native[1], views.native[2], views.native[3], views.native[4],
-                views.native[5], views.native[6], views.native[7], views.native[8], views.native[9],
-                static_cast<float>(sm_scale), static_cast<float>(loss_coeff), loss_view, topk_indices_global, plan);
-        });
+
+    const FTrainDSAIndexerBwdSparseArgs args{asFTrainTensor(index_q),
+                                             asFTrainTensor(weights),
+                                             asFTrainTensor(index_k),
+                                             asFTrainTensor(attn_score),
+                                             asFTrainTensor(index_score),
+                                             asFTrainTensor(topk_idxs),
+                                             asFTrainTensor(attn_score),
+                                             asFTrainTensor(dq),
+                                             asFTrainTensor(dw),
+                                             asFTrainTensor(dk),
+                                             static_cast<float>(sm_scale),
+                                             static_cast<float>(loss_coeff),
+                                             asFTrainTensor(grad_loss),
+                                             topk_indices_global};
+
+    IndexerBwdSparsePlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerBwdSparsePlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "indexer_bwd_sparse: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerBwdSparsePlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSAIndexerBwdSparsePlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {attn_score, dq, dw, dk};
 }
 
 std::vector<at::Tensor> indexerTopK(const at::Tensor& input_values, const at::Tensor& seq_lens, int64_t top_k,
                                     int64_t next_n, bool order_values) {
-    checkDeviceTensor("indexer_topk", input_values, "input_values");
-    const at::Device device = input_values.device();
-    checkDeviceTensor("indexer_topk", seq_lens, "seq_lens");
-    checkRank("indexer_topk", input_values, "input_values", 2, "[rows,columns]");
-    checkRank("indexer_topk", seq_lens, "seq_lens", 1, "[ceil(rows/next_n)]");
-    at::Tensor indices = ints({input_values.size(0), top_k}, device);
-    at::Tensor values  = order_values ? floats({input_values.size(0), top_k}, device) : at::Tensor();
-    checkDtype("indexer_topk", input_values, "input_values", at::kFloat, "FP32");
-    checkDtype("indexer_topk", seq_lens, "seq_lens", at::kInt, "int32");
+    REQUIRE(input_values.is_cuda(), "indexer_topk: input_values must be a tensor on a cuda device");
+    REQUIRE(seq_lens.is_cuda(), "indexer_topk: seq_lens must be a tensor on a cuda device");
+
+    const at::Device device  = input_values.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {input_values, seq_lens, indices, {values, FTRAIN_NUMERIC_TYPE_FP32}}
-    };
-    IndexerTopKCall(device).run(stream, [&](FTrainDSAIndexerTopK operation, FTrainDSAIndexerTopKPlan* plan) {
-        return ftrainDSAIndexerTopKPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                              views.native[3], top_k, next_n, order_values, plan);
-    });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor indices = emptyOnCurrentDevice({input_values.size(0), top_k}, at::kInt);
+    at::Tensor values  = order_values ? emptyOnCurrentDevice({input_values.size(0), top_k}, at::kFloat) : at::Tensor();
+    const std::optional<FTrainTensor> out_values =
+        values.defined() ? std::optional(asFTrainTensor(values)) : std::nullopt;
+
+    const FTrainDSAIndexerTopKArgs args{asFTrainTensor(input_values),
+                                        asFTrainTensor(seq_lens),
+                                        asFTrainTensor(indices),
+                                        out_values ? &*out_values : nullptr,
+                                        top_k,
+                                        next_n,
+                                        order_values};
+
+    IndexerTopKPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerTopKPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "indexer_topk: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAIndexerTopKPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSAIndexerTopKPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {indices, values};
 }
 
 std::vector<at::Tensor> compactify(const at::Tensor& indices) {
-    checkDeviceTensor("compactify", indices, "indices");
-    const at::Device device = indices.device();
-    checkRank("compactify", indices, "indices", 2, "[rows,topk]");
-    checkDtype("compactify", indices, "indices", at::kInt, "int32");
-    at::Tensor output        = at::empty_like(indices);
-    at::Tensor topk_length   = ints({indices.size(0)}, device);
+    REQUIRE(indices.is_cuda(), "compactify: indices must be a tensor on a cuda device");
+
+    const at::Device device  = indices.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {indices, output, topk_length}
-    };
-    CompactifyCall(device).run(stream, [&](FTrainDSACompactify operation, FTrainDSACompactifyPlan* plan) {
-        return ftrainDSACompactifyPlanCreate(operation, views.native[0], views.native[1], views.native[2], plan);
-    });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor output      = at::empty_like(indices);
+    at::Tensor topk_length = emptyOnCurrentDevice({indices.size(0)}, at::kInt);
+
+    const FTrainDSACompactifyArgs args{asFTrainTensor(indices), asFTrainTensor(output), asFTrainTensor(topk_length)};
+
+    CompactifyPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSACompactifyPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "compactify: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSACompactifyPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSACompactifyPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {output, topk_length};
 }
 
 at::Tensor sparseIndexerPredict(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w,
                                 const at::Tensor& topk_idxs, double softmax_scale, bool topk_indices_global) {
-    checkDeviceTensor("sparse_indexer_predict", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("sparse_indexer_predict", k, "k");
-    checkDeviceTensor("sparse_indexer_predict", w, "w");
-    checkDeviceTensor("sparse_indexer_predict", topk_idxs, "topk_idxs");
-    checkRank("sparse_indexer_predict", q, "q", 4, "[B,Sq,Hq,D]");
-    checkRank("sparse_indexer_predict", k, "k", 3, "[B,Sk,D]");
-    checkRank("sparse_indexer_predict", w, "w", 3, "[B,Sq,Hq]");
-    checkRank("sparse_indexer_predict", topk_idxs, "topk_idxs", 3, "[B,Sq,K]");
-    at::Tensor predict = floats({q.size(0), q.size(1), topk_idxs.size(2)}, device);
-    checkDtype("sparse_indexer_predict", topk_idxs, "topk_idxs", at::kInt, "int32");
-    checkFloating("sparse_indexer_predict", q, "q");
-    checkFloating("sparse_indexer_predict", k, "k");
-    checkFloating("sparse_indexer_predict", w, "w");
+    REQUIRE(q.is_cuda(), "sparse_indexer_predict: q must be a tensor on a cuda device");
+    REQUIRE(k.is_cuda(), "sparse_indexer_predict: k must be a tensor on a cuda device");
+    REQUIRE(w.is_cuda(), "sparse_indexer_predict: w must be a tensor on a cuda device");
+    REQUIRE(topk_idxs.is_cuda(), "sparse_indexer_predict: topk_idxs must be a tensor on a cuda device");
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, k, w, topk_idxs, predict}
-    };
-    SparseIndexerPredictCall(device).run(
-        stream, [&](FTrainDSASparseIndexerPredict operation, FTrainDSASparseIndexerPredictPlan* plan) {
-            return ftrainDSASparseIndexerPredictPlanCreate(
-                operation, views.native[0], views.native[1], views.native[2], views.native[3], views.native[4],
-                static_cast<float>(softmax_scale), topk_indices_global, plan);
-        });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor predict = emptyOnCurrentDevice({q.size(0), q.size(1), topk_idxs.size(2)}, at::kFloat);
+
+    const FTrainDSASparseIndexerPredictArgs args{asFTrainTensor(q),
+                                                 asFTrainTensor(k),
+                                                 asFTrainTensor(w),
+                                                 asFTrainTensor(topk_idxs),
+                                                 asFTrainTensor(predict),
+                                                 static_cast<float>(softmax_scale),
+                                                 topk_indices_global};
+
+    SparseIndexerPredictPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSASparseIndexerPredictPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "sparse_indexer_predict: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSASparseIndexerPredictPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSASparseIndexerPredictPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return predict;
 }
 
 at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::Tensor& lse,
                             const at::Tensor& topk_idxs, double softmax_scale, bool topk_indices_global) {
-    checkDeviceTensor("sparse_attn_target", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("sparse_attn_target", k, "k");
-    checkDeviceTensor("sparse_attn_target", lse, "lse");
-    checkDeviceTensor("sparse_attn_target", topk_idxs, "topk_idxs");
-    checkRank("sparse_attn_target", q, "q", 4, "[B,Sq,Hq,D]");
-    checkRank("sparse_attn_target", k, "k", 3, "[B,Sk,D]");
-    checkRank("sparse_attn_target", lse, "lse", 3, "[B,Sq,Hq]");
-    checkRank("sparse_attn_target", topk_idxs, "topk_idxs", 3, "[B,Sq,K]");
-    at::Tensor target = floats({q.size(0), q.size(1), topk_idxs.size(2)}, device);
-    checkDtype("sparse_attn_target", lse, "lse", at::kFloat, "FP32");
-    checkDtype("sparse_attn_target", topk_idxs, "topk_idxs", at::kInt, "int32");
-    checkFloating("sparse_attn_target", q, "q");
-    checkFloating("sparse_attn_target", k, "k");
+    REQUIRE(q.is_cuda(), "sparse_attn_target: q must be a tensor on a cuda device");
+    REQUIRE(k.is_cuda(), "sparse_attn_target: k must be a tensor on a cuda device");
+    REQUIRE(lse.is_cuda(), "sparse_attn_target: lse must be a tensor on a cuda device");
+    REQUIRE(topk_idxs.is_cuda(), "sparse_attn_target: topk_idxs must be a tensor on a cuda device");
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, k, lse, topk_idxs, target}
-    };
-    SparseAttnTargetCall(device).run(
-        stream, [&](FTrainDSASparseAttnTarget operation, FTrainDSASparseAttnTargetPlan* plan) {
-            return ftrainDSASparseAttnTargetPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                       views.native[3], views.native[4],
-                                                       static_cast<float>(softmax_scale), topk_indices_global, plan);
-        });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor target = emptyOnCurrentDevice({q.size(0), q.size(1), topk_idxs.size(2)}, at::kFloat);
+
+    const FTrainDSASparseAttnTargetArgs args{asFTrainTensor(q),
+                                             asFTrainTensor(k),
+                                             asFTrainTensor(lse),
+                                             asFTrainTensor(topk_idxs),
+                                             asFTrainTensor(target),
+                                             static_cast<float>(softmax_scale),
+                                             topk_indices_global};
+
+    SparseAttnTargetPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSASparseAttnTargetPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "sparse_attn_target: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSASparseAttnTargetPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSASparseAttnTargetPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return target;
 }
 
 std::vector<at::Tensor> sparseAttnFwd(const at::Tensor& q, const at::Tensor& kv, const at::Tensor& attn_sink,
                                       const at::Tensor& topk_idxs, double softmax_scale,
                                       const std::optional<at::Tensor>& topk_length, int64_t d_v) {
-    checkDeviceTensor("sparse_attn_fwd", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("sparse_attn_fwd", kv, "kv");
-    checkDeviceTensor("sparse_attn_fwd", attn_sink, "attn_sink");
-    checkDeviceTensor("sparse_attn_fwd", topk_idxs, "topk_idxs");
-    checkRank("sparse_attn_fwd", q, "q", 3, "[Tq,Hq,D]");
-    require(kv.dim() == 2 || kv.dim() == 3,
-            "sparse_attn_fwd: kv must be 2-D [Tk,D] or 3-D [Tk,1,D]; got " + describe(kv));
-    checkRank("sparse_attn_fwd", topk_idxs, "topk_idxs", 2, "[Tq,K]");
-    require(d_v > 0, "sparse_attn_fwd: d_v must be positive; got " + std::to_string(d_v));
-    if (topk_length) { checkDeviceTensor("sparse_attn_fwd", *topk_length, "topk_length"); }
-    at::Tensor out = at::empty({q.size(0), q.size(1), d_v}, q.options());
-    at::Tensor lse = floats({q.size(0), q.size(1)}, device);
-    checkDtype("sparse_attn_fwd", attn_sink, "attn_sink", at::kFloat, "FP32");
-    checkDtype("sparse_attn_fwd", topk_idxs, "topk_idxs", at::kInt, "int32");
-    if (topk_length) { checkDtype("sparse_attn_fwd", *topk_length, "topk_length", at::kInt, "int32"); }
-    checkFloating("sparse_attn_fwd", q, "q");
-    checkFloating("sparse_attn_fwd", kv, "kv");
+    REQUIRE(q.is_cuda(), "sparse_attn_fwd: q must be a tensor on a cuda device");
+    REQUIRE(kv.is_cuda(), "sparse_attn_fwd: kv must be a tensor on a cuda device");
+    REQUIRE(attn_sink.is_cuda(), "sparse_attn_fwd: attn_sink must be a tensor on a cuda device");
+    REQUIRE(topk_idxs.is_cuda(), "sparse_attn_fwd: topk_idxs must be a tensor on a cuda device");
+    if (topk_length) {
+        REQUIRE(topk_length->is_cuda(), "sparse_attn_fwd: topk_length must be a tensor on a cuda device");
+    }
+    REQUIRE(d_v > 0, "sparse_attn_fwd: d_v must be positive; got %ld", d_v);
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, kv, attn_sink, topk_idxs, topk_length.value_or(at::Tensor()), out, lse}
-    };
-    SparseAttnFwdCall(device).run(stream, [&](FTrainDSASparseAttnFwd operation, FTrainDSASparseAttnFwdPlan* plan) {
-        return ftrainDSASparseAttnFwdPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                views.native[3], views.native[4], views.native[5], views.native[6],
-                                                static_cast<float>(softmax_scale), plan);
-    });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor out = emptyOnCurrentDevice({q.size(0), q.size(1), d_v}, q.scalar_type());
+    at::Tensor lse = emptyOnCurrentDevice({q.size(0), q.size(1)}, at::kFloat);
+
+    const std::optional<FTrainTensor> lengths =
+        topk_length ? std::optional(asFTrainTensor(*topk_length)) : std::nullopt;
+    const FTrainDSASparseAttnFwdArgs args{asFTrainTensor(q),
+                                          asFTrainTensor(kv),
+                                          asFTrainTensor(attn_sink),
+                                          asFTrainTensor(topk_idxs),
+                                          lengths ? &*lengths : nullptr,
+                                          asFTrainTensor(out),
+                                          asFTrainTensor(lse),
+                                          static_cast<float>(softmax_scale)};
+
+    SparseAttnFwdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSASparseAttnFwdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "sparse_attn_fwd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSASparseAttnFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSASparseAttnFwdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, lse};
 }
 
@@ -1209,39 +1438,60 @@ std::vector<at::Tensor> sparseAttnFwdIndexer(const at::Tensor& q, const at::Tens
                                              const at::Tensor& topk_idxs, double softmax_scale,
                                              const std::optional<at::Tensor>& topk_length, int64_t d_v,
                                              int64_t indexer_topk) {
-    checkDeviceTensor("sparse_attn_fwd_indexer", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("sparse_attn_fwd_indexer", kv, "kv");
-    checkDeviceTensor("sparse_attn_fwd_indexer", attn_sink, "attn_sink");
-    checkDeviceTensor("sparse_attn_fwd_indexer", topk_idxs, "topk_idxs");
-    checkRank("sparse_attn_fwd_indexer", q, "q", 3, "[Tq,Hq,D]");
-    require(kv.dim() == 2 || kv.dim() == 3,
-            "sparse_attn_fwd_indexer: kv must be 2-D [Tk,D] or 3-D [Tk,1,D]; got " + describe(kv));
-    checkRank("sparse_attn_fwd_indexer", topk_idxs, "topk_idxs", 2, "[Tq,K]");
-    require(d_v > 0, "sparse_attn_fwd_indexer: d_v must be positive; got " + std::to_string(d_v));
-    require(indexer_topk > 0,
-            "sparse_attn_fwd_indexer: indexer_topk must be positive; got " + std::to_string(indexer_topk));
-    if (topk_length) { checkDeviceTensor("sparse_attn_fwd_indexer", *topk_length, "topk_length"); }
-    at::Tensor out         = at::empty({q.size(0), q.size(1), d_v}, q.options());
-    at::Tensor max_logits  = floats({q.size(0), q.size(1)}, device);
-    at::Tensor lse         = floats({q.size(0), q.size(1)}, device);
-    at::Tensor lse_indexer = floats({q.size(0), q.size(1)}, device);
-    checkDtype("sparse_attn_fwd_indexer", attn_sink, "attn_sink", at::kFloat, "FP32");
-    checkDtype("sparse_attn_fwd_indexer", topk_idxs, "topk_idxs", at::kInt, "int32");
-    if (topk_length) { checkDtype("sparse_attn_fwd_indexer", *topk_length, "topk_length", at::kInt, "int32"); }
-    checkFloating("sparse_attn_fwd_indexer", q, "q");
-    checkFloating("sparse_attn_fwd_indexer", kv, "kv");
+    REQUIRE(q.is_cuda(), "sparse_attn_fwd_indexer: q must be a tensor on a cuda device");
+    REQUIRE(kv.is_cuda(), "sparse_attn_fwd_indexer: kv must be a tensor on a cuda device");
+    REQUIRE(attn_sink.is_cuda(), "sparse_attn_fwd_indexer: attn_sink must be a tensor on a cuda device");
+    REQUIRE(topk_idxs.is_cuda(), "sparse_attn_fwd_indexer: topk_idxs must be a tensor on a cuda device");
+    if (topk_length) {
+        REQUIRE(topk_length->is_cuda(), "sparse_attn_fwd_indexer: topk_length must be a tensor on a cuda device");
+    }
+    REQUIRE(d_v > 0, "sparse_attn_fwd_indexer: d_v must be positive; got %ld", d_v);
+
+    const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, kv, attn_sink, topk_idxs, topk_length.value_or(at::Tensor()), out, max_logits, lse, lse_indexer}
-    };
-    SparseAttnFwdIndexerCall(device).run(
-        stream, [&](FTrainDSASparseAttnFwdIndexer operation, FTrainDSASparseAttnFwdIndexerPlan* plan) {
-            return ftrainDSASparseAttnFwdIndexerPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                           views.native[3], views.native[4], views.native[5],
-                                                           views.native[6], views.native[7], views.native[8],
-                                                           static_cast<float>(softmax_scale), indexer_topk, plan);
-        });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor out         = emptyOnCurrentDevice({q.size(0), q.size(1), d_v}, q.scalar_type());
+    at::Tensor max_logits  = emptyOnCurrentDevice({q.size(0), q.size(1)}, at::kFloat);
+    at::Tensor lse         = emptyOnCurrentDevice({q.size(0), q.size(1)}, at::kFloat);
+    at::Tensor lse_indexer = emptyOnCurrentDevice({q.size(0), q.size(1)}, at::kFloat);
+
+    const std::optional<FTrainTensor> lengths =
+        topk_length ? std::optional(asFTrainTensor(*topk_length)) : std::nullopt;
+    const FTrainDSASparseAttnFwdIndexerArgs args{asFTrainTensor(q),
+                                                 asFTrainTensor(kv),
+                                                 asFTrainTensor(attn_sink),
+                                                 asFTrainTensor(topk_idxs),
+                                                 lengths ? &*lengths : nullptr,
+                                                 asFTrainTensor(out),
+                                                 asFTrainTensor(max_logits),
+                                                 asFTrainTensor(lse),
+                                                 asFTrainTensor(lse_indexer),
+                                                 static_cast<float>(softmax_scale),
+                                                 indexer_topk};
+
+    SparseAttnFwdIndexerPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSASparseAttnFwdIndexerPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "sparse_attn_fwd_indexer: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSASparseAttnFwdIndexerPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSASparseAttnFwdIndexerPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, max_logits, lse, lse_indexer};
 }
 
@@ -1249,73 +1499,113 @@ std::vector<at::Tensor> sparseAttnBwd(const at::Tensor& q, const at::Tensor& kv,
                                       const at::Tensor& dout, const at::Tensor& lse, const at::Tensor& attn_sink,
                                       const at::Tensor& topk_idxs, double softmax_scale,
                                       const std::optional<at::Tensor>& topk_length) {
-    checkDeviceTensor("sparse_attn_bwd", q, "q");
-    const at::Device device = q.device();
-    checkDeviceTensor("sparse_attn_bwd", kv, "kv");
-    checkDeviceTensor("sparse_attn_bwd", out, "out");
-    checkDeviceTensor("sparse_attn_bwd", dout, "dout");
-    require(dout.device() == device, std::string("sparse_attn_bwd: dout must be on ") + device.str() +
-                                         ", the device of q; got " + describe(dout));
-    checkDeviceTensor("sparse_attn_bwd", lse, "lse");
-    checkDeviceTensor("sparse_attn_bwd", attn_sink, "attn_sink");
-    checkDeviceTensor("sparse_attn_bwd", topk_idxs, "topk_idxs");
-    checkRank("sparse_attn_bwd", q, "q", 3, "[Tq,Hq,D]");
-    require(kv.dim() == 2 || kv.dim() == 3,
-            "sparse_attn_bwd: kv must be 2-D [Tk,D] or 3-D [Tk,1,D]; got " + describe(kv));
-    checkRank("sparse_attn_bwd", topk_idxs, "topk_idxs", 2, "[Tq,K]");
-    if (topk_length) { checkDeviceTensor("sparse_attn_bwd", *topk_length, "topk_length"); }
+    REQUIRE(q.is_cuda(), "sparse_attn_bwd: q must be a tensor on a cuda device");
+    REQUIRE(kv.is_cuda(), "sparse_attn_bwd: kv must be a tensor on a cuda device");
+    REQUIRE(out.is_cuda(), "sparse_attn_bwd: out must be a tensor on a cuda device");
+    REQUIRE(dout.is_cuda(), "sparse_attn_bwd: dout must be a tensor on a cuda device");
+    REQUIRE(lse.is_cuda(), "sparse_attn_bwd: lse must be a tensor on a cuda device");
+    REQUIRE(attn_sink.is_cuda(), "sparse_attn_bwd: attn_sink must be a tensor on a cuda device");
+    REQUIRE(topk_idxs.is_cuda(), "sparse_attn_bwd: topk_idxs must be a tensor on a cuda device");
+    if (topk_length) {
+        REQUIRE(topk_length->is_cuda(), "sparse_attn_bwd: topk_length must be a tensor on a cuda device");
+    }
+
+    const at::Device device  = q.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
     at::Tensor dq    = at::empty_like(q);
     at::Tensor dkv   = at::empty_like(kv);
     at::Tensor dsink = at::empty_like(attn_sink);
-    checkDtype("sparse_attn_bwd", lse, "lse", at::kFloat, "FP32");
-    checkDtype("sparse_attn_bwd", attn_sink, "attn_sink", at::kFloat, "FP32");
-    checkDtype("sparse_attn_bwd", topk_idxs, "topk_idxs", at::kInt, "int32");
-    if (topk_length) { checkDtype("sparse_attn_bwd", *topk_length, "topk_length", at::kInt, "int32"); }
-    checkFloating("sparse_attn_bwd", q, "q");
-    checkFloating("sparse_attn_bwd", kv, "kv");
-    checkFloating("sparse_attn_bwd", out, "out");
-    checkFloating("sparse_attn_bwd", dout, "dout");
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {q, kv, out, dout, lse, attn_sink, topk_idxs, topk_length.value_or(at::Tensor()), dq, dkv, dsink}
-    };
-    SparseAttnBwdCall(device).run(stream, [&](FTrainDSASparseAttnBwd operation, FTrainDSASparseAttnBwdPlan* plan) {
-        return ftrainDSASparseAttnBwdPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                views.native[3], views.native[4], views.native[5], views.native[6],
-                                                views.native[7], views.native[8], views.native[9], views.native[10],
-                                                static_cast<float>(softmax_scale), plan);
-    });
+
+    const std::optional<FTrainTensor> lengths =
+        topk_length ? std::optional(asFTrainTensor(*topk_length)) : std::nullopt;
+    const FTrainDSASparseAttnBwdArgs args{asFTrainTensor(q),
+                                          asFTrainTensor(kv),
+                                          asFTrainTensor(out),
+                                          asFTrainTensor(dout),
+                                          asFTrainTensor(lse),
+                                          asFTrainTensor(attn_sink),
+                                          asFTrainTensor(topk_idxs),
+                                          lengths ? &*lengths : nullptr,
+                                          asFTrainTensor(dq),
+                                          asFTrainTensor(dkv),
+                                          asFTrainTensor(dsink),
+                                          static_cast<float>(softmax_scale)};
+
+    SparseAttnBwdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSASparseAttnBwdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "sparse_attn_bwd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSASparseAttnBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSASparseAttnBwdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {dq, dkv, dsink};
 }
 
 at::Tensor csaCompressorFwd(const at::Tensor& kv, const at::Tensor& score, const at::Tensor& ape,
                             const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp, int64_t ratio,
                             int64_t head_dim, int64_t coff, int64_t total_comp) {
-    checkDeviceTensor("csa_compressor_fwd", kv, "kv");
-    const at::Device device = kv.device();
-    checkDeviceTensor("csa_compressor_fwd", score, "score");
-    checkDeviceTensor("csa_compressor_fwd", ape, "ape");
-    checkDeviceTensor("csa_compressor_fwd", cu_seqlens, "cu_seqlens");
-    checkDeviceTensor("csa_compressor_fwd", cu_seqlens_comp, "cu_seqlens_comp");
-    checkRank("csa_compressor_fwd", kv, "kv", 2, "[T,coff*head_dim]");
-    checkRank("csa_compressor_fwd", score, "score", 2, "[T,coff*head_dim]");
-    checkRank("csa_compressor_fwd", ape, "ape", 2, "[ratio,coff*head_dim]");
-    at::Tensor compressed = at::empty({total_comp, head_dim}, kv.options());
-    checkDtype("csa_compressor_fwd", kv, "kv", at::kBFloat16, "BF16");
-    checkDtype("csa_compressor_fwd", score, "score", at::kBFloat16, "BF16");
-    checkDtype("csa_compressor_fwd", ape, "ape", at::kFloat, "FP32");
-    checkDtype("csa_compressor_fwd", cu_seqlens, "cu_seqlens", at::kInt, "int32");
-    checkDtype("csa_compressor_fwd", cu_seqlens_comp, "cu_seqlens_comp", at::kInt, "int32");
+    REQUIRE(kv.is_cuda(), "csa_compressor_fwd: kv must be a tensor on a cuda device");
+    REQUIRE(score.is_cuda(), "csa_compressor_fwd: score must be a tensor on a cuda device");
+    REQUIRE(ape.is_cuda(), "csa_compressor_fwd: ape must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens.is_cuda(), "csa_compressor_fwd: cu_seqlens must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_comp.is_cuda(), "csa_compressor_fwd: cu_seqlens_comp must be a tensor on a cuda device");
+
+    const at::Device device  = kv.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {kv, score, ape, cu_seqlens, cu_seqlens_comp, compressed}
-    };
-    CSACompressorFwdCall(device).run(
-        stream, [&](FTrainDSACSACompressorFwd operation, FTrainDSACSACompressorFwdPlan* plan) {
-            return ftrainDSACSACompressorFwdPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                       views.native[3], views.native[4], views.native[5], ratio,
-                                                       head_dim, coff, total_comp, plan);
-        });
+    DeviceGuard device_guard(device.index());
+
+    at::Tensor compressed = emptyOnCurrentDevice({total_comp, head_dim}, kv.scalar_type());
+
+    const FTrainDSACSACompressorFwdArgs args{asFTrainTensor(kv),
+                                             asFTrainTensor(score),
+                                             asFTrainTensor(ape),
+                                             asFTrainTensor(cu_seqlens),
+                                             asFTrainTensor(cu_seqlens_comp),
+                                             asFTrainTensor(compressed),
+                                             ratio,
+                                             head_dim,
+                                             coff,
+                                             total_comp};
+
+    CSACompressorFwdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSACSACompressorFwdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "csa_compressor_fwd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSACSACompressorFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSACSACompressorFwdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return compressed;
 }
 
@@ -1323,129 +1613,86 @@ std::vector<at::Tensor> csaCompressorBwd(const at::Tensor& kv, const at::Tensor&
                                          const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp,
                                          const at::Tensor& grad_compressed, int64_t ratio, int64_t head_dim,
                                          int64_t coff) {
-    checkDeviceTensor("csa_compressor_bwd", kv, "kv");
-    const at::Device device = kv.device();
-    checkDeviceTensor("csa_compressor_bwd", score, "score");
-    checkDeviceTensor("csa_compressor_bwd", ape, "ape");
-    checkDeviceTensor("csa_compressor_bwd", cu_seqlens, "cu_seqlens");
-    checkDeviceTensor("csa_compressor_bwd", cu_seqlens_comp, "cu_seqlens_comp");
-    checkDeviceTensor("csa_compressor_bwd", grad_compressed, "grad_compressed");
-    checkRank("csa_compressor_bwd", kv, "kv", 2, "[T,coff*head_dim]");
-    checkRank("csa_compressor_bwd", score, "score", 2, "[T,coff*head_dim]");
-    checkRank("csa_compressor_bwd", grad_compressed, "grad_compressed", 2, "[total_comp,head_dim]");
+    REQUIRE(kv.is_cuda(), "csa_compressor_bwd: kv must be a tensor on a cuda device");
+    REQUIRE(score.is_cuda(), "csa_compressor_bwd: score must be a tensor on a cuda device");
+    REQUIRE(ape.is_cuda(), "csa_compressor_bwd: ape must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens.is_cuda(), "csa_compressor_bwd: cu_seqlens must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_comp.is_cuda(), "csa_compressor_bwd: cu_seqlens_comp must be a tensor on a cuda device");
+    REQUIRE(grad_compressed.is_cuda(), "csa_compressor_bwd: grad_compressed must be a tensor on a cuda device");
+
+    const at::Device device  = kv.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
     at::Tensor grad_kv    = at::empty_like(kv);
     at::Tensor grad_score = at::empty_like(score);
     at::Tensor grad_ape   = at::empty_like(ape);
-    checkDtype("csa_compressor_bwd", kv, "kv", at::kBFloat16, "BF16");
-    checkDtype("csa_compressor_bwd", score, "score", at::kBFloat16, "BF16");
-    checkDtype("csa_compressor_bwd", ape, "ape", at::kFloat, "FP32");
-    checkDtype("csa_compressor_bwd", cu_seqlens, "cu_seqlens", at::kInt, "int32");
-    checkDtype("csa_compressor_bwd", cu_seqlens_comp, "cu_seqlens_comp", at::kInt, "int32");
-    checkDtype("csa_compressor_bwd", grad_compressed, "grad_compressed", at::kBFloat16, "BF16");
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {kv, score, ape, cu_seqlens, cu_seqlens_comp, grad_compressed, grad_kv, grad_score, grad_ape}
-    };
-    CSACompressorBwdCall(device).run(
-        stream, [&](FTrainDSACSACompressorBwd operation, FTrainDSACSACompressorBwdPlan* plan) {
-            return ftrainDSACSACompressorBwdPlanCreate(
-                operation, views.native[0], views.native[1], views.native[2], views.native[3], views.native[4],
-                views.native[5], views.native[6], views.native[7], views.native[8], ratio, head_dim, coff, plan);
-        });
-    return {grad_kv, grad_score, grad_ape};
-}
 
-// The cast allocates, so a cast prefix must not share its memory with an output of the same call.
-at::Tensor thdPrefix(const char* function, const at::Tensor& prefix, const char* name, at::ScalarType type,
-                     at::Device device, at::ArrayRef<at::Tensor> outputs) {
-    checkDeviceTensor(function, prefix, name);
-    require(prefix.device() == device && (prefix.scalar_type() == at::kInt || prefix.scalar_type() == at::kLong),
-            std::string(function) + ": " + name + " must be int32 or int64 on " + device.str() + "; got " +
-                describe(prefix));
-    if (prefix.scalar_type() == type) { return prefix; }
-    for (const at::Tensor& output : outputs) {
-        require(!output.defined() || !output.is_alias_of(prefix),
-                std::string(function) + ": " + name +
-                    " is cast and must not share its memory with an output of the call; got " + describe(prefix));
+    const FTrainDSACSACompressorBwdArgs args{asFTrainTensor(kv),
+                                             asFTrainTensor(score),
+                                             asFTrainTensor(ape),
+                                             asFTrainTensor(cu_seqlens),
+                                             asFTrainTensor(cu_seqlens_comp),
+                                             asFTrainTensor(grad_compressed),
+                                             asFTrainTensor(grad_kv),
+                                             asFTrainTensor(grad_score),
+                                             asFTrainTensor(grad_ape),
+                                             ratio,
+                                             head_dim,
+                                             coff};
+
+    CSACompressorBwdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSACSACompressorBwdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "csa_compressor_bwd: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSACSACompressorBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
     }
-    return prefix.to(type);
-}
 
-void runRankRows(const char* function, const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp,
-                 const at::Tensor& rank_rows, const char* rows_name, int64_t rows, int64_t cp_size, int64_t ratio,
-                 int64_t d_comp, int64_t c_cap) {
-    const at::Device device = cu_seqlens.device();
-    checkThdTensor(function, cu_seqlens, "cu_seqlens", device);
-    checkThdTensor(function, cu_seqlens_comp, "cu_seqlens_comp", device);
-    checkThdTensor(function, rank_rows, rows_name, device);
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {cu_seqlens, cu_seqlens_comp, rank_rows}
-    };
-    ThdCompressorRankRowCall(device).run(
-        stream, [&](FTrainDSAThdCompressorRankRow operation, FTrainDSAThdCompressorRankRowPlan* plan) {
-            return ftrainDSAThdCompressorRankRowPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                           rows, cp_size, ratio, d_comp, c_cap, plan);
-        });
+    CHECK_FTRAIN(ftrainDSACSACompressorBwdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    return {grad_kv, grad_score, grad_ape};
 }
 
 py::object compressorInputCompactForward(const at::Tensor& hidden_local, const at::Tensor& boundary_hidden,
                                          const at::Tensor& cu_seqlens,
                                          const std::optional<std::array<at::Tensor, 6>>& outputs, int64_t global_start,
-                                         int ratio, int d_comp, int c_cap, const std::optional<at::Tensor>& rank_rows,
-                                         int cp_size) {
-    constexpr int64_t maximum = std::numeric_limits<int32_t>::max();
-    checkDeviceTensor("compressor_input_compact_forward", hidden_local, "hidden_local");
-    require(hidden_local.dim() > 0,
-            "compressor_input_compact_forward: hidden_local must have a row dimension; got " + describe(hidden_local));
-    require(boundary_hidden.dim() > 0,
-            "compressor_input_compact_forward: boundary_hidden must have a row dimension; got " +
-                describe(boundary_hidden));
-    const at::Device device = hidden_local.device();
-    const int64_t rows      = hidden_local.size(0);
-    require(c_cap > 0 && ratio > 0, "compressor_input_compact_forward: c_cap and ratio must be positive; got " +
-                                        std::to_string(c_cap) + " and " + std::to_string(ratio));
-    require(c_cap <= maximum / ratio, "compressor_input_compact_forward: c_cap * ratio must not exceed " +
-                                          std::to_string(maximum) + "; got " + std::to_string(c_cap) + " * " +
-                                          std::to_string(ratio));
-    const int64_t compact_rows = static_cast<int64_t>(c_cap) * ratio;
-    require(global_start >= 0,
-            "compressor_input_compact_forward: global_start must not be negative; got " + std::to_string(global_start));
-    require(rows <= maximum && global_start <= maximum - rows,
-            "compressor_input_compact_forward: global_start + the rows of hidden_local must not exceed " +
-                std::to_string(maximum) + "; got " + std::to_string(global_start) + " + " + std::to_string(rows));
-    if (cp_size != 0 || rank_rows || !outputs) {
-        require(cp_size > 0,
-                "compressor_input_compact_forward: cp_size must be positive when rank_rows is given or outputs is "
-                "None, and must not be negative otherwise; got " + std::to_string(cp_size));
-        require(cp_size <= maximum / c_cap, "compressor_input_compact_forward: cp_size * c_cap must not exceed " +
-                                                std::to_string(maximum) + "; got " + std::to_string(cp_size) + " * " +
-                                                std::to_string(c_cap));
-        require(rows <= maximum / cp_size,
-                "compressor_input_compact_forward: cp_size * the rows of hidden_local must not exceed " +
-                    std::to_string(maximum) + "; got " + std::to_string(cp_size) + " * " + std::to_string(rows));
-        require(global_start + rows <= rows * cp_size,
-                "compressor_input_compact_forward: global_start + the rows of hidden_local must not exceed the rows "
-                "of hidden_local times cp_size; got " + std::to_string(global_start + rows) + " over " +
-                    std::to_string(rows * cp_size));
-        require(!outputs || rank_rows,
-                "compressor_input_compact_forward: rank_rows must be given when outputs is given and cp_size is not "
-                "zero");
-    }
-    const int64_t seq_major_rows = rows * cp_size / ratio;
-    if (rank_rows) {
-        require(rank_rows->scalar_type() == at::kInt && rank_rows->sizes() == at::IntArrayRef({seq_major_rows}),
-                "compressor_input_compact_forward: rank_rows must be int32 [" + std::to_string(seq_major_rows) +
-                    "]; got " + describe(*rank_rows));
-    }
+                                         int ratio, int d_comp, int c_cap) {
+    const char* const names[6] = {
+        "hidden_compact", "comp_ids", "position_ids", "local_cu_seqlens", "local_cu_seqlens_comp", "cu_seqlens_comp"};
+    REQUIRE(hidden_local.is_cuda(), "compressor_input_compact_forward: hidden_local must be a tensor on a cuda device");
+    REQUIRE(boundary_hidden.is_cuda(),
+            "compressor_input_compact_forward: boundary_hidden must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens.is_cuda(), "compressor_input_compact_forward: cu_seqlens must be a tensor on a cuda device");
     if (outputs) {
-        require(
-            (*outputs)[0].defined() && (*outputs)[0].dim() > 0 && (*outputs)[0].size(0) == compact_rows,
-            "compressor_input_compact_forward: hidden_compact, the first of outputs, must have c_cap * ratio rows, " +
-                std::to_string(compact_rows) + "; got " + describe((*outputs)[0]));
+        for (int index = 0; index < 6; ++index) {
+            REQUIRE((*outputs)[index].is_cuda(),
+                    "compressor_input_compact_forward: %s must be a tensor on a cuda device",
+                    names[index]);
+        }
     }
-    const at::Tensor prefix = thdPrefix("compressor_input_compact_forward", cu_seqlens, "cu_seqlens", at::kInt, device,
-                                        outputs ? at::ArrayRef<at::Tensor>(*outputs) : at::ArrayRef<at::Tensor>());
+    REQUIRE(c_cap > 0 && ratio > 0,
+            "compressor_input_compact_forward: c_cap and ratio must be positive; got %d and %d",
+            c_cap,
+            ratio);
+    const int64_t compact_rows = static_cast<int64_t>(c_cap) * ratio;
+
+    const at::Device device  = hidden_local.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
     std::array<at::Tensor, 6> out;
     if (outputs) {
         out = *outputs;
@@ -1453,93 +1700,122 @@ py::object compressorInputCompactForward(const at::Tensor& hidden_local, const a
         std::vector<int64_t> shape(hidden_local.sizes().begin(), hidden_local.sizes().end());
         shape[0]             = compact_rows;
         const int64_t length = cu_seqlens.size(0);
-        out                  = {at::empty(shape, hidden_local.options()),
-                                ints({c_cap}, device),
-                                ints({c_cap}, device),
-                                ints({length}, device),
-                                ints({length}, device),
-                                ints({length}, device)};
+        out                  = {emptyOnCurrentDevice(shape, hidden_local.scalar_type()),
+                                emptyOnCurrentDevice({c_cap}, at::kInt),
+                                emptyOnCurrentDevice({c_cap}, at::kInt),
+                                emptyOnCurrentDevice({length}, at::kInt),
+                                emptyOnCurrentDevice({length}, at::kInt),
+                                emptyOnCurrentDevice({length}, at::kInt)};
     }
-    at::Tensor rank_rows_out = rank_rows.value_or(at::Tensor());
-    if (!outputs) { rank_rows_out = ints({seq_major_rows}, device); }
-    if (outputs && rank_rows_out.defined()) {
-        checkThdTensor("compressor_input_compact_forward", rank_rows_out, "rank_rows", device);
-        for (const at::Tensor& operand :
-             {hidden_local, boundary_hidden, cu_seqlens, out[0], out[1], out[2], out[3], out[4], out[5]}) {
-            require(!rank_rows_out.is_alias_of(operand),
-                    "compressor_input_compact_forward: rank_rows must not share its memory with another tensor of "
-                    "the call; got " + describe(rank_rows_out));
-        }
+
+    const FTrainDSAThdCompressorCompactFwdArgs args{asFTrainTensor(hidden_local),
+                                                    asFTrainTensor(boundary_hidden),
+                                                    asFTrainTensor(cu_seqlens),
+                                                    asFTrainTensor(out[0]),
+                                                    asFTrainTensor(out[1]),
+                                                    asFTrainTensor(out[2]),
+                                                    asFTrainTensor(out[3]),
+                                                    asFTrainTensor(out[4]),
+                                                    asFTrainTensor(out[5]),
+                                                    global_start,
+                                                    ratio,
+                                                    d_comp};
+
+    ThdCompressorCompactFwdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAThdCompressorCompactFwdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "compressor_input_compact_forward: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAThdCompressorCompactFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
     }
-    checkThdTensor("compressor_input_compact_forward", hidden_local, "hidden_local", device);
-    checkThdTensor("compressor_input_compact_forward", boundary_hidden, "boundary_hidden", device);
-    checkThdTensor("compressor_input_compact_forward", prefix, "cu_seqlens", device);
-    const char* const names[6] = {"hidden_compact",        "comp_ids",       "position_ids", "local_cu_seqlens",
-                                  "local_cu_seqlens_comp", "cu_seqlens_comp"};
-    for (int index = 0; index < 6; ++index) {
-        checkThdTensor("compressor_input_compact_forward", out[index], names[index], device);
-    }
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {hidden_local, boundary_hidden, prefix, out[0], out[1], out[2], out[3], out[4], out[5]}
-    };
-    ThdCompressorCompactFwdCall(device).run(
-        stream, [&](FTrainDSAThdCompressorCompactFwd operation, FTrainDSAThdCompressorCompactFwdPlan* plan) {
-            return ftrainDSAThdCompressorCompactFwdPlanCreate(
-                operation, views.native[0], views.native[1], views.native[2], views.native[3], views.native[4],
-                views.native[5], views.native[6], views.native[7], views.native[8], global_start, ratio, d_comp, plan);
-        });
-    if (rank_rows_out.defined()) {
-        runRankRows("compressor_input_compact_forward", prefix, out[5], rank_rows_out, "rank_rows", rows, cp_size,
-                    ratio, d_comp, c_cap);
-    }
+
+    CHECK_FTRAIN(ftrainDSAThdCompressorCompactFwdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     if (outputs) { return py::none(); }
-    return py::make_tuple(out[0], out[1], out[2], out[3], out[4], out[5], rank_rows_out);
+    return py::make_tuple(out[0], out[1], out[2], out[3], out[4], out[5]);
 }
 
 py::object compressorInputCompactBackward(const at::Tensor& grad_hidden_compact, const at::Tensor& cu_seqlens,
                                           const std::optional<std::array<at::Tensor, 2>>& outputs, int64_t global_start,
                                           int64_t l_local, int64_t d_window, int ratio, int d_comp) {
-    constexpr int64_t maximum = std::numeric_limits<int32_t>::max();
-    checkDeviceTensor("compressor_input_compact_backward", grad_hidden_compact, "grad_hidden_compact");
-    require(grad_hidden_compact.dim() > 0,
-            "compressor_input_compact_backward: grad_hidden_compact must have a row dimension; got " +
-                describe(grad_hidden_compact));
-    require(l_local >= 0 && l_local <= maximum, "compressor_input_compact_backward: l_local must lie in [0, " +
-                                                    std::to_string(maximum) + "]; got " + std::to_string(l_local));
-    require(d_window >= 0 && d_window <= maximum, "compressor_input_compact_backward: d_window must lie in [0, " +
-                                                      std::to_string(maximum) + "]; got " + std::to_string(d_window));
-    const at::Device device = grad_hidden_compact.device();
+    const char* const names[2] = {"grad_hidden_local", "grad_boundary_hidden"};
+    REQUIRE(grad_hidden_compact.is_cuda(),
+            "compressor_input_compact_backward: grad_hidden_compact must be a tensor on a cuda device");
+    REQUIRE(grad_hidden_compact.dim() > 0,
+            "compressor_input_compact_backward: grad_hidden_compact must have a row dimension; got a tensor of rank "
+            "%ld, of shape %s",
+            grad_hidden_compact.dim(),
+            grad_hidden_compact.sizes());
+    REQUIRE(cu_seqlens.is_cuda(), "compressor_input_compact_backward: cu_seqlens must be a tensor on a cuda device");
+    if (outputs) {
+        for (int index = 0; index < 2; ++index) {
+            REQUIRE((*outputs)[index].is_cuda(),
+                    "compressor_input_compact_backward: %s must be a tensor on a cuda device",
+                    names[index]);
+        }
+    }
+    REQUIRE(l_local >= 0 && d_window >= 0,
+            "compressor_input_compact_backward: l_local and d_window must not be negative; got %ld and %ld",
+            l_local,
+            d_window);
+
+    const at::Device device  = grad_hidden_compact.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
     std::array<at::Tensor, 2> out;
     if (outputs) {
-        require((*outputs)[0].defined() && (*outputs)[1].defined() && (*outputs)[0].dim() > 0 &&
-                    (*outputs)[1].dim() > 0 && (*outputs)[0].size(0) == l_local && (*outputs)[1].size(0) == d_window,
-                "compressor_input_compact_backward: grad_hidden_local and grad_boundary_hidden, the two of outputs, "
-                "must have l_local and d_window rows, " + std::to_string(l_local) + " and " + std::to_string(d_window) +
-                    "; got " + describe((*outputs)[0]) + " and " + describe((*outputs)[1]));
         out = *outputs;
     } else {
         std::vector<int64_t> shape(grad_hidden_compact.sizes().begin(), grad_hidden_compact.sizes().end());
         shape[0] = l_local;
-        out[0]   = at::empty(shape, grad_hidden_compact.options());
+        out[0]   = emptyOnCurrentDevice(shape, grad_hidden_compact.scalar_type());
         shape[0] = d_window;
-        out[1]   = at::empty(shape, grad_hidden_compact.options());
+        out[1]   = emptyOnCurrentDevice(shape, grad_hidden_compact.scalar_type());
     }
-    const at::Tensor prefix = thdPrefix("compressor_input_compact_backward", cu_seqlens, "cu_seqlens", at::kInt, device,
-                                        outputs ? at::ArrayRef<at::Tensor>(*outputs) : at::ArrayRef<at::Tensor>());
-    checkThdTensor("compressor_input_compact_backward", grad_hidden_compact, "grad_hidden_compact", device);
-    checkThdTensor("compressor_input_compact_backward", prefix, "cu_seqlens", device);
-    checkThdTensor("compressor_input_compact_backward", out[0], "grad_hidden_local", device);
-    checkThdTensor("compressor_input_compact_backward", out[1], "grad_boundary_hidden", device);
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {grad_hidden_compact, prefix, out[0], out[1]}
-    };
-    ThdCompressorCompactBwdCall(device).run(stream, [&](FTrainDSAThdCompressorCompactBwd operation,
-                                                        FTrainDSAThdCompressorCompactBwdPlan* plan) {
-        return ftrainDSAThdCompressorCompactBwdPlanCreate(operation, views.native[0], views.native[1], views.native[2],
-                                                          views.native[3], global_start, ratio, d_comp, plan);
-    });
+
+    const FTrainDSAThdCompressorCompactBwdArgs args{asFTrainTensor(grad_hidden_compact),
+                                                    asFTrainTensor(cu_seqlens),
+                                                    asFTrainTensor(out[0]),
+                                                    asFTrainTensor(out[1]),
+                                                    global_start,
+                                                    ratio,
+                                                    d_comp};
+
+    ThdCompressorCompactBwdPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAThdCompressorCompactBwdPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "compressor_input_compact_backward: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAThdCompressorCompactBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSAThdCompressorCompactBwdPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     if (outputs) { return py::none(); }
     return py::make_tuple(out[0], out[1]);
 }
@@ -1547,12 +1823,45 @@ py::object compressorInputCompactBackward(const at::Tensor& grad_hidden_compact,
 void compressorRankRow(const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp,
                        const at::Tensor& seq_to_rank_row, int64_t l_local, int cp_size, int ratio, int d_comp,
                        int c_cap) {
-    checkDeviceTensor("compressor_rank_row", cu_seqlens, "cu_seqlens");
-    const at::Device device = cu_seqlens.device();
-    const at::Tensor prefix = thdPrefix("compressor_rank_row", cu_seqlens, "cu_seqlens", at::kInt, device,
-                                        at::ArrayRef<at::Tensor>(seq_to_rank_row));
-    runRankRows("compressor_rank_row", prefix, cu_seqlens_comp, seq_to_rank_row, "seq_to_rank_row", l_local, cp_size,
-                ratio, d_comp, c_cap);
+    REQUIRE(cu_seqlens.is_cuda(), "compressor_rank_row: cu_seqlens must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_comp.is_cuda(), "compressor_rank_row: cu_seqlens_comp must be a tensor on a cuda device");
+    REQUIRE(seq_to_rank_row.is_cuda(), "compressor_rank_row: seq_to_rank_row must be a tensor on a cuda device");
+
+    const at::Device device  = cu_seqlens.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
+    const FTrainDSAThdCompressorRankRowArgs args{asFTrainTensor(cu_seqlens),
+                                                 asFTrainTensor(cu_seqlens_comp),
+                                                 asFTrainTensor(seq_to_rank_row),
+                                                 l_local,
+                                                 cp_size,
+                                                 ratio,
+                                                 d_comp,
+                                                 c_cap};
+
+    ThdCompressorRankRowPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAThdCompressorRankRowPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "compressor_rank_row: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAThdCompressorRankRowPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
+    }
+
+    CHECK_FTRAIN(ftrainDSAThdCompressorRankRowPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 py::object buildAttentionIndices(const at::Tensor& cu_seqlens, int64_t global_start, int l_local, int d_window,
@@ -1565,82 +1874,132 @@ py::object buildAttentionIndices(const at::Tensor& cu_seqlens, int64_t global_st
                                  bool mask_padding_rows, const std::optional<at::Tensor>& window_indices_out,
                                  const std::optional<std::array<std::optional<at::Tensor>, 4>>& outputs,
                                  int total_width, const std::optional<int>& seq_major_rows) {
-    constexpr int64_t maximum = std::numeric_limits<int32_t>::max();
     const std::array<std::optional<at::Tensor>, 4> none{};
     const auto& [topk_idxs, topk_length, indexer_physical_rows, q_padding_mask] = outputs ? *outputs : none;
-    checkDeviceTensor("build_attention_indices", cu_seqlens, "cu_seqlens");
-    const at::Device device = cu_seqlens.device();
-    require(l_local >= 0 && total_width >= 0 && compressed_width >= 0,
-            "build_attention_indices: l_local, total_width and compressed_width must not be negative; got " +
-                std::to_string(l_local) + ", " + std::to_string(total_width) + " and " +
-                std::to_string(compressed_width));
-    require(!outputs || (topk_idxs && topk_idxs->sizes() == at::IntArrayRef({l_local, total_width})),
-            "build_attention_indices: topk_idxs, the first of outputs, must have " + std::to_string(l_local) +
-                " rows and " + std::to_string(total_width) + " columns; got " +
-                describe(topk_idxs.value_or(at::Tensor())));
-    const int64_t mapped_rows = compressed_is_sequence_major
-                                    ? compressed_rows
-                                    : (seq_to_rank_row ? static_cast<int64_t>(seq_to_rank_row->numel()) : 0);
-    require(mapped_rows <= maximum,
-            "build_attention_indices: the rows the keys map to, compressed_rows over a sequence-major block or the "
-            "length of seq_to_rank_row, must not exceed " + std::to_string(maximum) + "; got " +
-                std::to_string(mapped_rows));
-    const int64_t mapped_limit = seq_major_rows.value_or(static_cast<int>(mapped_rows));
-    const bool wide            = cu_seqlens.scalar_type() == at::kLong ||
-                      (cu_seqlens_unpadded && cu_seqlens_unpadded->scalar_type() == at::kLong) ||
-                      (cu_seqlens_compressed && cu_seqlens_compressed->scalar_type() == at::kLong);
-    const at::ScalarType type    = wide ? at::kLong : at::kInt;
-    const at::Tensor indices_out = outputs ? *topk_idxs : ints({l_local, total_width}, device);
-    const at::Tensor lengths_out =
-        outputs ? topk_length.value_or(at::Tensor{}) : (for_indexer_loss ? at::Tensor{} : ints({l_local}, device));
-    const at::Tensor physical_out = outputs
-                                        ? indexer_physical_rows.value_or(at::Tensor{})
-                                        : (for_indexer_loss ? ints({l_local, compressed_width}, device) : at::Tensor{});
+    REQUIRE(cu_seqlens.is_cuda(), "build_attention_indices: cu_seqlens must be a tensor on a cuda device");
+    if (cu_seqlens_unpadded) {
+        REQUIRE(cu_seqlens_unpadded->is_cuda(),
+                "build_attention_indices: cu_seqlens_unpadded must be a tensor on a cuda device");
+    }
+    if (cu_seqlens_compressed) {
+        REQUIRE(cu_seqlens_compressed->is_cuda(),
+                "build_attention_indices: cu_seqlens_compressed must be a tensor on a cuda device");
+    }
+    if (compressed_topk) {
+        REQUIRE(compressed_topk->is_cuda(),
+                "build_attention_indices: compressed_topk must be a tensor on a cuda device");
+    }
+    if (seq_to_rank_row) {
+        REQUIRE(seq_to_rank_row->is_cuda(),
+                "build_attention_indices: seq_to_rank_row must be a tensor on a cuda device");
+    }
+    if (window_indices_out) {
+        REQUIRE(window_indices_out->is_cuda(),
+                "build_attention_indices: window_indices_out must be a tensor on a cuda device");
+    }
+    if (outputs) {
+        REQUIRE(topk_idxs, "build_attention_indices: topk_idxs, the first of outputs, must be a tensor;");
+        if (topk_length) {
+            REQUIRE(topk_length->is_cuda(), "build_attention_indices: topk_length must be a tensor on a cuda device");
+        }
+        if (indexer_physical_rows) {
+            REQUIRE(indexer_physical_rows->is_cuda(),
+                    "build_attention_indices: indexer_physical_rows must be a tensor on a cuda device");
+        }
+        if (q_padding_mask) {
+            REQUIRE(q_padding_mask->is_cuda(),
+                    "build_attention_indices: q_padding_mask must be a tensor on a cuda device");
+        }
+    }
+    REQUIRE(
+        l_local >= 0 && total_width >= 0 && compressed_width >= 0,
+        "build_attention_indices: l_local, total_width and compressed_width must not be negative; got %d, %d and %d",
+        l_local,
+        total_width,
+        compressed_width);
+    const int64_t mapped_rows  = compressed_is_sequence_major
+                                     ? compressed_rows
+                                     : (seq_to_rank_row ? static_cast<int64_t>(seq_to_rank_row->numel()) : 0);
+    const int64_t mapped_limit = seq_major_rows.value_or(mapped_rows);
+
+    const at::Device device  = cu_seqlens.device();
+    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
+    DeviceGuard device_guard(device.index());
+
+    const at::Tensor indices_out = outputs ? *topk_idxs : emptyOnCurrentDevice({l_local, total_width}, at::kInt);
+    const at::Tensor lengths_out = outputs
+                                       ? topk_length.value_or(at::Tensor{})
+                                       : (for_indexer_loss ? at::Tensor{} : emptyOnCurrentDevice({l_local}, at::kInt));
+    const at::Tensor physical_out =
+        outputs ? indexer_physical_rows.value_or(at::Tensor{})
+                : (for_indexer_loss ? emptyOnCurrentDevice({l_local, compressed_width}, at::kInt) : at::Tensor{});
     const at::Tensor padding_out =
         outputs ? q_padding_mask.value_or(at::Tensor{})
-                : (cu_seqlens_unpadded ? at::empty({l_local}, cu_seqlens.options().dtype(at::kBool)) : at::Tensor{});
-    const std::array<at::Tensor, 5> prefix_outputs{indices_out, lengths_out, physical_out, padding_out,
-                                                   window_indices_out.value_or(at::Tensor{})};
-    const at::Tensor padded =
-        thdPrefix("build_attention_indices", cu_seqlens, "cu_seqlens", type, device, prefix_outputs);
-    const at::Tensor real    = cu_seqlens_unpadded ? thdPrefix("build_attention_indices", *cu_seqlens_unpadded,
-                                                               "cu_seqlens_unpadded", type, device, prefix_outputs)
-                                                   : at::Tensor();
-    const at::Tensor compact = cu_seqlens_compressed ? thdPrefix("build_attention_indices", *cu_seqlens_compressed,
-                                                                 "cu_seqlens_compressed", type, device, prefix_outputs)
-                                                     : at::Tensor();
-    checkThdTensor("build_attention_indices", padded, "cu_seqlens", device);
-    if (cu_seqlens_unpadded) { checkThdTensor("build_attention_indices", real, "cu_seqlens_unpadded", device); }
-    if (cu_seqlens_compressed) { checkThdTensor("build_attention_indices", compact, "cu_seqlens_compressed", device); }
-    if (compressed_topk) { checkThdTensor("build_attention_indices", *compressed_topk, "compressed_topk", device); }
-    if (seq_to_rank_row) { checkThdTensor("build_attention_indices", *seq_to_rank_row, "seq_to_rank_row", device); }
-    checkThdTensor("build_attention_indices", indices_out, "topk_idxs", device);
-    if (lengths_out.defined()) { checkThdTensor("build_attention_indices", lengths_out, "topk_length", device); }
-    if (physical_out.defined()) {
-        checkThdTensor("build_attention_indices", physical_out, "indexer_physical_rows", device);
+                : (cu_seqlens_unpadded ? emptyOnCurrentDevice({l_local}, at::kBool) : at::Tensor{});
+    const at::Tensor real    = cu_seqlens_unpadded ? *cu_seqlens_unpadded : at::Tensor();
+    const at::Tensor compact = cu_seqlens_compressed ? *cu_seqlens_compressed : at::Tensor();
+
+    const std::optional<FTrainTensor> cu_unpadded = real.defined() ? std::optional(asFTrainTensor(real)) : std::nullopt;
+    const std::optional<FTrainTensor> cu_compressed =
+        compact.defined() ? std::optional(asFTrainTensor(compact)) : std::nullopt;
+    const std::optional<FTrainTensor> topk =
+        compressed_topk ? std::optional(asFTrainTensor(*compressed_topk)) : std::nullopt;
+    const std::optional<FTrainTensor> rank_row =
+        seq_to_rank_row ? std::optional(asFTrainTensor(*seq_to_rank_row)) : std::nullopt;
+    const std::optional<FTrainTensor> lengths =
+        lengths_out.defined() ? std::optional(asFTrainTensor(lengths_out)) : std::nullopt;
+    const std::optional<FTrainTensor> physical_rows =
+        physical_out.defined() ? std::optional(asFTrainTensor(physical_out)) : std::nullopt;
+    const std::optional<FTrainTensor> padding_mask =
+        padding_out.defined() ? std::optional(asFTrainTensor(padding_out)) : std::nullopt;
+    const std::optional<FTrainTensor> window =
+        window_indices_out ? std::optional(asFTrainTensor(*window_indices_out)) : std::nullopt;
+
+    const FTrainDSAThdAttentionIndicesArgs args{asFTrainTensor(cu_seqlens),
+                                                cu_unpadded ? &*cu_unpadded : nullptr,
+                                                cu_compressed ? &*cu_compressed : nullptr,
+                                                topk ? &*topk : nullptr,
+                                                rank_row ? &*rank_row : nullptr,
+                                                asFTrainTensor(indices_out),
+                                                lengths ? &*lengths : nullptr,
+                                                physical_rows ? &*physical_rows : nullptr,
+                                                padding_mask ? &*padding_mask : nullptr,
+                                                window ? &*window : nullptr,
+                                                global_start,
+                                                d_window,
+                                                window_size,
+                                                ratio,
+                                                compressed_width,
+                                                mapped_limit,
+                                                compressed_rows,
+                                                compressed_base,
+                                                for_indexer_loss,
+                                                compressed_is_sequence_major,
+                                                compressed_topk_is_physical,
+                                                mask_padding_rows};
+
+    ThdAttentionIndicesPlan plan(args);
+
+    uint32_t count = 0;
+    CHECK_FTRAIN(ftrainDSAThdAttentionIndicesPlanGetPrimsCount, plan.get(), &count);
+    REQUIRE(count != 0, "build_attention_indices: no primitive supports this call");
+    uint32_t index    = count > 1 ? 1 : 0;
+    uint64_t ws_bytes = 0;
+    CHECK_FTRAIN(ftrainDSAThdAttentionIndicesPlanGetPrimWs, plan.get(), index, &ws_bytes);
+
+    at::Tensor workspace;
+    void* workspace_ptr = nullptr;
+    if (ws_bytes != 0) {
+        workspace     = emptyOnCurrentDevice({static_cast<int64_t>(ws_bytes)}, at::kByte);
+        workspace_ptr = workspace.data_ptr();
     }
-    if (padding_out.defined()) { checkThdTensor("build_attention_indices", padding_out, "q_padding_mask", device); }
-    if (window_indices_out) {
-        checkThdTensor("build_attention_indices", *window_indices_out, "window_indices_out", device);
-    }
-    const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
-    const PortViews views{
-        {padded,
-         real, compact,
-         compressed_topk.value_or(at::Tensor()),
-         seq_to_rank_row.value_or(at::Tensor()),
-         indices_out, lengths_out,
-         physical_out, {padding_out, FTRAIN_NUMERIC_TYPE_UINT8},
-         window_indices_out.value_or(at::Tensor())}
-    };
-    ThdAttentionIndicesCall(device).run(
-        stream, [&](FTrainDSAThdAttentionIndices operation, FTrainDSAThdAttentionIndicesPlan* plan) {
-            return ftrainDSAThdAttentionIndicesPlanCreate(
-                operation, views.native[0], views.native[1], views.native[2], views.native[3], views.native[4],
-                views.native[5], views.native[6], views.native[7], views.native[8], views.native[9], global_start,
-                d_window, window_size, ratio, compressed_width, mapped_limit, compressed_rows, compressed_base,
-                for_indexer_loss, compressed_is_sequence_major, compressed_topk_is_physical, mask_padding_rows, plan);
-        });
+
+    CHECK_FTRAIN(ftrainDSAThdAttentionIndicesPlanExecutePrim,
+                 plan.get(),
+                 index,
+                 workspace_ptr,
+                 ws_bytes,
+                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     if (outputs) { return py::none(); }
     return py::make_tuple(indices_out, lengths_out, physical_out, padding_out);
 }
@@ -1648,8 +2007,7 @@ py::object buildAttentionIndices(const at::Tensor& cu_seqlens, int64_t global_st
 }  // namespace
 
 void bindDSA(py::module_& module) {
-    py::module_ dsa = module.def_submodule(
-        "dsa", "DeepSeek Sparse Attention. Every tensor may be non-contiguous: its strides are passed on.");
+    py::module_ dsa = module.def_submodule("dsa", "DeepSeek Sparse Attention.");
     dsa.def("indexer_fwd", &indexerFwd, py::arg("q"), py::arg("k"), py::arg("w"), py::arg("ratio") = 4,
             py::arg("sm_scale") = 1.0,
             "The indexer's logits for every key up to the compressed-KV causal limit, for a batch of sequences of "
@@ -1697,7 +2055,7 @@ void bindDSA(py::module_& module) {
             "denom [Tq].");
     dsa.def("indexer_bwd_dense", &indexerBwdDense, py::arg("index_q"), py::arg("weights"), py::arg("index_k"),
             py::arg("attn_score"), py::arg("attn_l1norm"), py::arg("index_score"), py::arg("index_lse"),
-            py::arg("sm_scale") = 1.0, py::arg("loss_coeff") = 1.0, py::arg("grad_loss") = 1.0,
+            py::arg("sm_scale") = 1.0, py::arg("loss_coeff") = 1.0, py::arg("grad_loss"),
             py::arg("ratio") = 1,
             "Backward of the KL divergence from the attention to the indexer over every visible key, for a batch of "
             "sequences of equal length.\n\n"
@@ -1707,13 +2065,12 @@ void bindDSA(py::module_& module) {
             "attn_score/(attn_l1norm+1e-10) to the indexer's softmax of index_score, times loss_coeff. sm_scale, "
             "loss_coeff and ratio, 1.0, 1.0 and 1 by default, are those of the dense scores, the default ratio being "
             "the uncompressed attention. index_score is overwritten with its gradient and returned first; d_index_q, "
-            "d_weights and d_index_k follow, shaped like their inputs. grad_loss, 1.0 by default, multiplies every "
-            "gradient: a number, or a tensor holding one element. A tensor on the device of index_q goes to the SDK "
-            "on the stream; a number, or a tensor in host memory, is read on the host.");
+            "d_weights and d_index_k follow, shaped like their inputs. grad_loss is the FP32 tensor holding one "
+            "element that multiplies every gradient; it goes to the SDK on the stream.");
     dsa.def("indexer_bwd_dense_thd", &indexerBwdDenseThd, py::arg("index_q"), py::arg("weights"),
             py::arg("index_k"), py::arg("attn_score"), py::arg("attn_l1norm"), py::arg("index_score"),
             py::arg("index_lse"), py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("sm_scale") = 1.0,
-            py::arg("loss_coeff") = 1.0, py::arg("grad_loss") = 1.0, py::arg("ratio") = 1,
+            py::arg("loss_coeff") = 1.0, py::arg("grad_loss"), py::arg("ratio") = 1,
             py::arg("q_causal_offsets") = py::none(),
             "Backward of the KL divergence from the attention to the indexer over every visible key, for a packed "
             "batch.\n\n"
@@ -1724,14 +2081,14 @@ void bindDSA(py::module_& module) {
             "the returns are those of indexer_bwd_dense.");
     dsa.def("indexer_bwd_sparse", &indexerBwdSparse, py::arg("index_q"), py::arg("weights"), py::arg("index_k"),
             py::arg("attn_score"), py::arg("index_score"), py::arg("topk_idxs"), py::arg("sm_scale") = 1.0,
-            py::arg("loss_coeff") = 1.0, py::arg("grad_loss") = 1.0, py::arg("topk_indices_global") = false,
+            py::arg("loss_coeff") = 1.0, py::arg("grad_loss"), py::arg("topk_indices_global") = false,
             "Backward of the KL divergence from the attention to the indexer over the selected keys.\n\n"
             "index_q is [B,Sq,H,D], weights [B,Sq,H] and index_k [B,Sk,D], all FP32, FP16 or BF16; attn_score is "
             "the output of sparse_attn_target, index_score that of sparse_indexer_predict and topk_idxs the int32 "
             "[B,Sq,K] selection they share, the first two FP32. The loss is the mean over the B*Sq queries of the "
             "cross-entropy of predict under target, times loss_coeff. attn_score is overwritten with the gradient of "
             "that loss with respect to the indexer's logits and returned first; d_index_q, d_weights and d_index_k "
-            "follow, shaped like their inputs. sm_scale, loss_coeff and grad_loss, 1.0 by default, are those of "
+            "follow, shaped like their inputs. sm_scale and loss_coeff, 1.0 by default, and grad_loss are those of "
             "indexer_bwd_dense. topk_indices_global, False by default, is True when the indices are row ids of the "
             "flattened batch, not ids within the batch entry.");
     dsa.def("indexer_topk", &indexerTopK, py::arg("input_values"), py::arg("seq_lens"), py::arg("top_k"),
@@ -1814,26 +2171,22 @@ void bindDSA(py::module_& module) {
             "gradients of the blocks that read it.");
     dsa.def("compressor_input_compact_forward", &compressorInputCompactForward, py::arg("hidden_local"),
             py::arg("boundary_hidden"), py::arg("cu_seqlens"), py::arg("outputs"), py::arg("global_start"),
-            py::arg("ratio"), py::arg("d_comp"), py::arg("c_cap"), py::arg("rank_rows"), py::arg("cp_size"),
-            py::pos_only(),
+            py::arg("ratio"), py::arg("d_comp"), py::arg("c_cap"), py::pos_only(),
             "Gathers the compressed groups a rank's compressor reads from its own hidden rows and their left halo, "
             "for a packed batch under context parallelism, into the caller's buffers or into buffers the call "
             "allocates.\n\n"
             "hidden_local is [l_local,...] and boundary_hidden the rows of the same shape and dtype that precede it "
-            "on the left neighbour, of which the compressor reads the last d_comp; cu_seqlens is the int32 or int64 "
-            "[B+1] prefix of the padded sequences and local row 0 is global token global_start. Each complete group "
+            "on the left neighbour, of which the compressor reads the last d_comp; cu_seqlens is the [B+1] prefix of "
+            "the padded sequences and local row 0 is global token global_start. Each complete group "
             "of ratio tokens within this rank, as far back as d_comp allows, takes the next of the c_cap slots. The "
             "arguments are taken by position alone. outputs holds six tensors, or is None: hidden_compact "
             "[c_cap*ratio,...], the groups' rows, an unused slot being zero; the int32 comp_ids [c_cap], each "
             "group's number within its sequence, -1 for an unused slot; the int32 position_ids [c_cap], each "
             "group's first token's position within its sequence; and three int32 prefixes shaped like cu_seqlens: "
             "local_cu_seqlens of the local rows the visible complete groups cover, local_cu_seqlens_comp of the "
-            "groups the compressor reads and cu_seqlens_comp of every group of the sequences. With rank_rows, an "
-            "int32 [l_local*cp_size//ratio] buffer, the call also fills it as compressor_rank_row does for cp_size; "
-            "rank_rows and cp_size go together, None and 0 otherwise. With outputs None, cp_size must be positive: "
-            "the six buffers and the rank rows are allocated, a rank_rows given is left alone, and the seven are "
-            "returned as a tuple; otherwise the call returns None. hidden_local and boundary_hidden are BF16, FP16 or "
-            "FP32.");
+            "groups the compressor reads and cu_seqlens_comp of every group of the sequences. With outputs None the "
+            "six buffers are allocated and returned as a tuple; otherwise the call returns None. hidden_local and "
+            "boundary_hidden are BF16, FP16 or FP32.");
     dsa.def("compressor_input_compact_backward", &compressorInputCompactBackward, py::arg("grad_hidden_compact"),
             py::arg("cu_seqlens"), py::arg("outputs"), py::arg("global_start"), py::arg("l_local"),
             py::arg("d_window"), py::arg("ratio"), py::arg("d_comp"), py::pos_only(),
@@ -1850,8 +2203,8 @@ void bindDSA(py::module_& module) {
             py::arg("d_comp"), py::arg("c_cap"), py::pos_only(),
             "Maps every sequence-major compressed group to the row of the rank that holds it, into the caller's "
             "buffer.\n\n"
-            "cu_seqlens and cu_seqlens_comp are the int32 or int64 [B+1] prefixes of the padded tokens and of their "
-            "compressed groups; each of the cp_size ranks holds l_local tokens and c_cap compressed groups, and the "
+            "cu_seqlens and cu_seqlens_comp are the [B+1] prefixes of the padded tokens and of their compressed "
+            "groups; each of the cp_size ranks holds l_local tokens and c_cap compressed groups, and the "
             "compressor reads d_comp halo rows. The arguments are taken by position alone. The int32 seq_to_rank_row "
             "[l_local*cp_size//ratio] receives, for a sequence's group, c_cap times the rank that holds the group's "
             "last token plus the group's slot there, as the compressor sees it given ratio and d_comp; -1 when no "
@@ -1879,8 +2232,7 @@ void bindDSA(py::module_& module) {
             "compressed_is_sequence_major and to the map's length otherwise. With compressed_topk_is_physical the "
             "entries of compressed_topk are rows of a sequence-major block already, clipped to the query's visible "
             "groups.\n\n"
-            "The prefixes cu_seqlens, cu_seqlens_compressed and cu_seqlens_unpadded are each int32 or int64, cast "
-            "to int64 when one of them is int64. The arguments are taken by position alone. outputs holds four "
+            "The arguments are taken by position alone. outputs holds four "
             "tensors, None where the call leaves one out, or is None itself: then the four buffers are allocated and "
             "returned as a tuple, None where the call leaves one out. topk_idxs, the int32 [l_local,total_width]: a "
             "row's window, then its compressed keys, then -1. topk_length, the int32 [l_local] count of a row's "

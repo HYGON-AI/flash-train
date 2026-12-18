@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -1612,7 +1613,112 @@ unsigned char callKda(const KdaBridgeView* views, KdaBridgeAttributes attributes
     return static_cast<unsigned char>(status);
 }
 
+template<std::size_t N, typename OpId>
+struct KdaPlanEntry {
+    FTrainOps ops{nullptr};
+    std::array<FTrainTensorId, N> ports{};
+    OpId op{};
+    FTrainStatus status{FTRAIN_STATUS_SUCCESS};
+};
+
+using KdaForwardPlanEntry  = KdaPlanEntry<19, FTrainKdaForwardOpId>;
+using KdaBackwardPlanEntry = KdaPlanEntry<27, FTrainKdaBackwardOpId>;
+
+template<typename Entry, typename AddOp>
+Entry buildKdaPlanEntry(AddOp&& add_op) {
+    Entry entry;
+    FTrainPattern pattern = nullptr;
+    FTrainStatus status   = ftrainPatternCreate(&pattern);
+    for (FTrainTensorId& id : entry.ports) {
+        if (status == FTRAIN_STATUS_SUCCESS) { status = ftrainPatternAddTensor(pattern, &id); }
+    }
+    if (status == FTRAIN_STATUS_SUCCESS) { status = add_op(pattern, entry); }
+    if (status == FTRAIN_STATUS_SUCCESS) { status = ftrainOpsCreate(&entry.ops, pattern); }
+    if (pattern != nullptr) { ftrainPatternDestroy(pattern); }
+    entry.status = status;
+    return entry;
+}
+
+const KdaForwardPlanEntry& kdaForwardPlanEntry() {
+    static const KdaForwardPlanEntry entry =
+        buildKdaPlanEntry<KdaForwardPlanEntry>([](FTrainPattern pattern, KdaForwardPlanEntry& e) {
+            const auto& p = e.ports;
+            return ftrainPatternAddKdaForward(pattern, &e.op, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8],
+                                              p[9], p[10], p[11], p[12], p[13], p[14], p[15], p[16], p[17], p[18]);
+        });
+    return entry;
+}
+
+const KdaBackwardPlanEntry& kdaBackwardPlanEntry() {
+    static const KdaBackwardPlanEntry entry =
+        buildKdaPlanEntry<KdaBackwardPlanEntry>([](FTrainPattern pattern, KdaBackwardPlanEntry& e) {
+            const auto& p = e.ports;
+            return ftrainPatternAddKdaBackward(pattern, &e.op, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8],
+                                               p[9], p[10], p[11], p[12], p[13], p[14], p[15], p[16], p[17], p[18],
+                                               p[19], p[20], p[21], p[22], p[23], p[24], p[25], p[26]);
+        });
+    return entry;
+}
+
+FTrainStatus setKdaPlanOp(FTrainArgs args, FTrainKdaForwardOpId op, FTrainKdaAttributes a) {
+    return ftrainArgsSetKdaForward(args, op, a);
+}
+FTrainStatus setKdaPlanOp(FTrainArgs args, FTrainKdaBackwardOpId op, FTrainKdaAttributes a) {
+    return ftrainArgsSetKdaBackward(args, op, a);
+}
+
+template<typename Entry>
+void* createKdaPlanImpl(const Entry& entry, const KdaBridgeView* views, KdaBridgeAttributes attributes,
+                        std::uint64_t* workspace_bytes, unsigned char* status_out, const char** message) {
+    if (entry.status != FTRAIN_STATUS_SUCCESS) {
+        if (message != nullptr) { *message = ftrainGetLastMessage(); }
+        *status_out = static_cast<unsigned char>(entry.status);
+        return nullptr;
+    }
+    FTrainArgs args     = nullptr;
+    FTrainPlan plan     = nullptr;
+    FTrainStatus status = ftrainArgsCreate(&args, entry.ops);
+    for (std::size_t i = 0; i < entry.ports.size() && status == FTRAIN_STATUS_SUCCESS; ++i) {
+        status = ftrainArgsSetTensor(args, entry.ports[i], makeKdaView(views[i]));
+    }
+    if (status == FTRAIN_STATUS_SUCCESS) { status = setKdaPlanOp(args, entry.op, makeKdaAttributes(attributes)); }
+    if (status == FTRAIN_STATUS_SUCCESS) { status = ftrainPlanCreate(&plan, args); }
+    if (status == FTRAIN_STATUS_SUCCESS) {
+        status = ftrainPlanGetPrimitiveRequiredWorkspaceBytes(plan, 0, workspace_bytes);
+    }
+    if (status != FTRAIN_STATUS_SUCCESS && message != nullptr) { *message = ftrainGetLastMessage(); }
+    if (args != nullptr) { ftrainArgsDestroy(args); }
+    if (status != FTRAIN_STATUS_SUCCESS && plan != nullptr) {
+        ftrainPlanDestroy(plan);
+        plan = nullptr;
+    }
+    *status_out = static_cast<unsigned char>(status);
+    return plan;
+}
+
 }  // namespace
+
+void* createKdaForwardPlan(const KdaBridgeView* views, KdaBridgeAttributes attributes,
+                           std::uint64_t* workspace_bytes, unsigned char* status_out, const char** message) {
+    return createKdaPlanImpl(kdaForwardPlanEntry(), views, attributes, workspace_bytes, status_out, message);
+}
+
+void* createKdaBackwardPlan(const KdaBridgeView* views, KdaBridgeAttributes attributes,
+                            std::uint64_t* workspace_bytes, unsigned char* status_out, const char** message) {
+    return createKdaPlanImpl(kdaBackwardPlanEntry(), views, attributes, workspace_bytes, status_out, message);
+}
+
+unsigned char executeKdaPlan(void* plan, void* workspace, std::uint64_t workspace_bytes, void* stream,
+                             const char** message) {
+    const FTrainStatus status = ftrainPlanExecutePrimitive(static_cast<FTrainPlan>(plan), 0, workspace, workspace_bytes,
+                                                           static_cast<FTrainStream>(stream));
+    if (status != FTRAIN_STATUS_SUCCESS && message != nullptr) { *message = ftrainGetLastMessage(); }
+    return static_cast<unsigned char>(status);
+}
+
+void destroyKdaPlan(void* plan) {
+    if (plan != nullptr) { ftrainPlanDestroy(static_cast<FTrainPlan>(plan)); }
+}
 
 std::uint64_t kdaStateElements(std::int64_t tokens, std::int64_t heads, std::int64_t seqs, bool has_cu_seqlens) {
     return ftrainKdaStateElements(tokens, heads, seqs, has_cu_seqlens ? 1 : 0);

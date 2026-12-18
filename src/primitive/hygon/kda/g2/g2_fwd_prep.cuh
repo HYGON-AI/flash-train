@@ -26,9 +26,7 @@ namespace g2 {
 namespace r4 {
 
 struct PrepAParams {
-    const short *q, *k, *v;
-    short *Wn, *Un, *AqkA, *Aqk, *Akk;  // post outputs (single-kernel prep)
-    float scale;
+    const short *q, *k;
     const void* g_raw;                  // GATE=1: bf16 raw gate, GATE=0: fp32 precomputed g
     const float *A_log, *dt_bias, *beta;
     short *QgA, *Kn, *Kb;
@@ -105,12 +103,10 @@ __device__ __forceinline__ void gate_load(const PrepAParams& p, GRaw<GATE>& gr, 
 }
 
 #if defined(__gfx938__)
-// kra P-938pk2: packed fp32 pairs.  This backend splits a packed fsub / fneg into two scalar ops, so a - b is
-// fma(b, -1, a) (b * -1 is exact: one rounding of a - b, one v_pk_fma_f32).  bf16 pairs as one 32-bit word.
-__device__ __forceinline__ f2 pk_sub(f2 a, f2 b) { return __builtin_elementwise_fma(b, f2{-1.f, -1.f}, a); }
-__device__ __forceinline__ f2 bf2f2(uint32_t w) { return f2{__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u)}; }
-__device__ __forceinline__ uint32_t bf_rne2(f2 x) { return (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, x.x, 0, x.y, false); }
-typedef uint32_t u2x __attribute__((ext_vector_type(2)));
+// kra P-938pk2: packed fp32 pairs (1-cycle inline v_pk_add_f32 sub in g2_common.h: -26 us dense / -43 us SFT24 vs fma).
+__device__ __forceinline__ f2 pk_sub(f2 a, f2 b) { return g2_pk_sub(a, b); }
+__device__ __forceinline__ f2 bf2f2(uint32_t w) { return g2_bf2f2(w); }
+__device__ __forceinline__ uint32_t bf_rne2(f2 x) { return g2_bf_rne2(x); }
 #endif
 #ifndef G2_PK2                                       // P-938pk2 parts (dev bisect): 1 gate scan / carry, 2 QgA / Kb / Kn, 4 P1a / P1b
 #define G2_PK2 7
@@ -244,10 +240,23 @@ __device__ __forceinline__ float2 gate_carry(const float2* sTot) {
 // <= 15 rows * 7.2135 = 108.2 (P1b eO).
 __device__ __forceinline__ float exp2_inrange(float x) { return __builtin_amdgcn_exp2f(x); }
 
+// kra P-938w: prep_b's T2 index.  gfx938: unpadded [128][64] (the union fits 16 KB -> 4 CTAs per CU) with the
+// token's bits 2..5 XORed by the dim's low 4 bits instead of the +4 padding (4-token vectors stay contiguous, the
+// 16-dim operand reads stay conflict-free).  Layout only.
+__device__ __forceinline__ int prepb_t2i(int dim, int tok) {
+#if defined(__gfx938__)
+    // XOR with ((dim & 15) ^ (((dim >> 4) & 3) << 2)) << 2: constant across dim>>4 in mmac reads (0-conflict),
+    // and spreads tid_p&3 = 0..3 (dim = 0,8,16,24) across all 4 disjoint 8-bank groups during T2 fills!
+    return dim * 64 + (tok ^ (((dim & 15) ^ (((dim >> 4) & 3) << 2)) << 2));
+#else
+    return dim * fi2::kT2 + tok;
+#endif
+}
+
 // L2N = false (kra P-94): q / k arrive already normalized (Megatron-LM-k3 runs FLA's l2norm before
 // the call, use_qk_l2norm_in_kernel=False): qn = q, kn = k bit for bit, so skipping the l2norm block
 // leaves every output equal to the X1 chain's (gate -> fwd_intra2_split -> to_gn) on the raw q / k.
-template <int GATE, bool VL, bool L2N = true>
+template <int GATE, bool VL, bool L2N = true, bool NT_QK = true>
 __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     using namespace fi2;
     // One 21 KB arena (3 CTAs/CU), phases alias it (floats):
@@ -277,6 +286,9 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     const int l = threadIdx.x & 63, m = l & 15, q4 = l >> 4;
     const long tok0 = g2_row_tok<VL>(p.ctok, i);
     const int cl = g2_row_len<VL>(p.clen, i);
+    if constexpr (VL) {
+        if (cl == 0) return;  // trailing slack chunk: no valid rows, no downstream consumer
+    }
     g2_vl_dispatch<VL>(cl, [&](auto mode_) {
     constexpr int M = decltype(mode_)::value;
     #define PA_RED(B, A) { f4* d_ = reinterpret_cast<f4*>(smem + (B) * 256 + l * 4); \
@@ -303,15 +315,91 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
     for (int rb = 0; rb < 4; ++rb) {
         const int o = (16 * rb + m) * rs + cbase;
         const bool rok = g2_row_ok<M>(16 * rb + m, cl);
+#if defined(__gfx938__)
+        if (rok) {
+            ld16x2(reinterpret_cast<const bf16*>(pa(qc, (uint32_t)o)), qv[rb][0], qv[rb][1]);
+            ld16x2(reinterpret_cast<const bf16*>(pa(kc, (uint32_t)o)), kv[rb][0], kv[rb][1]);
+        } else {
+            qv[rb][0] = qv[rb][1] = v4bh{0, 0, 0, 0};
+            kv[rb][0] = kv[rb][1] = v4bh{0, 0, 0, 0};
+        }
+#else
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             qv[rb][h] = rok ? *reinterpret_cast<const v4bh*>(pa(qc, (uint32_t)(o + 4 * h))) : v4bh{0, 0, 0, 0};
             kv[rb][h] = rok ? *reinterpret_cast<const v4bh*>(pa(kc, (uint32_t)(o + 4 * h))) : v4bh{0, 0, 0, 0};
         }
+#endif
     }
     {
         float* Xq = lds + OFF_XQ;                     // [64 rows][4 waves] (REF slots 4-7: free
         float* Xk = lds + OFF_XK;                     // until the round-0 barrier)
+#if defined(__gfx938__)
+        // gfx938: packed L2N + gate_scan share ONE lds_barrier(); sched_barrier in rr loop keeps <= 148 VGPR (4 CTAs/CU).
+        if constexpr (L2N) {
+            #pragma unroll
+            for (int rb = 0; rb < 4; ++rb) {
+                f2 ss = {0.f, 0.f};
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const float fq = bf2f(qv[rb][u >> 2][u & 3]);
+                    const float fk = bf2f(kv[rb][u >> 2][u & 3]);
+                    ss = __builtin_elementwise_fma(f2{fq, fk}, f2{fq, fk}, ss);
+                }
+                ss.x += __shfl_xor(ss.x, 16, 64);
+                ss.y += __shfl_xor(ss.y, 16, 64);
+                ss.x += __shfl_xor(ss.x, 32, 64);
+                ss.y += __shfl_xor(ss.y, 32, 64);
+                if (q4 == 0) {
+                    Xq[(16 * rb + m) * 4 + wv] = ss.x;
+                    Xk[(16 * rb + m) * 4 + wv] = ss.y;
+                }
+            }
+        }
+        gate_scan<GATE, VL>(p, grw, graw, reinterpret_cast<float2*>(lds + OFF_STOT), hh, cl);
+        lds_barrier();
+        if constexpr (L2N) {
+            const size_t rbase = g2_rm_tok(tok0, hh, p.H, 1);
+            const uint32_t rstep = (uint32_t)p.H;
+            #pragma unroll 1
+            for (int rb = 0; rb < 4; ++rb) {
+                const int row = 16 * rb + m;
+                const f4 yq = *reinterpret_cast<const f4*>(Xq + row * 4);
+                const f4 yk = *reinterpret_cast<const f4*>(Xk + row * 4);
+                const float ssq = (yq[0] + yq[1]) + (yq[2] + yq[3]);
+                const float ssk = (yk[0] + yk[1]) + (yk[2] + yk[3]);
+                const float rq = 1.f / sqrtf(ssq + 1e-6f);
+                const float rk = 1.f / sqrtf(ssk + 1e-6f);
+                if (wv == 0 && q4 == 0 && g2_row_ok<M>(row, cl)) {
+                    const size_t ri = rbase + (size_t)row * rstep;
+                    p.q_rstd[ri] = rq;
+                    p.k_rstd[ri] = rk;
+                }
+                const f2 rq2 = {rq, rq}, rk2 = {rk, rk};
+                const v4bh q0 = rb == 0 ? qv[0][0] : rb == 1 ? qv[1][0] : rb == 2 ? qv[2][0] : qv[3][0];
+                const v4bh q1 = rb == 0 ? qv[0][1] : rb == 1 ? qv[1][1] : rb == 2 ? qv[2][1] : qv[3][1];
+                const v4bh k0 = rb == 0 ? kv[0][0] : rb == 1 ? kv[1][0] : rb == 2 ? kv[2][0] : kv[3][0];
+                const v4bh k1 = rb == 0 ? kv[0][1] : rb == 1 ? kv[1][1] : rb == 2 ? kv[2][1] : kv[3][1];
+                const u2x qu0 = __builtin_bit_cast(u2x, q0), qu1 = __builtin_bit_cast(u2x, q1);
+                const u2x ku0 = __builtin_bit_cast(u2x, k0), ku1 = __builtin_bit_cast(u2x, k1);
+                const v4bh nq0 = __builtin_bit_cast(v4bh, u2x{bf_rne2(bf2f2(qu0[0]) * rq2), bf_rne2(bf2f2(qu0[1]) * rq2)});
+                const v4bh nq1 = __builtin_bit_cast(v4bh, u2x{bf_rne2(bf2f2(qu1[0]) * rq2), bf_rne2(bf2f2(qu1[1]) * rq2)});
+                const v4bh nk0 = __builtin_bit_cast(v4bh, u2x{bf_rne2(bf2f2(ku0[0]) * rk2), bf_rne2(bf2f2(ku0[1]) * rk2)});
+                const v4bh nk1 = __builtin_bit_cast(v4bh, u2x{bf_rne2(bf2f2(ku1[0]) * rk2), bf_rne2(bf2f2(ku1[1]) * rk2)});
+                if (rb == 0)      { qv[0][0] = nq0; qv[0][1] = nq1; kv[0][0] = nk0; kv[0][1] = nk1; }
+                else if (rb == 1) { qv[1][0] = nq0; qv[1][1] = nq1; kv[1][0] = nk0; kv[1][1] = nk1; }
+                else if (rb == 2) { qv[2][0] = nq0; qv[2][1] = nq1; kv[2][0] = nk0; kv[2][1] = nk1; }
+                else              { qv[3][0] = nq0; qv[3][1] = nq1; kv[3][0] = nk0; kv[3][1] = nk1; }
+                if (p.qn_out != nullptr && g2_row_ok<M>(row, cl)) {
+                    // Use 64-bit off64 non-temporal 16B stores on write-only backward-saved qn/kn
+                    const size_t o2 = cta0 + (size_t)row * rs + cbase;
+                    st16x2_nt(p.qn_out + o2, nq0, nq1);
+                    st16x2_nt(p.kn_out + o2, nk0, nk1);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+#else
         if constexpr (L2N) {
         #pragma unroll
         for (int rb = 0; rb < 4; ++rb) {
@@ -364,6 +452,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             }
         }
         }
+#endif
     }
 
     if (p.stop == 1) return;
@@ -389,7 +478,7 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                         float2{(graw[u].x + carry.x) * p.gscale, (graw[u].y + carry.y) * p.gscale};
             }
         }
-        __syncthreads();
+        lds_barrier();
         #pragma unroll
         for (int rb = (GROWS / 16) * hr; rb < (GROWS / 16) * (hr + 1); ++rb) {
             const int row = 16 * rb + m;
@@ -411,15 +500,17 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 }
             }
         }
-        __syncthreads();                              // round read: next round / T2 may overwrite
+        lds_barrier();                                // round read: next round / T2 may overwrite
     }
     if constexpr (M == 2) {                           // rows past the end: the clamped row (slot 7)
-        #pragma unroll
-        for (int rb = 0; rb < 4; ++rb)
-            if (!g2_row_ok<M>(16 * rb + m, cl)) {
-                gv[rb][0] = *reinterpret_cast<const f4*>(REF + 7 * 128 + cbase);
-                gv[rb][1] = *reinterpret_cast<const f4*>(REF + 7 * 128 + cbase + 4);
-            }
+        if (cl < 64) {
+            #pragma unroll
+            for (int rb = 0; rb < 4; ++rb)
+                if (!g2_row_ok<M>(16 * rb + m, cl)) {
+                    gv[rb][0] = *reinterpret_cast<const f4*>(REF + 7 * 128 + cbase);
+                    gv[rb][1] = *reinterpret_cast<const f4*>(REF + 7 * 128 + cbase + 4);
+                }
+        }
     }
     if (p.stop == 3) return;
     auto Q = [&](int rb, int s) { return bf2f(qv[rb][s >> 2][s & 3]); };
@@ -447,9 +538,8 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             const bool rok = g2_row_ok<M>(row, cl);
             const float bta = rok ? *pa(p.beta + g2_rm_tok(tok0, hh, p.H, 1), (uint32_t)row * (uint32_t)p.H) : 0.f;
 #if defined(__gfx938__) && (G2_PK2 & 2)
-            // kra P-938pk2: column pairs (s, s + 1) as packed fp32, both bf16 roundings in one cvt_pk; same ops.  Only
-            // without the in-kernel l2norm: there it lifts VGPR 153 -> 229 (138 -> 167 here, still 3 CTAs per CU).
-            if constexpr (!L2N) {
+            // gfx938: packed fp32 + v_cvt_pk_bf16_f32 for both L2N=0 and L2N=1; sched_barrier keeps 144 VGPR (4 CTAs/CU).
+            {
                 u2x qw[2], kw[2];
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
@@ -466,8 +556,8 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 }
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) { qg[h] = __builtin_bit_cast(v4bh, qw[h]); kb[h] = __builtin_bit_cast(v4bh, kw[h]); }
-            } else
-#endif
+            }
+#else
             {
             #pragma unroll
             for (int s = 0; s < 8; ++s) {
@@ -478,14 +568,34 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 T2[t2i(cbase + s, 16 * rb + m, half)] = bf_rne(K(rb, s) * __builtin_amdgcn_exp2f(gn[s] - G_(rb, s)));
             }
             }
+#endif
             if (rok) {
+#if defined(__gfx938__)
+                st16x2(p.Kb + cta0 + (size_t)row * rs + cbase, kb[0], kb[1]);
+#else
                 *reinterpret_cast<v4bh*>(pa(p.Kb + cta0, (uint32_t)(row * rs + cbase))) = kb[0];
                 *reinterpret_cast<v4bh*>(pa(p.Kb + cta0, (uint32_t)(row * rs + cbase + 4))) = kb[1];
+#endif
             }
             const size_t qb0 = nblk + (size_t)(2048 * rb + 256 * (cbase >> 4) + 4 * m
                                + 128 * ((cbase >> 3) & 1));
+#if defined(__gfx938__)
+            // Non-temporal QgA/Kn stores when H*NT exceeds L2 capacity (avoids evicting R/Kb before prep_b);
+            // compile-time NT_QK prevents SimplifyCFG from tail-merging and dropping !nontemporal metadata.
+            if constexpr (NT_QK) {
+                st8_nt(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk)), qg[0]);
+                st8_nt(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64)), qg[1]);
+            } else {
+                *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk))) = qg[0];
+                *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64))) = qg[1];
+            }
+#else
             *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk))) = qg[0];        // nblk % 512 == 0
             *reinterpret_cast<v4bh*>(pa(p.QgA + nblk, (uint32_t)nat16(qb0 - nblk + 64))) = qg[1];
+#endif
+#if defined(__gfx938__)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
         }
         lds_barrier();
         #pragma unroll
@@ -499,7 +609,14 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 const int dim = 16 * (U >> 8) + (U & 15), tok = 16 * ((U >> 6) & 3) + 4 * ((U >> 4) & 3);
                 h[s] = *reinterpret_cast<const v4bh*>(T2 + t2i(dim, tok, half));
             }
+#if defined(__gfx938__)
+            if constexpr (NT_QK)
+                st16x2_nt(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);   // kra P-61e
+            else
+                st16x2(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);
+#else
             st16x2(pa(p.Kn + nblk, 8u * (uint32_t)(p.kp ? ((P & ~15) | pi16(P & 15)) : P)), h[0], h[1]);   // kra P-61e
+#endif
         }
         lds_barrier();
         }   // half
@@ -517,22 +634,22 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
             #pragma unroll
             for (int kt = 0; kt < 4; ++kt) {
                 const int s0 = 2 * kt, s1 = 2 * kt + 1;
-#if defined(__gfx938__)   // kra P-938ng: gm - G == -(G - gm) in IEEE (non-NaN); the negation folds into v_exp
-#if G2_PK2 & 4
-                const f2 d01 = pk_sub(f2{G_(rb, s0), G_(rb, s1)}, f2{gm[s0], gm[s1]});   // kra P-938pk2
-                const float d0 = d01.x, d1 = d01.y;
-#else
-                const float d0 = G_(rb, s0) - gm[s0], d1 = G_(rb, s1) - gm[s1];
-#endif
-                const f2 eA = f2{exp2_inrange(d0), exp2_inrange(d1)};
-                const f2 eB = f2{exp2_inrange(-d0), exp2_inrange(-d1)};
+#if defined(__gfx938__) && (G2_PK2 & 4)
+                const f2 d01 = pk_sub(f2{G_(rb, s0), G_(rb, s1)}, f2{gm[s0], gm[s1]});
+                const f2 eA = f2{exp2_inrange(d01.x), exp2_inrange(d01.y)};
+                const f2 eB = f2{exp2_inrange(-d01.x), exp2_inrange(-d01.y)};
+                const f2 qf2 = bf2f2(__builtin_bit_cast(u2x, qv[rb][kt >> 1])[kt & 1]);
+                const f2 kf2 = bf2f2(__builtin_bit_cast(u2x, kv[rb][kt >> 1])[kt & 1]);
+                const f2 Bd = kf2 * eB;
+                acc[rb] = mmac32(qf2 * eA, Bd, acc[rb]);
+                acc[4 + rb] = mmac32(kf2 * eA, Bd, acc[4 + rb]);
 #else
                 const f2 eA = f2{exp2_inrange(G_(rb, s0) - gm[s0]), exp2_inrange(G_(rb, s1) - gm[s1])};
                 const f2 eB = f2{exp2_inrange(gm[s0] - G_(rb, s0)), exp2_inrange(gm[s1] - G_(rb, s1))};
-#endif
                 const f2 Bd = f2{K(rb, s0), K(rb, s1)} * eB;
                 acc[rb] = mmac32(f2{Q(rb, s0), Q(rb, s1)} * eA, Bd, acc[rb]);
                 acc[4 + rb] = mmac32(f2{K(rb, s0), K(rb, s1)} * eA, Bd, acc[4 + rb]);
+#endif
             }
         }
         #pragma unroll
@@ -567,23 +684,26 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
                     const int s0 = 2 * kt, s1 = 2 * kt + 1;
-#if defined(__gfx938__) && (G2_PK2 & 4)   // kra P-938pk2: the exp2 arguments as packed pairs
+#if defined(__gfx938__) && (G2_PK2 & 4)
                     const f2 dO = pk_sub(f2{G_(rb, s0), G_(rb, s1)}, f2{gr[s0], gr[s1]});
                     const f2 eO = f2{exp2_inrange(dO.x), exp2_inrange(dO.y)};
+                    const f2 Aq = bf2f2(__builtin_bit_cast(u2x, qv[rb][kt >> 1])[kt & 1]) * eO;
+                    const f2 Ak = bf2f2(__builtin_bit_cast(u2x, kv[rb][kt >> 1])[kt & 1]) * eO;
 #else
                     const f2 eO = f2{exp2_inrange(G_(rb, s0) - gr[s0]), exp2_inrange(G_(rb, s1) - gr[s1])};
-#endif
                     const f2 Aq = f2{Q(rb, s0), Q(rb, s1)} * eO;
                     const f2 Ak = f2{K(rb, s0), K(rb, s1)} * eO;
+#endif
                     #pragma unroll
                     for (int cb = 0; cb < rb; ++cb) {
 #if defined(__gfx938__) && (G2_PK2 & 4)
                         const f2 dBo = pk_sub(f2{gr[s0], gr[s1]}, f2{G_(cb, s0), G_(cb, s1)});
                         const f2 eBo = f2{__builtin_amdgcn_exp2f(dBo.x), __builtin_amdgcn_exp2f(dBo.y)};
+                        const f2 Bo = bf2f2(__builtin_bit_cast(u2x, kv[cb][kt >> 1])[kt & 1]) * eBo;
 #else
                         const f2 eBo = f2{__builtin_amdgcn_exp2f(gr[s0] - G_(cb, s0)), __builtin_amdgcn_exp2f(gr[s1] - G_(cb, s1))};
-#endif
                         const f2 Bo = f2{K(cb, s0), K(cb, s1)} * eBo;
+#endif
                         const int x = pidx(rb, cb) - 3 * sp;
                         aq[x] = mmac32(Aq, Bo, aq[x]);
                         ak[x] = mmac32(Ak, Bo, ak[x]);
@@ -628,16 +748,35 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_a_kernel(PrepAParams p) {
 #ifndef KDA_P938B2
 #define KDA_P938B2 1
 #endif
-// kra P-938w: prep_b's T2 index.  gfx938: unpadded [128][64] (the union fits 16 KB -> 4 CTAs per CU) with the
-// token's bits 2..5 XORed by the dim's low 4 bits instead of the +4 padding (4-token vectors stay contiguous, the
-// 16-dim operand reads stay conflict-free).  Layout only.
-__device__ __forceinline__ int prepb_t2i(int dim, int tok) {
+
 #if defined(__gfx938__)
-    return dim * 64 + (tok ^ ((dim & 15) << 2));
-#else
-    return dim * fi2::kT2 + tok;
-#endif
+template <int J>
+__device__ __forceinline__ void prep_b_tri_step(f4& row, const f4& raw, int m) {
+    // ds_swizzle BitMode broadcast (zero ds_bpermute) + packed v_pk_fma_f32; for J<=3, e>=J has col 4*q4+e >= J (0)
+    const float aj = __shfl(raw[J & 3], 16 * (J >> 2) + m, 64);
+    const f2 aj2 = {aj, aj};
+    if constexpr (J == 1) {
+        const float rj0 = g2_bcast_m<1>(row[0]);
+        if (m > 1) row[0] = fmaf(aj, rj0, row[0]);
+    } else if constexpr (J == 2) {
+        const f2 rj01 = {g2_bcast_m<2>(row[0]), g2_bcast_m<2>(row[1])};
+        const f2 n01 = __builtin_elementwise_fma(aj2, rj01, f2{row[0], row[1]});
+        if (m > 2) { row[0] = n01.x; row[1] = n01.y; }
+    } else if constexpr (J == 3) {
+        const f2 rj01 = {g2_bcast_m<3>(row[0]), g2_bcast_m<3>(row[1])};
+        const float rj2 = g2_bcast_m<3>(row[2]);
+        const f2 n01 = __builtin_elementwise_fma(aj2, rj01, f2{row[0], row[1]});
+        const float n2 = fmaf(aj, rj2, row[2]);
+        if (m > 3) { row[0] = n01.x; row[1] = n01.y; row[2] = n2; }
+    } else {
+        const f2 rj01 = {g2_bcast_m<J>(row[0]), g2_bcast_m<J>(row[1])};
+        const f2 rj23 = {g2_bcast_m<J>(row[2]), g2_bcast_m<J>(row[3])};
+        const f2 n01 = __builtin_elementwise_fma(aj2, rj01, f2{row[0], row[1]});
+        const f2 n23 = __builtin_elementwise_fma(aj2, rj23, f2{row[2], row[3]});
+        if (m > J) { row[0] = n01.x; row[1] = n01.y; row[2] = n23.x; row[3] = n23.y; }
+    }
 }
+#endif
 
 // fis::s_post verbatim except the T2 pass-0 operand: Kb (already bf16(kn * beta * 2^g)).
 template <int I, int M>
@@ -700,6 +839,35 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
 
     const int t = 16 * I + m;
     const bool tok_ = g2_row_ok<M>(t, cl);
+#if defined(__gfx938__)
+    auto pb_at = [](auto* base, uint32_t e) {
+        using E = std::remove_pointer_t<decltype(base)>;
+        return reinterpret_cast<E*>(reinterpret_cast<std::conditional_t<std::is_const_v<E>, const char*, char*>>(base)
+                                    + e * (uint32_t)sizeof(E));
+    };
+    const size_t cta_b = g2_rm_tok(tok0, hh, p.H, 1);
+    const size_t cta_64 = g2_rm_tok(tok0, hh, p.H, kBT);
+    const size_t cta_k = g2_rm_tok(tok0, hh, p.H, kK);
+    const uint32_t rs_64 = (uint32_t)p.H * kBT, rs_k = (uint32_t)p.H * kK;
+    const float bm = tok_ ? *pb_at(p.beta + cta_b, (uint32_t)t * (uint32_t)p.H) : 0.f;
+    {
+        short* aqk_b = p.Aqk + cta_64;
+        short* aqka_b = p.AqkA + nblk64;
+        #pragma unroll
+        for (int cb = 0; cb < 4; ++cb) {
+            f4 x = f4{0.f, 0.f, 0.f, 0.f};
+            if (cb < I) {
+                x = Aqko[cb < NA ? cb : 0] * p.scale;
+            } else if (cb == I) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) x[e] = (4 * q4 + e <= m) ? Aqkd[e] * p.scale : 0.f;
+            }
+            const v4bh b = pack4(x);
+            if (tok_) *reinterpret_cast<v4bh*>(pb_at(aqk_b, (uint32_t)t * rs_64 + (uint32_t)(16 * cb + 4 * q4))) = b;
+            *reinterpret_cast<v4bh*>(pb_at(aqka_b, (uint32_t)nat16((size_t)(cb + 4 * I) * 256 + 4 * l))) = b;
+        }
+    }
+#else
     const float bm = tok_ ? p.beta[g2_rm_tok(tok0 + t, hh, p.H, 1)] : 0.f;
     {
         short* rowp = p.Aqk + g2_rm_tok(tok0 + t, hh, p.H, kBT);
@@ -717,6 +885,7 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
             *reinterpret_cast<v4bh*>(p.AqkA + nat16(nblk64 + (size_t)(cb + 4 * I) * 256 + 4 * l)) = b;
         }
     }
+#endif
 #if defined(__gfx938__)
     if (p.stop == 2) return;
 #endif
@@ -726,8 +895,18 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
         #pragma unroll
         for (int e = 0; e < 4; ++e) raw[e] = (4 * q4 + e < m) ? -Ld[e] * bm : 0.f;
         f4 row = raw;
+        // j = 0: row 0 of raw is identically 0 (4*q4+e < 0 is false); j = 15: m > 15 is always false.
+#if defined(__gfx938__)
+        prep_b_tri_step<1>(row, raw, m);  prep_b_tri_step<2>(row, raw, m);
+        prep_b_tri_step<3>(row, raw, m);  prep_b_tri_step<4>(row, raw, m);
+        prep_b_tri_step<5>(row, raw, m);  prep_b_tri_step<6>(row, raw, m);
+        prep_b_tri_step<7>(row, raw, m);  prep_b_tri_step<8>(row, raw, m);
+        prep_b_tri_step<9>(row, raw, m);  prep_b_tri_step<10>(row, raw, m);
+        prep_b_tri_step<11>(row, raw, m); prep_b_tri_step<12>(row, raw, m);
+        prep_b_tri_step<13>(row, raw, m); prep_b_tri_step<14>(row, raw, m);
+#else
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 1; j < 15; ++j) {
             f4 rj;
             #pragma unroll
             for (int e = 0; e < 4; ++e) rj[e] = __shfl(row[e], 16 * q4 + j, 64);
@@ -735,6 +914,7 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
             #pragma unroll
             for (int e = 0; e < 4; ++e) row[e] = (m > j) ? fmaf(aj, rj[e], row[e]) : row[e];
         }
+#endif
         #pragma unroll
         for (int e = 0; e < 4; ++e) if (4 * q4 + e == m) row[e] += 1.f;
         Ai[I] = row;
@@ -784,6 +964,20 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
         const f4 s = P30 + mmB(Akko[2], P + 2 * kTile, q4, pm);
         Ai[0] = -mmB(Ai[3], stage(s), q4, pm);
     }
+#if defined(__gfx938__)
+    v4bh Aib[I + 1];
+    #pragma unroll
+    for (int j = 0; j <= I; ++j) Aib[j] = pack4(Ai[j]);
+    {
+        short* akk_b = p.Akk + cta_64;
+        if (tok_) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                *reinterpret_cast<v4bh*>(pb_at(akk_b, (uint32_t)t * rs_64 + (uint32_t)(16 * j + 4 * q4))) =
+                    j <= I ? Aib[j] : v4bh{0, 0, 0, 0};
+        }
+    }
+#else
     {
         short* rowp = p.Akk + g2_rm_tok(tok0 + t, hh, p.H, kBT);
         if (tok_) {
@@ -793,17 +987,55 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
                     pack4(j <= I ? Ai[j] : f4{0.f, 0.f, 0.f, 0.f});
         }
     }
+#endif
 
 #if defined(__gfx938__)
     if (p.stop == 3) return;
 #endif
     short* T2 = reinterpret_cast<short*>(smem);
     lds_barrier();
+#if defined(__gfx938__)
+    const int tid_p = 64 * I + l;
+    const int row_p = (tid_p >> 2) & 63;
+    const bool rok_p = g2_row_ok<M>(row_p, cl);
+    const float b_row_p = rok_p ? *pb_at(p.beta + cta_b, (uint32_t)row_p * (uint32_t)p.H) : 0.f;
+    const f2 b2_p = {b_row_p, b_row_p};
+    const uint32_t row_off_p = (uint32_t)row_p * rs_k + 8u * (uint32_t)(tid_p & 3);
+#endif
     #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
 #if defined(__gfx938__)
         if (pass == 1 && p.stop == 4) return;
-#endif
+        v4bh x0a[4], x1a[4];
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const uint32_t o32 = row_off_p + 32u * (uint32_t)it;
+            if (rok_p) {
+                ld16x2(reinterpret_cast<const bf16*>(pb_at(pass == 0 ? p.Kb + cta_k : p.v + cta_k, o32)),
+                       x0a[it], x1a[it]);
+            } else {
+                x0a[it] = v4bh{0, 0, 0, 0}; x1a[it] = v4bh{0, 0, 0, 0};
+            }
+        }
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int cq = 8 * (tid_p & 3) + 32 * it;
+            if (pass == 0) {
+                #pragma unroll
+                for (int d = 0; d < 8; ++d)
+                    T2[prepb_t2i(cq + d, row_p)] = d < 4 ? x0a[it][d & 3] : x1a[it][d & 3];
+            } else {
+                const u2x u0 = __builtin_bit_cast(u2x, x0a[it]), u1 = __builtin_bit_cast(u2x, x1a[it]);
+                #pragma unroll
+                for (int kt = 0; kt < 4; ++kt) {
+                    const uint32_t src_w = kt < 2 ? u0[kt] : u1[kt - 2];
+                    const uint32_t pw = bf_rne2(bf2f2(src_w) * b2_p);
+                    T2[prepb_t2i(cq + 2 * kt, row_p)] = (short)pw;
+                    T2[prepb_t2i(cq + 2 * kt + 1, row_p)] = (short)(pw >> 16);
+                }
+            }
+        }
+#else
         #pragma unroll
         for (int it = 0; it < 4; ++it) {
             const int tid = 64 * I + l;
@@ -826,13 +1058,18 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
                     T2[prepb_t2i(cq + d, row)] = bf_rne(bf2f(d < 4 ? v0[d & 3] : v1[d & 3]) * b);
             }
         }
+#endif
         lds_barrier();
         f4 acc[8];
         #pragma unroll
         for (int vt = 0; vt < 8; ++vt) acc[vt] = f4{0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int j = 0; j <= I; ++j) {
+#if defined(__gfx938__)
+            const v4bh a = Aib[j];
+#else
             const v4bh a = pack4(Ai[j]);
+#endif
             #pragma unroll
             for (int vt = 0; vt < 8; ++vt) {
                 const int n = (pass == 0 || p.kp) ? pm : m;   // kra P-62
@@ -842,7 +1079,11 @@ __device__ __forceinline__ void b_post(const PrepBParams& p, float* smem, const 
         short* out = pass == 0 ? p.Wn : p.Un;
         #pragma unroll
         for (int j = 0; j < 4; ++j)                         // kra L16: vt pair = one 16B store
+#if defined(__gfx938__)
+            st16x2(pb_at(out + nblk, (uint32_t)((2 * j + 8 * I) * 256 + 8 * l)), pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
+#else
             st16x2(out + nblk + (size_t)(2 * j + 8 * I) * 256 + 8 * l, pack4(acc[2 * j]), pack4(acc[2 * j + 1]));
+#endif
         lds_barrier();
     }
 }
@@ -860,6 +1101,9 @@ __global__ void __launch_bounds__(256) g2_fwd_prep_b_kernel(PrepBParams p) {
     const int l = threadIdx.x & 63;
     const long tok0 = g2_row_tok<VL>(p.ctok, i);
     const int cl = g2_row_len<VL>(p.clen, i);
+    if constexpr (VL) {
+        if (cl == 0) return;  // trailing slack chunk: no valid rows, no downstream consumer
+    }
     const float* Rg = p.R + g2_nat_blk(i, hh, p.H, p.NT, false, 5120);
     g2_vl_dispatch<VL>(cl, [&](auto mode_) {
     constexpr int M = decltype(mode_)::value;
@@ -888,8 +1132,7 @@ extern "C" int g2_fwd_prep_l2n(const void* q, const void* k, const void* v, cons
                                int l2n, hipStream_t s) {
     if ((ctok == nullptr) != (clen == nullptr) || NT <= 0) return -1;
     if (l2n && (q_rstd == nullptr || k_rstd == nullptr)) return -1;
-    g2::r4::PrepAParams pa{(const short*)q, (const short*)k, (const short*)v, (short*)Wn,
-                           (short*)Un, (short*)AqkA, (short*)Aqk, (short*)Akk, (float)scale,
+    g2::r4::PrepAParams pa{(const short*)q, (const short*)k,
                            g_raw, (const float*)A_log, (const float*)dt_bias, (const float*)beta,
                            (short*)QgA, (short*)Kn, (short*)Kb, (float*)R, (float*)q_rstd,
                            (float*)k_rstd, (float*)Gn, ctok, clen, (float)lower_bound,
@@ -903,8 +1146,14 @@ extern "C" int g2_fwd_prep_l2n(const void* q, const void* k, const void* v, cons
     pa.order = (int)g2::g2_env_long("KDA_G2_PREPA_ORDER", o938 && H % 64 == 0 ? 2 : 0);
     pa.order_m = (int)g2::g2_env_long("KDA_G2_PREPA_ORDER_M", 4);
     if (pa.order == 3 && (pa.order_m < 1 || H % pa.order_m)) pa.order = 0;
+    // QgA + Kn = 32 KB * H * NT; bypass L2 only when >= 64 MB (2048 blocks) so small grids stay L2-warm for fwd_h.
+    const long nt_min = g2::g2_env_long("KDA_G2_PREPA_NT_MIN_BLKS", 2048);
+    const bool nt_qk = !o938 || ((long)H * NT >= nt_min);
     const dim3 grid(NT, H), blk(256);
-#define G2_PREP_A(GT, VLT, L2) hipLaunchKernelGGL((g2::r4::g2_fwd_prep_a_kernel<GT, VLT, L2>), grid, blk, 0, s, pa)
+#define G2_PREP_A(GT, VLT, L2) do { \
+    if (nt_qk) hipLaunchKernelGGL((g2::r4::g2_fwd_prep_a_kernel<GT, VLT, L2, true>), grid, blk, 0, s, pa); \
+    else       hipLaunchKernelGGL((g2::r4::g2_fwd_prep_a_kernel<GT, VLT, L2, false>), grid, blk, 0, s, pa); \
+} while (0)
     if (l2n) {
         if (gate) { if (ctok) G2_PREP_A(1, true, true); else G2_PREP_A(1, false, true); }
         else      { if (ctok) G2_PREP_A(0, true, true); else G2_PREP_A(0, false, true); }

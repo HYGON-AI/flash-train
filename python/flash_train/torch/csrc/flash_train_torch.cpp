@@ -2573,15 +2573,20 @@ KdaBridgeView kdaView(const std::optional<at::Tensor>& t) {
     return v;
 }
 
-template<typename Call>
-at::Tensor runKda(Call call, const std::vector<KdaBridgeView>& views, KdaBridgeAttributes attributes,
+template<typename CreatePlan, std::size_t N>
+at::Tensor runKda(CreatePlan create_plan, const std::array<KdaBridgeView, N>& views, KdaBridgeAttributes attributes,
                   const at::Tensor& like, const char* name, const std::optional<at::Tensor>& reuse_workspace) {
     std::uint64_t bytes  = 0;
     const char* message  = "";
+    unsigned char status = 0;
     void* stream         = currentStream();
-    unsigned char status = call(views.data(), attributes, nullptr, 0, &bytes, stream, &message);
-    TORCH_CHECK(status == 0, name, " workspace query failed (status ", static_cast<unsigned int>(status),
-                "): ", message);
+    void* plan           = create_plan(views.data(), attributes, &bytes, &status, &message);
+    struct PlanGuard {
+        void* p;
+        ~PlanGuard() { flash_train_torch::destroyKdaPlan(p); }
+    } guard{plan};
+    TORCH_CHECK(status == 0 && plan != nullptr, name, " plan creation failed (status ",
+                static_cast<unsigned int>(status), "): ", message);
     // The workspace comes from torch's caching allocator on the current stream; a CP phase that
     // reuses the preprocessing is handed the workspace of the phase that produced it.
     at::Tensor workspace;
@@ -2592,7 +2597,7 @@ at::Tensor runKda(Call call, const std::vector<KdaBridgeView>& views, KdaBridgeA
     } else {
         workspace = torch::empty({static_cast<int64_t>(bytes)}, like.options().dtype(at::kByte));
     }
-    status = call(views.data(), attributes, bytes ? workspace.data_ptr() : nullptr, bytes, nullptr, stream, &message);
+    status = flash_train_torch::executeKdaPlan(plan, bytes ? workspace.data_ptr() : nullptr, bytes, stream, &message);
     TORCH_CHECK(status == 0, name, " failed (status ", static_cast<unsigned int>(status), "): ", message);
     return workspace;
 }
@@ -2631,13 +2636,13 @@ std::vector<at::Tensor> kdaForward(const at::Tensor& q, const at::Tensor& k, con
         {keep_state ? static_cast<int64_t>(flash_train_torch::kdaStateElements(T, H, N, has_cu)) : 0}, q.options());
     at::Tensor final_state = output_final_state ? torch::empty({cp_phase == 6 ? 2 * N : N, H, q.size(2), v.size(2)}, fopt)
                                                 : torch::empty({0}, fopt);
-    const std::vector<KdaBridgeView> views = {
+    const std::array<KdaBridgeView, 19> views = {
         kdaView(q),   kdaView(k),      kdaView(v),      kdaView(g),   kdaView(beta), kdaView(a_log),
         kdaView(dt_bias), kdaView(cu_seqlens), kdaView(o), kdaView(q_rstd), kdaView(k_rstd), kdaView(aqk),
         kdaView(akk), kdaView(qn),     kdaView(kn),     kdaView(h),   kdaView(state),
         kdaView(initial_state), kdaView(final_state)};
     at::Tensor workspace = runKda(
-        flash_train_torch::callKdaForward, views,
+        flash_train_torch::createKdaForwardPlan, views,
         KdaBridgeAttributes{static_cast<float>(scale), static_cast<float>(lower_bound), gate_in_kernel ? 1 : 0,
                             l2norm_qk ? 1 : 0, static_cast<std::int32_t>(cp_phase)},
         q, "ftrainKdaForward", cp_workspace);
@@ -2686,14 +2691,14 @@ std::vector<at::Tensor> kdaBackward(const at::Tensor& d_o, const std::optional<a
     const bool has_cu = cu_seqlens.has_value() && cu_seqlens->defined();
     const int64_t N   = has_cu ? cu_seqlens->numel() - 1 : 1;
     at::Tensor dh0    = output_dh0 ? torch::empty({N, qs.size(1), qs.size(2), v.size(2)}, fopt) : torch::empty({0}, fopt);
-    const std::vector<KdaBridgeView> views = {
+    const std::array<KdaBridgeView, 27> views = {
         kdaView(d_o),     kdaView(q),          kdaView(k),      kdaView(v),      kdaView(g),     kdaView(beta),
         kdaView(a_log),   kdaView(dt_bias),    kdaView(cu_seqlens), kdaView(q_rstd), kdaView(k_rstd), kdaView(aqk),
         kdaView(akk),     kdaView(qn),         kdaView(kn),     kdaView(dq),     kdaView(dk),    kdaView(dv),
         kdaView(dg),      kdaView(dbeta),      kdaView(da_log), kdaView(ddt_bias), kdaView(h),   kdaView(state),
         kdaView(initial_state), kdaView(dht), kdaView(dh0)};
     at::Tensor workspace = runKda(
-        flash_train_torch::callKdaBackward, views,
+        flash_train_torch::createKdaBackwardPlan, views,
         KdaBridgeAttributes{static_cast<float>(scale), static_cast<float>(lower_bound), gate_in_kernel ? 1 : 0,
                             l2norm_qk ? 1 : 0, static_cast<std::int32_t>(cp_phase)},
         qs, "ftrainKdaBackward", cp_workspace);

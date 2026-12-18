@@ -23,6 +23,9 @@ int g2_head_l2n2(const void* q, const void* k, void* qn, void* kn, void* q_rstd,
                  hipStream_t s);
 int g2_head_gate(const void* g_raw, const void* A_log, const void* dt_bias, void* g_out, double lower_bound,
                  double scale, int gate, int NT, int H, const int* ctok, const int* clen, hipStream_t s);
+int g2_head_gate2(const void* g_raw, const void* A_log, const void* dt_bias, void* g_out, double lower_bound,
+                  double scale, int gate, int NT, int H, const int* ctok, const int* clen,
+                  float* gn_raw, float* gn, float* gn_nat, int kp, hipStream_t s);
 int g2_l2n_apply(const void* q, const void* k, const void* q_rstd, const void* k_rstd, void* qn, void* kn,
                  long total_tokens, hipStream_t s);
 int g2_fwd_intra2_split(const void* qn, const void* kn, const void* v, const void* g, const void* beta, void* Wn,
@@ -496,9 +499,13 @@ void backward(const Shape& shape, const BackwardArgs& p, void* workspace, FTrain
     // kra P-938va (gfx938): dav re-emits the workspace v_new in A form in place, s4b reads it without its C -> A
     // transpose.  Not on the kept-state route (state_vn is retained; s4b reads state_anv there).
     const bool vna = !kept && g2Vna();
+    const bool kp = g2KpLayout(H);
     if (!reuse) {
-    check(g2_head_gate(p.g, shape.gate_in_kernel ? p.a_log : nullptr, shape.gate_in_kernel ? p.dt_bias : nullptr, L.g,
-                       p.lower_bound, kRcpLn2, shape.gate_in_kernel ? 1 : 0, NT, H, ctok, clen, stream),
+    // Fuse kda_gn_all into g2_head_gate2 (bit-identical: writes chunk-last Gn / GnRaw / GnNat directly from registers).
+    check(g2_head_gate2(p.g, shape.gate_in_kernel ? p.a_log : nullptr, shape.gate_in_kernel ? p.dt_bias : nullptr, L.g,
+                        p.lower_bound, kRcpLn2, shape.gate_in_kernel ? 1 : 0, NT, H, ctok, clen,
+                        static_cast<float*>(L.GnRaw), static_cast<float*>(L.Gn),
+                        kp ? static_cast<float*>(L.GnNat) : nullptr, kp ? 1 : 0, stream),
           "gate");
     // R5 keep-state: the forward handed over the B2 state -> wu skips Wn/Un/Kn (fwd_h_bn's inputs
     // only) and the bN recompute does not run.  kra P-82 saved-h: the forward handed over h only ->
@@ -507,11 +514,6 @@ void backward(const Shape& shape, const BackwardArgs& p, void* workspace, FTrain
                 p1 ? L.Kn : nullptr, L.Qn, L.kgB, nullptr /* kra P-17: no vB */, 1, NT * 64, H, ctok, clen,
                 hsave ? p.saved_h : nullptr, hsave ? L.Vn : nullptr, stream),
           "wu");
-    // kra P-99: GnRaw + Gn (exp2f, P-52) [+ GnNat and natural-k GnRaw for the kp layouts, P-61e] in one pass
-    const bool kp = g2KpLayout(H);
-    check(g2_kda_gn_all(static_cast<const float*>(L.g), ctok, clen, H, NT, static_cast<float*>(L.GnRaw),
-                        static_cast<float*>(L.Gn), kp ? static_cast<float*>(L.GnNat) : nullptr, kp ? 1 : 0, stream),
-          "gn_all");
     if (p1) {
         check(g2_fwd_h_v8o(L.Wn, L.Kn, L.Un, kp ? L.GnNat : L.Gn, nullptr, nullptr, nullptr, nullptr, L.Vn, L.HbN, nullptr, 1.f, 1,
                            NT * 64, H, L.tab.seg, nseg, nullptr, nullptr, L.GnRaw, p.initial_state, nullptr, stream),

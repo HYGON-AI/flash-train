@@ -14,7 +14,7 @@
 
 #include <flash_train/flash_train.h>
 
-#include "flash_train_torch.hpp"
+#include "flash_train_torch/flash_train_torch.hpp"
 
 // The SDK header does not declare the DSA operators of the refactor yet; remove this block once it
 // does. A plan's ports follow the contract that common.h states for the operator's

@@ -690,31 +690,31 @@ using CSACompressorBwdPlan    = Plan<FTrainDSACSACompressorBwdPlan, FTrainDSACSA
                                      ftrainDSACSACompressorBwdPlanCreate, ftrainDSACSACompressorBwdPlanDestroy>;
 
 FTrainTensor asFTrainTensor(const at::Tensor& tensor) {
-    REQUIRE(!tensor.is_nested(), "DSA bindings met a nested tensor");
-    REQUIRE(tensor.layout() == at::kStrided, "DSA bindings met a tensor whose layout is not strided");
-    REQUIRE(tensor.is_contiguous(), "DSA bindings met a non-contiguous tensor");
-    REQUIRE(tensor.dim() <= FTRAIN_TENSOR_MAX_DIMS,
-            "DSA bindings met a tensor of rank %ld above %d, of shape %s",
-            tensor.dim(),
-            FTRAIN_TENSOR_MAX_DIMS,
-            tensor.sizes());
+    FTRAIN_TORCH_REQUIRE(!tensor.is_nested(), "DSA bindings met a nested tensor");
+    FTRAIN_TORCH_REQUIRE(tensor.layout() == at::kStrided, "DSA bindings met a tensor whose layout is not strided");
+    FTRAIN_TORCH_REQUIRE(tensor.is_contiguous(), "DSA bindings met a non-contiguous tensor");
+    FTRAIN_TORCH_REQUIRE(tensor.dim() <= FTRAIN_TENSOR_MAX_DIMS,
+                         "DSA bindings met a tensor of rank %ld above %d, of shape %s",
+                         tensor.dim(),
+                         FTRAIN_TENSOR_MAX_DIMS,
+                         tensor.sizes());
     FTrainTensor result{};
     result.memory    = tensor.data_ptr();
     result.num_dims  = static_cast<uint8_t>(tensor.dim());
     result.data_type = asFTrainDataType(tensor.scalar_type());
     for (int64_t index = 0; index < tensor.dim(); ++index) {
-        REQUIRE(tensor.size(index) <= std::numeric_limits<uint32_t>::max(),
-                "DSA bindings met a tensor with an extent above %u, of shape %s",
-                std::numeric_limits<uint32_t>::max(),
-                tensor.sizes());
+        FTRAIN_TORCH_REQUIRE(tensor.size(index) <= std::numeric_limits<uint32_t>::max(),
+                             "DSA bindings met a tensor with an extent above %u, of shape %s",
+                             std::numeric_limits<uint32_t>::max(),
+                             tensor.sizes());
         result.dims[index] = static_cast<uint32_t>(tensor.size(index));
     }
     return result;
 }
 at::Tensor indexerFwd(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w, int64_t ratio, double sm_scale) {
-    REQUIRE(q.is_cuda(), "indexer_fwd: q must be a tensor on a cuda device");
-    REQUIRE(k.is_cuda(), "indexer_fwd: k must be a tensor on a cuda device");
-    REQUIRE(w.is_cuda(), "indexer_fwd: w must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "indexer_fwd: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(k.is_cuda(), "indexer_fwd: k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(w.is_cuda(), "indexer_fwd: w must be a tensor on a cuda device");
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -732,11 +732,11 @@ at::Tensor indexerFwd(const at::Tensor& q, const at::Tensor& k, const at::Tensor
     IndexerFwdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerFwdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "indexer_fwd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerFwdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "indexer_fwd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -745,27 +745,28 @@ at::Tensor indexerFwd(const at::Tensor& q, const at::Tensor& k, const at::Tensor
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAIndexerFwdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerFwdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return scores;
 }
 
 at::Tensor indexerFwdThd(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w, const at::Tensor& cu_seqlens_q,
                          const at::Tensor& cu_seqlens_kv, int64_t ratio, double sm_scale, int64_t max_seqlen_kv,
                          const std::optional<at::Tensor>& q_causal_offsets) {
-    REQUIRE(q.is_cuda(), "indexer_fwd_thd: q must be a tensor on a cuda device");
-    REQUIRE(k.is_cuda(), "indexer_fwd_thd: k must be a tensor on a cuda device");
-    REQUIRE(w.is_cuda(), "indexer_fwd_thd: w must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_q.is_cuda(), "indexer_fwd_thd: cu_seqlens_q must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_kv.is_cuda(), "indexer_fwd_thd: cu_seqlens_kv must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "indexer_fwd_thd: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(k.is_cuda(), "indexer_fwd_thd: k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(w.is_cuda(), "indexer_fwd_thd: w must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_q.is_cuda(), "indexer_fwd_thd: cu_seqlens_q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_kv.is_cuda(), "indexer_fwd_thd: cu_seqlens_kv must be a tensor on a cuda device");
     if (q_causal_offsets) {
-        REQUIRE(q_causal_offsets->is_cuda(), "indexer_fwd_thd: q_causal_offsets must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(q_causal_offsets->is_cuda(),
+                             "indexer_fwd_thd: q_causal_offsets must be a tensor on a cuda device");
     }
-    REQUIRE(max_seqlen_kv > 0, "indexer_fwd_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
+    FTRAIN_TORCH_REQUIRE(max_seqlen_kv > 0, "indexer_fwd_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -789,11 +790,11 @@ at::Tensor indexerFwdThd(const at::Tensor& q, const at::Tensor& k, const at::Ten
     IndexerFwdThdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerFwdThdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "indexer_fwd_thd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerFwdThdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "indexer_fwd_thd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerFwdThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerFwdThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -802,20 +803,20 @@ at::Tensor indexerFwdThd(const at::Tensor& q, const at::Tensor& k, const at::Ten
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAIndexerFwdThdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerFwdThdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return scores;
 }
 
 std::vector<at::Tensor> denseIndexerScore(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w, int64_t ratio,
                                           double sm_scale) {
-    REQUIRE(q.is_cuda(), "dense_indexer_score: q must be a tensor on a cuda device");
-    REQUIRE(k.is_cuda(), "dense_indexer_score: k must be a tensor on a cuda device");
-    REQUIRE(w.is_cuda(), "dense_indexer_score: w must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "dense_indexer_score: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(k.is_cuda(), "dense_indexer_score: k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(w.is_cuda(), "dense_indexer_score: w must be a tensor on a cuda device");
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -835,11 +836,11 @@ std::vector<at::Tensor> denseIndexerScore(const at::Tensor& q, const at::Tensor&
     DenseIndexerScorePlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSADenseIndexerScorePlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "dense_indexer_score: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseIndexerScorePlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "dense_indexer_score: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSADenseIndexerScorePlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseIndexerScorePlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -848,12 +849,12 @@ std::vector<at::Tensor> denseIndexerScore(const at::Tensor& q, const at::Tensor&
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSADenseIndexerScorePlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseIndexerScorePlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -861,16 +862,19 @@ std::vector<at::Tensor> denseIndexerScoreThd(const at::Tensor& q, const at::Tens
                                              const at::Tensor& cu_seqlens_q, const at::Tensor& cu_seqlens_kv,
                                              int64_t ratio, double sm_scale, int64_t max_seqlen_kv,
                                              const std::optional<at::Tensor>& q_causal_offsets) {
-    REQUIRE(q.is_cuda(), "dense_indexer_score_thd: q must be a tensor on a cuda device");
-    REQUIRE(k.is_cuda(), "dense_indexer_score_thd: k must be a tensor on a cuda device");
-    REQUIRE(w.is_cuda(), "dense_indexer_score_thd: w must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_q.is_cuda(), "dense_indexer_score_thd: cu_seqlens_q must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_kv.is_cuda(), "dense_indexer_score_thd: cu_seqlens_kv must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "dense_indexer_score_thd: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(k.is_cuda(), "dense_indexer_score_thd: k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(w.is_cuda(), "dense_indexer_score_thd: w must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_q.is_cuda(),
+                         "dense_indexer_score_thd: cu_seqlens_q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_kv.is_cuda(),
+                         "dense_indexer_score_thd: cu_seqlens_kv must be a tensor on a cuda device");
     if (q_causal_offsets) {
-        REQUIRE(q_causal_offsets->is_cuda(),
-                "dense_indexer_score_thd: q_causal_offsets must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(q_causal_offsets->is_cuda(),
+                             "dense_indexer_score_thd: q_causal_offsets must be a tensor on a cuda device");
     }
-    REQUIRE(max_seqlen_kv > 0, "dense_indexer_score_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
+    FTRAIN_TORCH_REQUIRE(
+        max_seqlen_kv > 0, "dense_indexer_score_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -896,11 +900,11 @@ std::vector<at::Tensor> denseIndexerScoreThd(const at::Tensor& q, const at::Tens
     DenseIndexerScoreThdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSADenseIndexerScoreThdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "dense_indexer_score_thd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseIndexerScoreThdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "dense_indexer_score_thd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSADenseIndexerScoreThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseIndexerScoreThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -909,20 +913,20 @@ std::vector<at::Tensor> denseIndexerScoreThd(const at::Tensor& q, const at::Tens
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSADenseIndexerScoreThdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseIndexerScoreThdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
 std::vector<at::Tensor> denseAttnScore(const at::Tensor& q, const at::Tensor& k, const at::Tensor& lse, int64_t ratio,
                                        double softmax_scale) {
-    REQUIRE(q.is_cuda(), "dense_attn_score: q must be a tensor on a cuda device");
-    REQUIRE(k.is_cuda(), "dense_attn_score: k must be a tensor on a cuda device");
-    REQUIRE(lse.is_cuda(), "dense_attn_score: lse must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "dense_attn_score: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(k.is_cuda(), "dense_attn_score: k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(lse.is_cuda(), "dense_attn_score: lse must be a tensor on a cuda device");
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -942,11 +946,11 @@ std::vector<at::Tensor> denseAttnScore(const at::Tensor& q, const at::Tensor& k,
     DenseAttnScorePlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSADenseAttnScorePlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "dense_attn_score: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseAttnScorePlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "dense_attn_score: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSADenseAttnScorePlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseAttnScorePlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -955,12 +959,12 @@ std::vector<at::Tensor> denseAttnScore(const at::Tensor& q, const at::Tensor& k,
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSADenseAttnScorePlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseAttnScorePlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -968,16 +972,19 @@ std::vector<at::Tensor> denseAttnScoreThd(const at::Tensor& q, const at::Tensor&
                                           const at::Tensor& cu_seqlens_q, const at::Tensor& cu_seqlens_kv,
                                           int64_t ratio, double softmax_scale, int64_t max_seqlen_kv,
                                           const std::optional<at::Tensor>& q_causal_offsets) {
-    REQUIRE(q.is_cuda(), "dense_attn_score_thd: q must be a tensor on a cuda device");
-    REQUIRE(k.is_cuda(), "dense_attn_score_thd: k must be a tensor on a cuda device");
-    REQUIRE(lse.is_cuda(), "dense_attn_score_thd: lse must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_q.is_cuda(), "dense_attn_score_thd: cu_seqlens_q must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_kv.is_cuda(), "dense_attn_score_thd: cu_seqlens_kv must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "dense_attn_score_thd: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(k.is_cuda(), "dense_attn_score_thd: k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(lse.is_cuda(), "dense_attn_score_thd: lse must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_q.is_cuda(),
+                         "dense_attn_score_thd: cu_seqlens_q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_kv.is_cuda(),
+                         "dense_attn_score_thd: cu_seqlens_kv must be a tensor on a cuda device");
     if (q_causal_offsets) {
-        REQUIRE(q_causal_offsets->is_cuda(),
-                "dense_attn_score_thd: q_causal_offsets must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(q_causal_offsets->is_cuda(),
+                             "dense_attn_score_thd: q_causal_offsets must be a tensor on a cuda device");
     }
-    REQUIRE(max_seqlen_kv > 0, "dense_attn_score_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
+    FTRAIN_TORCH_REQUIRE(
+        max_seqlen_kv > 0, "dense_attn_score_thd: max_seqlen_kv must be positive; got %ld", max_seqlen_kv);
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1003,11 +1010,11 @@ std::vector<at::Tensor> denseAttnScoreThd(const at::Tensor& q, const at::Tensor&
     DenseAttnScoreThdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSADenseAttnScoreThdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "dense_attn_score_thd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseAttnScoreThdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "dense_attn_score_thd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSADenseAttnScoreThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseAttnScoreThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1016,12 +1023,12 @@ std::vector<at::Tensor> denseAttnScoreThd(const at::Tensor& q, const at::Tensor&
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSADenseAttnScoreThdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSADenseAttnScoreThdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -1031,14 +1038,14 @@ std::vector<at::Tensor> indexerBwdDense(const at::Tensor& index_q, const at::Ten
                                         const at::Tensor& attn_score, const at::Tensor& attn_l1norm,
                                         const at::Tensor& index_score, const at::Tensor& index_lse, double sm_scale,
                                         double loss_coeff, const at::Tensor& grad_loss, int64_t ratio) {
-    REQUIRE(index_q.is_cuda(), "indexer_bwd_dense: index_q must be a tensor on a cuda device");
-    REQUIRE(weights.is_cuda(), "indexer_bwd_dense: weights must be a tensor on a cuda device");
-    REQUIRE(index_k.is_cuda(), "indexer_bwd_dense: index_k must be a tensor on a cuda device");
-    REQUIRE(attn_score.is_cuda(), "indexer_bwd_dense: attn_score must be a tensor on a cuda device");
-    REQUIRE(attn_l1norm.is_cuda(), "indexer_bwd_dense: attn_l1norm must be a tensor on a cuda device");
-    REQUIRE(index_score.is_cuda(), "indexer_bwd_dense: index_score must be a tensor on a cuda device");
-    REQUIRE(index_lse.is_cuda(), "indexer_bwd_dense: index_lse must be a tensor on a cuda device");
-    REQUIRE(grad_loss.is_cuda(), "indexer_bwd_dense: grad_loss must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_q.is_cuda(), "indexer_bwd_dense: index_q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(weights.is_cuda(), "indexer_bwd_dense: weights must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_k.is_cuda(), "indexer_bwd_dense: index_k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(attn_score.is_cuda(), "indexer_bwd_dense: attn_score must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(attn_l1norm.is_cuda(), "indexer_bwd_dense: attn_l1norm must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_score.is_cuda(), "indexer_bwd_dense: index_score must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_lse.is_cuda(), "indexer_bwd_dense: index_lse must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(grad_loss.is_cuda(), "indexer_bwd_dense: grad_loss must be a tensor on a cuda device");
 
     const at::Device device  = index_q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1067,11 +1074,11 @@ std::vector<at::Tensor> indexerBwdDense(const at::Tensor& index_q, const at::Ten
     IndexerBwdDensePlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerBwdDensePlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "indexer_bwd_dense: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdDensePlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "indexer_bwd_dense: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerBwdDensePlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdDensePlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1080,12 +1087,12 @@ std::vector<at::Tensor> indexerBwdDense(const at::Tensor& index_q, const at::Ten
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAIndexerBwdDensePlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdDensePlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {index_score, dq, dw, dk};
 }
 
@@ -1096,20 +1103,22 @@ std::vector<at::Tensor> indexerBwdDenseThd(const at::Tensor& index_q, const at::
                                            const at::Tensor& cu_seqlens_k, double sm_scale, double loss_coeff,
                                            const at::Tensor& grad_loss, int64_t ratio,
                                            const std::optional<at::Tensor>& q_causal_offsets) {
-    REQUIRE(index_q.is_cuda(), "indexer_bwd_dense_thd: index_q must be a tensor on a cuda device");
-    REQUIRE(weights.is_cuda(), "indexer_bwd_dense_thd: weights must be a tensor on a cuda device");
-    REQUIRE(index_k.is_cuda(), "indexer_bwd_dense_thd: index_k must be a tensor on a cuda device");
-    REQUIRE(attn_score.is_cuda(), "indexer_bwd_dense_thd: attn_score must be a tensor on a cuda device");
-    REQUIRE(attn_l1norm.is_cuda(), "indexer_bwd_dense_thd: attn_l1norm must be a tensor on a cuda device");
-    REQUIRE(index_score.is_cuda(), "indexer_bwd_dense_thd: index_score must be a tensor on a cuda device");
-    REQUIRE(index_lse.is_cuda(), "indexer_bwd_dense_thd: index_lse must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_q.is_cuda(), "indexer_bwd_dense_thd: cu_seqlens_q must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_k.is_cuda(), "indexer_bwd_dense_thd: cu_seqlens_k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_q.is_cuda(), "indexer_bwd_dense_thd: index_q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(weights.is_cuda(), "indexer_bwd_dense_thd: weights must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_k.is_cuda(), "indexer_bwd_dense_thd: index_k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(attn_score.is_cuda(), "indexer_bwd_dense_thd: attn_score must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(attn_l1norm.is_cuda(), "indexer_bwd_dense_thd: attn_l1norm must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_score.is_cuda(), "indexer_bwd_dense_thd: index_score must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_lse.is_cuda(), "indexer_bwd_dense_thd: index_lse must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_q.is_cuda(),
+                         "indexer_bwd_dense_thd: cu_seqlens_q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_k.is_cuda(),
+                         "indexer_bwd_dense_thd: cu_seqlens_k must be a tensor on a cuda device");
     if (q_causal_offsets) {
-        REQUIRE(q_causal_offsets->is_cuda(),
-                "indexer_bwd_dense_thd: q_causal_offsets must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(q_causal_offsets->is_cuda(),
+                             "indexer_bwd_dense_thd: q_causal_offsets must be a tensor on a cuda device");
     }
-    REQUIRE(grad_loss.is_cuda(), "indexer_bwd_dense_thd: grad_loss must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(grad_loss.is_cuda(), "indexer_bwd_dense_thd: grad_loss must be a tensor on a cuda device");
 
     const at::Device device  = index_q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1143,11 +1152,11 @@ std::vector<at::Tensor> indexerBwdDenseThd(const at::Tensor& index_q, const at::
     IndexerBwdDenseThdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerBwdDenseThdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "indexer_bwd_dense_thd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdDenseThdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "indexer_bwd_dense_thd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerBwdDenseThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdDenseThdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1156,12 +1165,12 @@ std::vector<at::Tensor> indexerBwdDenseThd(const at::Tensor& index_q, const at::
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAIndexerBwdDenseThdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdDenseThdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {index_score, dq, dw, dk};
 }
 
@@ -1171,13 +1180,13 @@ std::vector<at::Tensor> indexerBwdSparse(const at::Tensor& index_q, const at::Te
                                          const at::Tensor& index_k, const at::Tensor& attn_score,
                                          const at::Tensor& index_score, const at::Tensor& topk_idxs, double sm_scale,
                                          double loss_coeff, const at::Tensor& grad_loss, bool topk_indices_global) {
-    REQUIRE(index_q.is_cuda(), "indexer_bwd_sparse: index_q must be a tensor on a cuda device");
-    REQUIRE(weights.is_cuda(), "indexer_bwd_sparse: weights must be a tensor on a cuda device");
-    REQUIRE(index_k.is_cuda(), "indexer_bwd_sparse: index_k must be a tensor on a cuda device");
-    REQUIRE(attn_score.is_cuda(), "indexer_bwd_sparse: attn_score must be a tensor on a cuda device");
-    REQUIRE(index_score.is_cuda(), "indexer_bwd_sparse: index_score must be a tensor on a cuda device");
-    REQUIRE(topk_idxs.is_cuda(), "indexer_bwd_sparse: topk_idxs must be a tensor on a cuda device");
-    REQUIRE(grad_loss.is_cuda(), "indexer_bwd_sparse: grad_loss must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_q.is_cuda(), "indexer_bwd_sparse: index_q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(weights.is_cuda(), "indexer_bwd_sparse: weights must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_k.is_cuda(), "indexer_bwd_sparse: index_k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(attn_score.is_cuda(), "indexer_bwd_sparse: attn_score must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(index_score.is_cuda(), "indexer_bwd_sparse: index_score must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(topk_idxs.is_cuda(), "indexer_bwd_sparse: topk_idxs must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(grad_loss.is_cuda(), "indexer_bwd_sparse: grad_loss must be a tensor on a cuda device");
 
     const at::Device device  = index_q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1205,11 +1214,11 @@ std::vector<at::Tensor> indexerBwdSparse(const at::Tensor& index_q, const at::Te
     IndexerBwdSparsePlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerBwdSparsePlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "indexer_bwd_sparse: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdSparsePlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "indexer_bwd_sparse: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerBwdSparsePlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdSparsePlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1218,19 +1227,19 @@ std::vector<at::Tensor> indexerBwdSparse(const at::Tensor& index_q, const at::Te
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAIndexerBwdSparsePlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerBwdSparsePlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {attn_score, dq, dw, dk};
 }
 
 std::vector<at::Tensor> indexerTopK(const at::Tensor& input_values, const at::Tensor& seq_lens, int64_t top_k,
                                     int64_t next_n, bool order_values) {
-    REQUIRE(input_values.is_cuda(), "indexer_topk: input_values must be a tensor on a cuda device");
-    REQUIRE(seq_lens.is_cuda(), "indexer_topk: seq_lens must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(input_values.is_cuda(), "indexer_topk: input_values must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(seq_lens.is_cuda(), "indexer_topk: seq_lens must be a tensor on a cuda device");
 
     const at::Device device  = input_values.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1252,11 +1261,11 @@ std::vector<at::Tensor> indexerTopK(const at::Tensor& input_values, const at::Te
     IndexerTopKPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerTopKPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "indexer_topk: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerTopKPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "indexer_topk: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAIndexerTopKPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerTopKPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1265,17 +1274,17 @@ std::vector<at::Tensor> indexerTopK(const at::Tensor& input_values, const at::Te
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAIndexerTopKPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAIndexerTopKPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {indices, values};
 }
 
 std::vector<at::Tensor> compactify(const at::Tensor& indices) {
-    REQUIRE(indices.is_cuda(), "compactify: indices must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(indices.is_cuda(), "compactify: indices must be a tensor on a cuda device");
 
     const at::Device device  = indices.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1289,11 +1298,11 @@ std::vector<at::Tensor> compactify(const at::Tensor& indices) {
     CompactifyPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSACompactifyPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "compactify: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSACompactifyPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "compactify: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSACompactifyPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSACompactifyPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1302,21 +1311,21 @@ std::vector<at::Tensor> compactify(const at::Tensor& indices) {
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSACompactifyPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSACompactifyPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {output, topk_length};
 }
 
 at::Tensor sparseIndexerPredict(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w,
                                 const at::Tensor& topk_idxs, double softmax_scale, bool topk_indices_global) {
-    REQUIRE(q.is_cuda(), "sparse_indexer_predict: q must be a tensor on a cuda device");
-    REQUIRE(k.is_cuda(), "sparse_indexer_predict: k must be a tensor on a cuda device");
-    REQUIRE(w.is_cuda(), "sparse_indexer_predict: w must be a tensor on a cuda device");
-    REQUIRE(topk_idxs.is_cuda(), "sparse_indexer_predict: topk_idxs must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "sparse_indexer_predict: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(k.is_cuda(), "sparse_indexer_predict: k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(w.is_cuda(), "sparse_indexer_predict: w must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(topk_idxs.is_cuda(), "sparse_indexer_predict: topk_idxs must be a tensor on a cuda device");
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1335,11 +1344,11 @@ at::Tensor sparseIndexerPredict(const at::Tensor& q, const at::Tensor& k, const 
     SparseIndexerPredictPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSASparseIndexerPredictPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "sparse_indexer_predict: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseIndexerPredictPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "sparse_indexer_predict: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSASparseIndexerPredictPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseIndexerPredictPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1348,24 +1357,25 @@ at::Tensor sparseIndexerPredict(const at::Tensor& q, const at::Tensor& k, const 
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSASparseIndexerPredictPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseIndexerPredictPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return predict;
 }
 
 at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::Tensor& lse,
                             const at::Tensor& topk_idxs, double softmax_scale, bool topk_indices_global,
                             const std::optional<at::Tensor>& topk_length) {
-    REQUIRE(q.is_cuda(), "sparse_attn_target: q must be a tensor on a cuda device");
-    REQUIRE(k.is_cuda(), "sparse_attn_target: k must be a tensor on a cuda device");
-    REQUIRE(lse.is_cuda(), "sparse_attn_target: lse must be a tensor on a cuda device");
-    REQUIRE(topk_idxs.is_cuda(), "sparse_attn_target: topk_idxs must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "sparse_attn_target: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(k.is_cuda(), "sparse_attn_target: k must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(lse.is_cuda(), "sparse_attn_target: lse must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(topk_idxs.is_cuda(), "sparse_attn_target: topk_idxs must be a tensor on a cuda device");
     if (topk_length) {
-        REQUIRE(topk_length->is_cuda(), "sparse_attn_target: topk_length must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(topk_length->is_cuda(),
+                             "sparse_attn_target: topk_length must be a tensor on a cuda device");
     }
 
     const at::Device device  = q.device();
@@ -1388,11 +1398,11 @@ at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::
     SparseAttnTargetPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSASparseAttnTargetPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "sparse_attn_target: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnTargetPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "sparse_attn_target: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSASparseAttnTargetPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnTargetPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1401,26 +1411,26 @@ at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSASparseAttnTargetPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnTargetPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return target;
 }
 
 std::vector<at::Tensor> sparseAttnFwd(const at::Tensor& q, const at::Tensor& kv, const at::Tensor& attn_sink,
                                       const at::Tensor& topk_idxs, double softmax_scale,
                                       const std::optional<at::Tensor>& topk_length, int64_t d_v) {
-    REQUIRE(q.is_cuda(), "sparse_attn_fwd: q must be a tensor on a cuda device");
-    REQUIRE(kv.is_cuda(), "sparse_attn_fwd: kv must be a tensor on a cuda device");
-    REQUIRE(attn_sink.is_cuda(), "sparse_attn_fwd: attn_sink must be a tensor on a cuda device");
-    REQUIRE(topk_idxs.is_cuda(), "sparse_attn_fwd: topk_idxs must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "sparse_attn_fwd: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(kv.is_cuda(), "sparse_attn_fwd: kv must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(attn_sink.is_cuda(), "sparse_attn_fwd: attn_sink must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(topk_idxs.is_cuda(), "sparse_attn_fwd: topk_idxs must be a tensor on a cuda device");
     if (topk_length) {
-        REQUIRE(topk_length->is_cuda(), "sparse_attn_fwd: topk_length must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(topk_length->is_cuda(), "sparse_attn_fwd: topk_length must be a tensor on a cuda device");
     }
-    REQUIRE(d_v > 0, "sparse_attn_fwd: d_v must be positive; got %ld", d_v);
+    FTRAIN_TORCH_REQUIRE(d_v > 0, "sparse_attn_fwd: d_v must be positive; got %ld", d_v);
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1443,11 +1453,11 @@ std::vector<at::Tensor> sparseAttnFwd(const at::Tensor& q, const at::Tensor& kv,
     SparseAttnFwdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSASparseAttnFwdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "sparse_attn_fwd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnFwdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "sparse_attn_fwd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSASparseAttnFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1456,12 +1466,12 @@ std::vector<at::Tensor> sparseAttnFwd(const at::Tensor& q, const at::Tensor& kv,
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSASparseAttnFwdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnFwdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, lse};
 }
 
@@ -1469,14 +1479,15 @@ std::vector<at::Tensor> sparseAttnFwdIndexer(const at::Tensor& q, const at::Tens
                                              const at::Tensor& topk_idxs, double softmax_scale,
                                              const std::optional<at::Tensor>& topk_length, int64_t d_v,
                                              int64_t indexer_topk) {
-    REQUIRE(q.is_cuda(), "sparse_attn_fwd_indexer: q must be a tensor on a cuda device");
-    REQUIRE(kv.is_cuda(), "sparse_attn_fwd_indexer: kv must be a tensor on a cuda device");
-    REQUIRE(attn_sink.is_cuda(), "sparse_attn_fwd_indexer: attn_sink must be a tensor on a cuda device");
-    REQUIRE(topk_idxs.is_cuda(), "sparse_attn_fwd_indexer: topk_idxs must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "sparse_attn_fwd_indexer: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(kv.is_cuda(), "sparse_attn_fwd_indexer: kv must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(attn_sink.is_cuda(), "sparse_attn_fwd_indexer: attn_sink must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(topk_idxs.is_cuda(), "sparse_attn_fwd_indexer: topk_idxs must be a tensor on a cuda device");
     if (topk_length) {
-        REQUIRE(topk_length->is_cuda(), "sparse_attn_fwd_indexer: topk_length must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(topk_length->is_cuda(),
+                             "sparse_attn_fwd_indexer: topk_length must be a tensor on a cuda device");
     }
-    REQUIRE(d_v > 0, "sparse_attn_fwd_indexer: d_v must be positive; got %ld", d_v);
+    FTRAIN_TORCH_REQUIRE(d_v > 0, "sparse_attn_fwd_indexer: d_v must be positive; got %ld", d_v);
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1504,11 +1515,11 @@ std::vector<at::Tensor> sparseAttnFwdIndexer(const at::Tensor& q, const at::Tens
     SparseAttnFwdIndexerPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSASparseAttnFwdIndexerPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "sparse_attn_fwd_indexer: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnFwdIndexerPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "sparse_attn_fwd_indexer: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSASparseAttnFwdIndexerPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnFwdIndexerPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1517,12 +1528,12 @@ std::vector<at::Tensor> sparseAttnFwdIndexer(const at::Tensor& q, const at::Tens
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSASparseAttnFwdIndexerPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnFwdIndexerPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {out, max_logits, lse, lse_indexer};
 }
 
@@ -1530,15 +1541,15 @@ std::vector<at::Tensor> sparseAttnBwd(const at::Tensor& q, const at::Tensor& kv,
                                       const at::Tensor& dout, const at::Tensor& lse, const at::Tensor& attn_sink,
                                       const at::Tensor& topk_idxs, double softmax_scale,
                                       const std::optional<at::Tensor>& topk_length) {
-    REQUIRE(q.is_cuda(), "sparse_attn_bwd: q must be a tensor on a cuda device");
-    REQUIRE(kv.is_cuda(), "sparse_attn_bwd: kv must be a tensor on a cuda device");
-    REQUIRE(out.is_cuda(), "sparse_attn_bwd: out must be a tensor on a cuda device");
-    REQUIRE(dout.is_cuda(), "sparse_attn_bwd: dout must be a tensor on a cuda device");
-    REQUIRE(lse.is_cuda(), "sparse_attn_bwd: lse must be a tensor on a cuda device");
-    REQUIRE(attn_sink.is_cuda(), "sparse_attn_bwd: attn_sink must be a tensor on a cuda device");
-    REQUIRE(topk_idxs.is_cuda(), "sparse_attn_bwd: topk_idxs must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(q.is_cuda(), "sparse_attn_bwd: q must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(kv.is_cuda(), "sparse_attn_bwd: kv must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(out.is_cuda(), "sparse_attn_bwd: out must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(dout.is_cuda(), "sparse_attn_bwd: dout must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(lse.is_cuda(), "sparse_attn_bwd: lse must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(attn_sink.is_cuda(), "sparse_attn_bwd: attn_sink must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(topk_idxs.is_cuda(), "sparse_attn_bwd: topk_idxs must be a tensor on a cuda device");
     if (topk_length) {
-        REQUIRE(topk_length->is_cuda(), "sparse_attn_bwd: topk_length must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(topk_length->is_cuda(), "sparse_attn_bwd: topk_length must be a tensor on a cuda device");
     }
 
     const at::Device device  = q.device();
@@ -1567,11 +1578,11 @@ std::vector<at::Tensor> sparseAttnBwd(const at::Tensor& q, const at::Tensor& kv,
     SparseAttnBwdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSASparseAttnBwdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "sparse_attn_bwd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnBwdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "sparse_attn_bwd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSASparseAttnBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1580,23 +1591,24 @@ std::vector<at::Tensor> sparseAttnBwd(const at::Tensor& q, const at::Tensor& kv,
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSASparseAttnBwdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSASparseAttnBwdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {dq, dkv, dsink};
 }
 
 at::Tensor csaCompressorFwd(const at::Tensor& kv, const at::Tensor& score, const at::Tensor& ape,
                             const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp, int64_t ratio,
                             int64_t head_dim, int64_t coff, int64_t total_comp) {
-    REQUIRE(kv.is_cuda(), "csa_compressor_fwd: kv must be a tensor on a cuda device");
-    REQUIRE(score.is_cuda(), "csa_compressor_fwd: score must be a tensor on a cuda device");
-    REQUIRE(ape.is_cuda(), "csa_compressor_fwd: ape must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens.is_cuda(), "csa_compressor_fwd: cu_seqlens must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_comp.is_cuda(), "csa_compressor_fwd: cu_seqlens_comp must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(kv.is_cuda(), "csa_compressor_fwd: kv must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(score.is_cuda(), "csa_compressor_fwd: score must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(ape.is_cuda(), "csa_compressor_fwd: ape must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens.is_cuda(), "csa_compressor_fwd: cu_seqlens must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_comp.is_cuda(),
+                         "csa_compressor_fwd: cu_seqlens_comp must be a tensor on a cuda device");
 
     const at::Device device  = kv.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1618,11 +1630,11 @@ at::Tensor csaCompressorFwd(const at::Tensor& kv, const at::Tensor& score, const
     CSACompressorFwdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSACSACompressorFwdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "csa_compressor_fwd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSACSACompressorFwdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "csa_compressor_fwd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSACSACompressorFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSACSACompressorFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1631,12 +1643,12 @@ at::Tensor csaCompressorFwd(const at::Tensor& kv, const at::Tensor& score, const
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSACSACompressorFwdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSACSACompressorFwdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return compressed;
 }
 
@@ -1644,12 +1656,14 @@ std::vector<at::Tensor> csaCompressorBwd(const at::Tensor& kv, const at::Tensor&
                                          const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp,
                                          const at::Tensor& grad_compressed, int64_t ratio, int64_t head_dim,
                                          int64_t coff) {
-    REQUIRE(kv.is_cuda(), "csa_compressor_bwd: kv must be a tensor on a cuda device");
-    REQUIRE(score.is_cuda(), "csa_compressor_bwd: score must be a tensor on a cuda device");
-    REQUIRE(ape.is_cuda(), "csa_compressor_bwd: ape must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens.is_cuda(), "csa_compressor_bwd: cu_seqlens must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_comp.is_cuda(), "csa_compressor_bwd: cu_seqlens_comp must be a tensor on a cuda device");
-    REQUIRE(grad_compressed.is_cuda(), "csa_compressor_bwd: grad_compressed must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(kv.is_cuda(), "csa_compressor_bwd: kv must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(score.is_cuda(), "csa_compressor_bwd: score must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(ape.is_cuda(), "csa_compressor_bwd: ape must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens.is_cuda(), "csa_compressor_bwd: cu_seqlens must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_comp.is_cuda(),
+                         "csa_compressor_bwd: cu_seqlens_comp must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(grad_compressed.is_cuda(),
+                         "csa_compressor_bwd: grad_compressed must be a tensor on a cuda device");
 
     const at::Device device  = kv.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1675,11 +1689,11 @@ std::vector<at::Tensor> csaCompressorBwd(const at::Tensor& kv, const at::Tensor&
     CSACompressorBwdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSACSACompressorBwdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "csa_compressor_bwd: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSACSACompressorBwdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "csa_compressor_bwd: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSACSACompressorBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSACSACompressorBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1688,12 +1702,12 @@ std::vector<at::Tensor> csaCompressorBwd(const at::Tensor& kv, const at::Tensor&
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSACSACompressorBwdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSACSACompressorBwdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
     return {grad_kv, grad_score, grad_ape};
 }
 
@@ -1702,20 +1716,24 @@ void compressorInputCompactForward(const at::Tensor& hidden_local, const at::Ten
                                    const at::Tensor& comp_ids, const at::Tensor& position_ids,
                                    const at::Tensor& local_cu_seqlens, const at::Tensor& local_cu_seqlens_comp,
                                    const at::Tensor& cu_seqlens_comp, int64_t global_start, int ratio, int d_comp) {
-    REQUIRE(hidden_local.is_cuda(), "compressor_input_compact_forward: hidden_local must be a tensor on a cuda device");
-    REQUIRE(boundary_hidden.is_cuda(),
-            "compressor_input_compact_forward: boundary_hidden must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens.is_cuda(), "compressor_input_compact_forward: cu_seqlens must be a tensor on a cuda device");
-    REQUIRE(hidden_compact.is_cuda(),
-            "compressor_input_compact_forward: hidden_compact must be a tensor on a cuda device");
-    REQUIRE(comp_ids.is_cuda(), "compressor_input_compact_forward: comp_ids must be a tensor on a cuda device");
-    REQUIRE(position_ids.is_cuda(), "compressor_input_compact_forward: position_ids must be a tensor on a cuda device");
-    REQUIRE(local_cu_seqlens.is_cuda(),
-            "compressor_input_compact_forward: local_cu_seqlens must be a tensor on a cuda device");
-    REQUIRE(local_cu_seqlens_comp.is_cuda(),
-            "compressor_input_compact_forward: local_cu_seqlens_comp must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_comp.is_cuda(),
-            "compressor_input_compact_forward: cu_seqlens_comp must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(hidden_local.is_cuda(),
+                         "compressor_input_compact_forward: hidden_local must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(boundary_hidden.is_cuda(),
+                         "compressor_input_compact_forward: boundary_hidden must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens.is_cuda(),
+                         "compressor_input_compact_forward: cu_seqlens must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(hidden_compact.is_cuda(),
+                         "compressor_input_compact_forward: hidden_compact must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(comp_ids.is_cuda(),
+                         "compressor_input_compact_forward: comp_ids must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(position_ids.is_cuda(),
+                         "compressor_input_compact_forward: position_ids must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(local_cu_seqlens.is_cuda(),
+                         "compressor_input_compact_forward: local_cu_seqlens must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(local_cu_seqlens_comp.is_cuda(),
+                         "compressor_input_compact_forward: local_cu_seqlens_comp must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_comp.is_cuda(),
+                         "compressor_input_compact_forward: cu_seqlens_comp must be a tensor on a cuda device");
 
     const at::Device device  = hidden_local.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1737,11 +1755,11 @@ void compressorInputCompactForward(const at::Tensor& hidden_local, const at::Ten
     ThdCompressorCompactFwdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAThdCompressorCompactFwdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "compressor_input_compact_forward: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorCompactFwdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "compressor_input_compact_forward: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAThdCompressorCompactFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorCompactFwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1750,24 +1768,25 @@ void compressorInputCompactForward(const at::Tensor& hidden_local, const at::Ten
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAThdCompressorCompactFwdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorCompactFwdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 void compressorInputCompactBackward(const at::Tensor& grad_hidden_compact, const at::Tensor& cu_seqlens,
                                     const at::Tensor& grad_hidden_local, const at::Tensor& grad_boundary_hidden,
                                     int64_t global_start, int ratio, int d_comp) {
-    REQUIRE(grad_hidden_compact.is_cuda(),
-            "compressor_input_compact_backward: grad_hidden_compact must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens.is_cuda(), "compressor_input_compact_backward: cu_seqlens must be a tensor on a cuda device");
-    REQUIRE(grad_hidden_local.is_cuda(),
-            "compressor_input_compact_backward: grad_hidden_local must be a tensor on a cuda device");
-    REQUIRE(grad_boundary_hidden.is_cuda(),
-            "compressor_input_compact_backward: grad_boundary_hidden must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(grad_hidden_compact.is_cuda(),
+                         "compressor_input_compact_backward: grad_hidden_compact must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens.is_cuda(),
+                         "compressor_input_compact_backward: cu_seqlens must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(grad_hidden_local.is_cuda(),
+                         "compressor_input_compact_backward: grad_hidden_local must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(grad_boundary_hidden.is_cuda(),
+                         "compressor_input_compact_backward: grad_boundary_hidden must be a tensor on a cuda device");
 
     const at::Device device  = grad_hidden_compact.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1784,11 +1803,11 @@ void compressorInputCompactBackward(const at::Tensor& grad_hidden_compact, const
     ThdCompressorCompactBwdPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAThdCompressorCompactBwdPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "compressor_input_compact_backward: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorCompactBwdPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "compressor_input_compact_backward: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAThdCompressorCompactBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorCompactBwdPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1797,20 +1816,22 @@ void compressorInputCompactBackward(const at::Tensor& grad_hidden_compact, const
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAThdCompressorCompactBwdPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorCompactBwdPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 void compressorRankRow(const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp,
                        const at::Tensor& seq_to_rank_row, int64_t l_local, int cp_size, int ratio, int d_comp,
                        int c_cap) {
-    REQUIRE(cu_seqlens.is_cuda(), "compressor_rank_row: cu_seqlens must be a tensor on a cuda device");
-    REQUIRE(cu_seqlens_comp.is_cuda(), "compressor_rank_row: cu_seqlens_comp must be a tensor on a cuda device");
-    REQUIRE(seq_to_rank_row.is_cuda(), "compressor_rank_row: seq_to_rank_row must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens.is_cuda(), "compressor_rank_row: cu_seqlens must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens_comp.is_cuda(),
+                         "compressor_rank_row: cu_seqlens_comp must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(seq_to_rank_row.is_cuda(),
+                         "compressor_rank_row: seq_to_rank_row must be a tensor on a cuda device");
 
     const at::Device device  = cu_seqlens.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1828,11 +1849,11 @@ void compressorRankRow(const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlen
     ThdCompressorRankRowPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAThdCompressorRankRowPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "compressor_rank_row: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorRankRowPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "compressor_rank_row: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAThdCompressorRankRowPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorRankRowPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1841,12 +1862,12 @@ void compressorRankRow(const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlen
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAThdCompressorRankRowPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdCompressorRankRowPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at::Tensor>& cu_seqlens_unpadded,
@@ -1858,33 +1879,35 @@ void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at:
                            const std::optional<at::Tensor>& q_padding_mask, int64_t global_start, int d_window,
                            int window_size, int ratio, int compressed_width, int compressed_rows, int compressed_base,
                            bool compressed_is_sequence_major) {
-    REQUIRE(cu_seqlens.is_cuda(), "build_attention_indices: cu_seqlens must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(cu_seqlens.is_cuda(), "build_attention_indices: cu_seqlens must be a tensor on a cuda device");
     if (cu_seqlens_unpadded) {
-        REQUIRE(cu_seqlens_unpadded->is_cuda(),
-                "build_attention_indices: cu_seqlens_unpadded must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(cu_seqlens_unpadded->is_cuda(),
+                             "build_attention_indices: cu_seqlens_unpadded must be a tensor on a cuda device");
     }
     if (cu_seqlens_compressed) {
-        REQUIRE(cu_seqlens_compressed->is_cuda(),
-                "build_attention_indices: cu_seqlens_compressed must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(cu_seqlens_compressed->is_cuda(),
+                             "build_attention_indices: cu_seqlens_compressed must be a tensor on a cuda device");
     }
     if (compressed_topk) {
-        REQUIRE(compressed_topk->is_cuda(),
-                "build_attention_indices: compressed_topk must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(compressed_topk->is_cuda(),
+                             "build_attention_indices: compressed_topk must be a tensor on a cuda device");
     }
     if (seq_to_rank_row) {
-        REQUIRE(seq_to_rank_row->is_cuda(),
-                "build_attention_indices: seq_to_rank_row must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(seq_to_rank_row->is_cuda(),
+                             "build_attention_indices: seq_to_rank_row must be a tensor on a cuda device");
     }
-    REQUIRE(topk_idxs.is_cuda(), "build_attention_indices: topk_idxs must be a tensor on a cuda device");
+    FTRAIN_TORCH_REQUIRE(topk_idxs.is_cuda(), "build_attention_indices: topk_idxs must be a tensor on a cuda device");
     if (topk_length) {
-        REQUIRE(topk_length->is_cuda(), "build_attention_indices: topk_length must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(topk_length->is_cuda(),
+                             "build_attention_indices: topk_length must be a tensor on a cuda device");
     }
     if (indexer_physical_rows) {
-        REQUIRE(indexer_physical_rows->is_cuda(),
-                "build_attention_indices: indexer_physical_rows must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(indexer_physical_rows->is_cuda(),
+                             "build_attention_indices: indexer_physical_rows must be a tensor on a cuda device");
     }
     if (q_padding_mask) {
-        REQUIRE(q_padding_mask->is_cuda(), "build_attention_indices: q_padding_mask must be a tensor on a cuda device");
+        FTRAIN_TORCH_REQUIRE(q_padding_mask->is_cuda(),
+                             "build_attention_indices: q_padding_mask must be a tensor on a cuda device");
     }
 
     const at::Device device  = cu_seqlens.device();
@@ -1935,11 +1958,11 @@ void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at:
     ThdAttentionIndicesPlan plan(args);
 
     uint32_t count = 0;
-    CHECK_FTRAIN(ftrainDSAThdAttentionIndicesPlanGetPrimsCount, plan.get(), &count);
-    REQUIRE(count != 0, "build_attention_indices: no primitive supports this call");
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdAttentionIndicesPlanGetPrimsCount, plan.get(), &count);
+    FTRAIN_TORCH_REQUIRE(count != 0, "build_attention_indices: no primitive supports this call");
     uint32_t index    = count > 1 ? 1 : 0;
     uint64_t ws_bytes = 0;
-    CHECK_FTRAIN(ftrainDSAThdAttentionIndicesPlanGetPrimWs, plan.get(), index, &ws_bytes);
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdAttentionIndicesPlanGetPrimWs, plan.get(), index, &ws_bytes);
 
     at::Tensor workspace;
     void* workspace_ptr = nullptr;
@@ -1948,12 +1971,12 @@ void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at:
         workspace_ptr = workspace.data_ptr();
     }
 
-    CHECK_FTRAIN(ftrainDSAThdAttentionIndicesPlanExecutePrim,
-                 plan.get(),
-                 index,
-                 workspace_ptr,
-                 ws_bytes,
-                 reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+    FTRAIN_TORCH_CHECK_API(ftrainDSAThdAttentionIndicesPlanExecutePrim,
+                           plan.get(),
+                           index,
+                           workspace_ptr,
+                           ws_bytes,
+                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 }  // namespace

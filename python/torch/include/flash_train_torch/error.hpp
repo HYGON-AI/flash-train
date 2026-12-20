@@ -1,0 +1,144 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef FLASH_TRAIN_TORCH_ERROR_HPP
+#define FLASH_TRAIN_TORCH_ERROR_HPP
+
+#include <array>
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+#include <pybind11/pybind11.h>
+
+#include <flash_train/flash_train.h>
+
+#define FTRAIN_TORCH_REQUIRE(condition, ...)                                       \
+    do {                                                                           \
+        if (!(condition)) { ::ftrain_torch::error::throwValueError(__VA_ARGS__); } \
+    } while (false)
+
+#define FTRAIN_TORCH_RUNTIME_ERROR(...) \
+    do { ::ftrain_torch::error::throwRuntimeError(__VA_ARGS__); } while (false)
+
+#define FTRAIN_TORCH_CHECK_API(callee, ...)                                                                  \
+    do {                                                                                                     \
+        const FTrainStatus ftrain_status_ = callee(__VA_ARGS__);                                             \
+        if (ftrain_status_ != FTRAIN_STATUS_SUCCESS) {                                                       \
+            FTRAIN_TORCH_RUNTIME_ERROR(                                                                      \
+                "%s: %s failed (status %d): %s", __func__, #callee, ftrain_status_, ftrainGetLastMessage()); \
+        }                                                                                                    \
+    } while (false)
+
+namespace ftrain_torch {
+
+namespace py = pybind11;
+
+namespace error {
+
+// Bounded arena for rendering custom types as text. Consecutive writes concatenate in order;
+// ends() finalizes the accumulation into one terminated string that is safe as a "%s" argument.
+// Overflow truncates.
+class Buffer final {
+  public:
+    static constexpr std::size_t kCapacity = 4096;
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    void appendFormat(const char* pattern, ...) noexcept;
+    void appendStr(std::string_view text) noexcept;
+    const char* data() const noexcept { return data_.data(); }
+    std::size_t size() const noexcept { return size_; }
+    void ends() noexcept {
+        if (size_ < kCapacity) {
+            data_[size_]  = '\0';
+            size_        += 1;
+        }
+    }
+
+  private:
+    std::array<char, kCapacity> data_{};
+    std::size_t size_ = 0;
+};
+
+// How to make a type render at "%s":
+//   void toErrorText(ftrain_torch::error::Buffer& out, const MyType& value);
+
+namespace detail {
+
+// Overload resolution prefers this one to any toErrorText that needs a conversion, so the trait below
+// accepts an exact overload only, wherever a call would find it.
+struct NoText {};
+template<typename T>
+NoText toErrorText(Buffer&, const T&);
+
+template<typename T, typename = void>
+struct HasToText : std::false_type {};
+
+template<typename T>
+struct HasToText<
+    T, std::enable_if_t<std::is_same_v<decltype(toErrorText(std::declval<Buffer&>(), std::declval<const T&>())), void>>>
+    : std::true_type {};
+
+// Types with a toErrorText overload render here before the printf call, each at its own offset of the
+// arena.
+template<typename Type>
+auto parseArg(Buffer& rendered, const Type& value) {
+    if constexpr (HasToText<Type>::value) {
+        const std::size_t begin = rendered.size();
+        if (begin == Buffer::kCapacity) { return ""; }
+        toErrorText(rendered, value);
+        rendered.ends();
+        return rendered.data() + begin;
+    } else if constexpr (std::is_arithmetic_v<Type> || std::is_enum_v<Type> || std::is_pointer_v<Type> ||
+                         std::is_convertible_v<Type, const char*>) {
+        return value;
+    } else {
+        static_assert(sizeof(Type) == 0,
+                      "torch bindings: type is not formattable. Pass text as const char* or overload "
+                      "toErrorText(ftrain_torch::error::Buffer&, const T&) next to the type");
+    }
+}
+
+// Copies text into out; when text is too long to be followed by the marker, it is cut and the
+// marker "...[truncated]" follows.
+void toMessage(Buffer& out, const Buffer& text) noexcept;
+
+}  // namespace detail
+
+template<typename... Arguments>
+[[noreturn]] void throwValueError(const char* pattern, const Arguments&... arguments) {
+    if constexpr (sizeof...(Arguments) == 0) {
+        throw py::value_error(std::string(pattern));
+    } else {
+        Buffer rendered;
+        Buffer text;
+        text.appendFormat(pattern, detail::parseArg(rendered, arguments)...);
+        Buffer message;
+        detail::toMessage(message, text);
+        throw py::value_error(message.data());
+    }
+}
+
+template<typename... Arguments>
+[[noreturn]] void throwRuntimeError(const char* pattern, const Arguments&... arguments) {
+    if constexpr (sizeof...(Arguments) == 0) {
+        throw std::runtime_error(pattern);
+    } else {
+        Buffer rendered;
+        Buffer text;
+        text.appendFormat(pattern, detail::parseArg(rendered, arguments)...);
+        Buffer message;
+        detail::toMessage(message, text);
+        throw std::runtime_error(message.data());
+    }
+}
+
+}  // namespace error
+
+}  // namespace ftrain_torch
+
+#endif

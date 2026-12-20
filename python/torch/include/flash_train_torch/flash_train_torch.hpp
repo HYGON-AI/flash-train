@@ -4,14 +4,8 @@
 #ifndef FLASH_TRAIN_TORCH_HPP
 #define FLASH_TRAIN_TORCH_HPP
 
-#include <cstdarg>
 #include <cstdint>
-#include <cstdio>
-#include <deque>
 #include <optional>
-#include <stdexcept>
-#include <string>
-#include <type_traits>
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -22,6 +16,8 @@
 #include <torch/extension.h>
 
 #include <flash_train/flash_train.h>
+
+#include "flash_train_torch/error.hpp"
 
 // The SDK header does not declare the tensor the SDK takes yet; remove this block once it does.
 extern "C" {
@@ -39,19 +35,6 @@ typedef struct {
 
 }  // extern "C"
 
-#define REQUIRE(condition, ...)                                             \
-    do {                                                                    \
-        if (!(condition)) { ::ftrain_torch::throwValueError(__VA_ARGS__); } \
-    } while (false)
-
-#define CHECK_FTRAIN(callee, ...)                                           \
-    do {                                                                    \
-        const FTrainStatus ftrain_status_ = callee(__VA_ARGS__);            \
-        if (ftrain_status_ != FTRAIN_STATUS_SUCCESS) {                      \
-            ::ftrain_torch::throwFtrain(__func__, #callee, ftrain_status_); \
-        }                                                                   \
-    } while (false)
-
 namespace ftrain_torch {
 
 namespace py = pybind11;
@@ -60,7 +43,7 @@ class DeviceGuard final {
   public:
     explicit DeviceGuard(int device) {
         if (hipGetDevice(&previous_) != hipSuccess || (previous_ != device && hipSetDevice(device) != hipSuccess)) {
-            throw std::runtime_error("Cannot select the HIP device");
+            FTRAIN_TORCH_RUNTIME_ERROR("Cannot select the HIP device");
         }
         current_ = device;
     }
@@ -73,103 +56,32 @@ class DeviceGuard final {
     int current_  = 0;
 };
 
-inline std::string toErrorTxt(const at::IntArrayRef& shape) {
-    std::string result = "(";
-    for (size_t index = 0; index < shape.size(); ++index) {
-        result += (index == 0 ? "" : ", ") + std::to_string(shape[index]);
-    }
-    return result + (shape.size() == 1 ? ",)" : ")");
-}
+namespace error {
 
-inline std::string dtypeName(at::ScalarType type) {
+inline void toErrorText(Buffer& out, const at::ScalarType& type) {
     switch (type) {
-        case at::kFloat: return "FP32";
-        case at::kHalf: return "FP16";
-        case at::kBFloat16: return "BF16";
-        case at::kDouble: return "FP64";
-        case at::kInt: return "int32";
-        case at::kLong: return "int64";
-        case at::kBool: return "bool";
-        case at::kByte: return "uint8";
-        default: return "torch dtype " + std::to_string(static_cast<int>(type));
+        case at::kFloat: out.appendStr("FP32"); break;
+        case at::kHalf: out.appendStr("FP16"); break;
+        case at::kBFloat16: out.appendStr("BF16"); break;
+        case at::kDouble: out.appendStr("FP64"); break;
+        case at::kInt: out.appendStr("int32"); break;
+        case at::kLong: out.appendStr("int64"); break;
+        case at::kBool: out.appendStr("bool"); break;
+        case at::kByte: out.appendStr("uint8"); break;
+        default: out.appendFormat("torch dtype %d", static_cast<int>(type)); break;
     }
 }
 
-inline std::string toErrorTxt(const at::Tensor& tensor) {
-    if (!tensor.defined()) { return "None"; }
-    if (tensor.is_nested()) {
-        return "a nested " + dtypeName(tensor.scalar_type()) + " tensor on " + tensor.device().str();
+inline void toErrorText(Buffer& out, const at::IntArrayRef& shape) {
+    out.appendStr("(");
+    for (size_t index = 0; index < shape.size(); ++index) {
+        if (index != 0) { out.appendStr(", "); }
+        out.appendFormat("%ld", shape[index]);
     }
-    const std::string text = "a " + std::string(tensor.layout() == at::kStrided ? "" : "non-strided ") +
-                             dtypeName(tensor.scalar_type()) + " tensor of shape " + toErrorTxt(tensor.sizes());
-    if (tensor.layout() != at::kStrided) { return text + " on " + tensor.device().str(); }
-    return text + (tensor.is_contiguous() ? "" : " with strides " + toErrorTxt(tensor.strides())) + " on " +
-           tensor.device().str();
+    out.appendStr(shape.size() == 1 ? ",)" : ")");
 }
 
-inline std::string toErrorTxt(const at::Device& device) { return device.str(); }
-
-// A type has error text only when an overload is exactly std::string toErrorTxt(const T&); taking
-// the address of the overload set admits no conversion.
-template<typename T>
-std::true_type takesExactly(std::string (*)(const T&));
-
-template<typename T, typename = void>
-struct HasToErrorText : std::false_type {};
-
-template<typename T>
-struct HasToErrorText<T, std::void_t<decltype(takesExactly<T>(toErrorTxt))>> : std::true_type {};
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((format(printf, 1, 2)))
-#endif
-inline std::string formatPattern(const char* pattern, ...) {
-    va_list args;
-    va_start(args, pattern);
-    va_list probe;
-    va_copy(probe, args);
-    const int size = std::vsnprintf(nullptr, 0, pattern, probe);
-    va_end(probe);
-    std::string result(size > 0 ? static_cast<size_t>(size) : 0, '\0');
-    if (size > 0) { std::vsnprintf(result.data(), static_cast<size_t>(size) + 1, pattern, args); }
-    va_end(args);
-    return result;
-}
-
-// Types with a toErrorTxt overload render here before the printf call; a deque keeps each
-// entry in place while the others are added.
-template<typename Type>
-auto parseArg(std::deque<std::string>& rendered, const Type& value) {
-    if constexpr (HasToErrorText<Type>::value) {
-        return rendered.emplace_back(toErrorTxt(value)).c_str();
-    } else if constexpr (std::is_arithmetic_v<Type> || std::is_enum_v<Type> || std::is_pointer_v<Type> ||
-                         std::is_convertible_v<Type, const char*>) {
-        return value;
-    } else {
-        static_assert(sizeof(Type) == 0,
-                      "torch bindings: type is not formattable. Pass text as const char* or overload "
-                      "toErrorTxt(const T&) next to the type, returning std::string");
-    }
-}
-
-template<typename... Arguments>
-std::string format(const char* pattern, const Arguments&... arguments) {
-    if constexpr (sizeof...(Arguments) == 0) {
-        return pattern;
-    } else {
-        std::deque<std::string> rendered;
-        return formatPattern(pattern, parseArg(rendered, arguments)...);
-    }
-}
-
-[[noreturn]] inline void throwFtrain(const char* caller, const char* callee, FTrainStatus status) {
-    throw std::runtime_error(format("%s: %s failed (status %d): %s", caller, callee, status, ftrainGetLastMessage()));
-}
-
-template<typename... Arguments>
-[[noreturn]] void throwValueError(const char* pattern, const Arguments&... arguments) {
-    throw py::value_error(format(pattern, arguments...));
-}
+}  // namespace error
 
 inline at::Tensor emptyOnCurrentDevice(at::IntArrayRef shape, at::ScalarType dtype) {
     return at::detail::empty_generic(shape,
@@ -194,14 +106,14 @@ inline FTrainDataType asFTrainDataType(at::ScalarType type) {
         case at::kUInt16: return FTRAIN_NUMERIC_TYPE_UINT16;
         case at::kUInt32: return FTRAIN_NUMERIC_TYPE_UINT32;
         case at::kUInt64: return FTRAIN_NUMERIC_TYPE_UINT64;
-        default: throw std::runtime_error("torch bindings met a dtype they cannot describe");
+        default: FTRAIN_TORCH_RUNTIME_ERROR("torch bindings met a dtype they cannot describe");
     }
 }
 
 template<typename Handle, typename Args, auto Create, auto Destroy>
 class Plan final {
   public:
-    explicit Plan(const Args& args) { CHECK_FTRAIN(Create, &handle_, &args); }
+    explicit Plan(const Args& args) { FTRAIN_TORCH_CHECK_API(Create, &handle_, &args); }
     Plan(const Plan&)            = delete;
     Plan& operator=(const Plan&) = delete;
     ~Plan() { static_cast<void>(Destroy(handle_)); }

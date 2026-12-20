@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -214,6 +215,7 @@ typedef struct {
     FTrainTensor target;
     float softmax_scale;
     bool topk_indices_global;
+    const FTrainTensor* topk_length;
 } FTrainDSASparseAttnTargetArgs;
 
 FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanCreate(FTrainDSASparseAttnTargetPlan* plan,
@@ -687,6 +689,28 @@ using CSACompressorFwdPlan    = Plan<FTrainDSACSACompressorFwdPlan, FTrainDSACSA
 using CSACompressorBwdPlan    = Plan<FTrainDSACSACompressorBwdPlan, FTrainDSACSACompressorBwdArgs,
                                      ftrainDSACSACompressorBwdPlanCreate, ftrainDSACSACompressorBwdPlanDestroy>;
 
+FTrainTensor asFTrainTensor(const at::Tensor& tensor) {
+    REQUIRE(!tensor.is_nested(), "DSA bindings met a nested tensor");
+    REQUIRE(tensor.layout() == at::kStrided, "DSA bindings met a tensor whose layout is not strided");
+    REQUIRE(tensor.is_contiguous(), "DSA bindings met a non-contiguous tensor");
+    REQUIRE(tensor.dim() <= FTRAIN_TENSOR_MAX_DIMS,
+            "DSA bindings met a tensor of rank %ld above %d, of shape %s",
+            tensor.dim(),
+            FTRAIN_TENSOR_MAX_DIMS,
+            tensor.sizes());
+    FTrainTensor result{};
+    result.memory    = tensor.data_ptr();
+    result.num_dims  = static_cast<uint8_t>(tensor.dim());
+    result.data_type = asFTrainDataType(tensor.scalar_type());
+    for (int64_t index = 0; index < tensor.dim(); ++index) {
+        REQUIRE(tensor.size(index) <= std::numeric_limits<uint32_t>::max(),
+                "DSA bindings met a tensor with an extent above %u, of shape %s",
+                std::numeric_limits<uint32_t>::max(),
+                tensor.sizes());
+        result.dims[index] = static_cast<uint32_t>(tensor.size(index));
+    }
+    return result;
+}
 at::Tensor indexerFwd(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w, int64_t ratio, double sm_scale) {
     REQUIRE(q.is_cuda(), "indexer_fwd: q must be a tensor on a cuda device");
     REQUIRE(k.is_cuda(), "indexer_fwd: k must be a tensor on a cuda device");
@@ -1334,11 +1358,15 @@ at::Tensor sparseIndexerPredict(const at::Tensor& q, const at::Tensor& k, const 
 }
 
 at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::Tensor& lse,
-                            const at::Tensor& topk_idxs, double softmax_scale, bool topk_indices_global) {
+                            const at::Tensor& topk_idxs, double softmax_scale, bool topk_indices_global,
+                            const std::optional<at::Tensor>& topk_length) {
     REQUIRE(q.is_cuda(), "sparse_attn_target: q must be a tensor on a cuda device");
     REQUIRE(k.is_cuda(), "sparse_attn_target: k must be a tensor on a cuda device");
     REQUIRE(lse.is_cuda(), "sparse_attn_target: lse must be a tensor on a cuda device");
     REQUIRE(topk_idxs.is_cuda(), "sparse_attn_target: topk_idxs must be a tensor on a cuda device");
+    if (topk_length) {
+        REQUIRE(topk_length->is_cuda(), "sparse_attn_target: topk_length must be a tensor on a cuda device");
+    }
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -1346,13 +1374,16 @@ at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::
 
     at::Tensor target = emptyOnCurrentDevice({q.size(0), q.size(1), topk_idxs.size(2)}, at::kFloat);
 
+    const std::optional<FTrainTensor> lengths =
+        topk_length ? std::optional(asFTrainTensor(*topk_length)) : std::nullopt;
     const FTrainDSASparseAttnTargetArgs args{asFTrainTensor(q),
                                              asFTrainTensor(k),
                                              asFTrainTensor(lse),
                                              asFTrainTensor(topk_idxs),
                                              asFTrainTensor(target),
                                              static_cast<float>(softmax_scale),
-                                             topk_indices_global};
+                                             topk_indices_global,
+                                             lengths ? &*lengths : nullptr};
 
     SparseAttnTargetPlan plan(args);
 
@@ -1666,57 +1697,39 @@ std::vector<at::Tensor> csaCompressorBwd(const at::Tensor& kv, const at::Tensor&
     return {grad_kv, grad_score, grad_ape};
 }
 
-py::object compressorInputCompactForward(const at::Tensor& hidden_local, const at::Tensor& boundary_hidden,
-                                         const at::Tensor& cu_seqlens,
-                                         const std::optional<std::array<at::Tensor, 6>>& outputs, int64_t global_start,
-                                         int ratio, int d_comp, int c_cap) {
-    const char* const names[6] = {
-        "hidden_compact", "comp_ids", "position_ids", "local_cu_seqlens", "local_cu_seqlens_comp", "cu_seqlens_comp"};
+void compressorInputCompactForward(const at::Tensor& hidden_local, const at::Tensor& boundary_hidden,
+                                   const at::Tensor& cu_seqlens, const at::Tensor& hidden_compact,
+                                   const at::Tensor& comp_ids, const at::Tensor& position_ids,
+                                   const at::Tensor& local_cu_seqlens, const at::Tensor& local_cu_seqlens_comp,
+                                   const at::Tensor& cu_seqlens_comp, int64_t global_start, int ratio, int d_comp) {
     REQUIRE(hidden_local.is_cuda(), "compressor_input_compact_forward: hidden_local must be a tensor on a cuda device");
     REQUIRE(boundary_hidden.is_cuda(),
             "compressor_input_compact_forward: boundary_hidden must be a tensor on a cuda device");
     REQUIRE(cu_seqlens.is_cuda(), "compressor_input_compact_forward: cu_seqlens must be a tensor on a cuda device");
-    if (outputs) {
-        for (int index = 0; index < 6; ++index) {
-            REQUIRE((*outputs)[index].is_cuda(),
-                    "compressor_input_compact_forward: %s must be a tensor on a cuda device",
-                    names[index]);
-        }
-    }
-    REQUIRE(c_cap > 0 && ratio > 0,
-            "compressor_input_compact_forward: c_cap and ratio must be positive; got %d and %d",
-            c_cap,
-            ratio);
-    const int64_t compact_rows = static_cast<int64_t>(c_cap) * ratio;
+    REQUIRE(hidden_compact.is_cuda(),
+            "compressor_input_compact_forward: hidden_compact must be a tensor on a cuda device");
+    REQUIRE(comp_ids.is_cuda(), "compressor_input_compact_forward: comp_ids must be a tensor on a cuda device");
+    REQUIRE(position_ids.is_cuda(), "compressor_input_compact_forward: position_ids must be a tensor on a cuda device");
+    REQUIRE(local_cu_seqlens.is_cuda(),
+            "compressor_input_compact_forward: local_cu_seqlens must be a tensor on a cuda device");
+    REQUIRE(local_cu_seqlens_comp.is_cuda(),
+            "compressor_input_compact_forward: local_cu_seqlens_comp must be a tensor on a cuda device");
+    REQUIRE(cu_seqlens_comp.is_cuda(),
+            "compressor_input_compact_forward: cu_seqlens_comp must be a tensor on a cuda device");
 
     const at::Device device  = hidden_local.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
     DeviceGuard device_guard(device.index());
 
-    std::array<at::Tensor, 6> out;
-    if (outputs) {
-        out = *outputs;
-    } else {
-        std::vector<int64_t> shape(hidden_local.sizes().begin(), hidden_local.sizes().end());
-        shape[0]             = compact_rows;
-        const int64_t length = cu_seqlens.size(0);
-        out                  = {emptyOnCurrentDevice(shape, hidden_local.scalar_type()),
-                                emptyOnCurrentDevice({c_cap}, at::kInt),
-                                emptyOnCurrentDevice({c_cap}, at::kInt),
-                                emptyOnCurrentDevice({length}, at::kInt),
-                                emptyOnCurrentDevice({length}, at::kInt),
-                                emptyOnCurrentDevice({length}, at::kInt)};
-    }
-
     const FTrainDSAThdCompressorCompactFwdArgs args{asFTrainTensor(hidden_local),
                                                     asFTrainTensor(boundary_hidden),
                                                     asFTrainTensor(cu_seqlens),
-                                                    asFTrainTensor(out[0]),
-                                                    asFTrainTensor(out[1]),
-                                                    asFTrainTensor(out[2]),
-                                                    asFTrainTensor(out[3]),
-                                                    asFTrainTensor(out[4]),
-                                                    asFTrainTensor(out[5]),
+                                                    asFTrainTensor(hidden_compact),
+                                                    asFTrainTensor(comp_ids),
+                                                    asFTrainTensor(position_ids),
+                                                    asFTrainTensor(local_cu_seqlens),
+                                                    asFTrainTensor(local_cu_seqlens_comp),
+                                                    asFTrainTensor(cu_seqlens_comp),
                                                     global_start,
                                                     ratio,
                                                     d_comp};
@@ -1743,53 +1756,27 @@ py::object compressorInputCompactForward(const at::Tensor& hidden_local, const a
                  workspace_ptr,
                  ws_bytes,
                  reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
-    if (outputs) { return py::none(); }
-    return py::make_tuple(out[0], out[1], out[2], out[3], out[4], out[5]);
 }
 
-py::object compressorInputCompactBackward(const at::Tensor& grad_hidden_compact, const at::Tensor& cu_seqlens,
-                                          const std::optional<std::array<at::Tensor, 2>>& outputs, int64_t global_start,
-                                          int64_t l_local, int64_t d_window, int ratio, int d_comp) {
-    const char* const names[2] = {"grad_hidden_local", "grad_boundary_hidden"};
+void compressorInputCompactBackward(const at::Tensor& grad_hidden_compact, const at::Tensor& cu_seqlens,
+                                    const at::Tensor& grad_hidden_local, const at::Tensor& grad_boundary_hidden,
+                                    int64_t global_start, int ratio, int d_comp) {
     REQUIRE(grad_hidden_compact.is_cuda(),
             "compressor_input_compact_backward: grad_hidden_compact must be a tensor on a cuda device");
-    REQUIRE(grad_hidden_compact.dim() > 0,
-            "compressor_input_compact_backward: grad_hidden_compact must have a row dimension; got a tensor of rank "
-            "%ld, of shape %s",
-            grad_hidden_compact.dim(),
-            grad_hidden_compact.sizes());
     REQUIRE(cu_seqlens.is_cuda(), "compressor_input_compact_backward: cu_seqlens must be a tensor on a cuda device");
-    if (outputs) {
-        for (int index = 0; index < 2; ++index) {
-            REQUIRE((*outputs)[index].is_cuda(),
-                    "compressor_input_compact_backward: %s must be a tensor on a cuda device",
-                    names[index]);
-        }
-    }
-    REQUIRE(l_local >= 0 && d_window >= 0,
-            "compressor_input_compact_backward: l_local and d_window must not be negative; got %ld and %ld",
-            l_local,
-            d_window);
+    REQUIRE(grad_hidden_local.is_cuda(),
+            "compressor_input_compact_backward: grad_hidden_local must be a tensor on a cuda device");
+    REQUIRE(grad_boundary_hidden.is_cuda(),
+            "compressor_input_compact_backward: grad_boundary_hidden must be a tensor on a cuda device");
 
     const at::Device device  = grad_hidden_compact.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
     DeviceGuard device_guard(device.index());
 
-    std::array<at::Tensor, 2> out;
-    if (outputs) {
-        out = *outputs;
-    } else {
-        std::vector<int64_t> shape(grad_hidden_compact.sizes().begin(), grad_hidden_compact.sizes().end());
-        shape[0] = l_local;
-        out[0]   = emptyOnCurrentDevice(shape, grad_hidden_compact.scalar_type());
-        shape[0] = d_window;
-        out[1]   = emptyOnCurrentDevice(shape, grad_hidden_compact.scalar_type());
-    }
-
     const FTrainDSAThdCompressorCompactBwdArgs args{asFTrainTensor(grad_hidden_compact),
                                                     asFTrainTensor(cu_seqlens),
-                                                    asFTrainTensor(out[0]),
-                                                    asFTrainTensor(out[1]),
+                                                    asFTrainTensor(grad_hidden_local),
+                                                    asFTrainTensor(grad_boundary_hidden),
                                                     global_start,
                                                     ratio,
                                                     d_comp};
@@ -1816,8 +1803,6 @@ py::object compressorInputCompactBackward(const at::Tensor& grad_hidden_compact,
                  workspace_ptr,
                  ws_bytes,
                  reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
-    if (outputs) { return py::none(); }
-    return py::make_tuple(out[0], out[1]);
 }
 
 void compressorRankRow(const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp,
@@ -1864,18 +1849,15 @@ void compressorRankRow(const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlen
                  reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
 }
 
-py::object buildAttentionIndices(const at::Tensor& cu_seqlens, int64_t global_start, int l_local, int d_window,
-                                 int window_size, int ratio, int compressed_width,
-                                 const std::optional<at::Tensor>& compressed_topk,
-                                 const std::optional<at::Tensor>& cu_seqlens_compressed,
-                                 const std::optional<at::Tensor>& seq_to_rank_row, bool for_indexer_loss,
-                                 int compressed_base, int compressed_rows, bool compressed_is_sequence_major,
-                                 const std::optional<at::Tensor>& cu_seqlens_unpadded, bool compressed_topk_is_physical,
-                                 bool mask_padding_rows, const std::optional<at::Tensor>& window_indices_out,
-                                 const std::optional<std::array<std::optional<at::Tensor>, 4>>& outputs,
-                                 int total_width, const std::optional<int>& seq_major_rows) {
-    const std::array<std::optional<at::Tensor>, 4> none{};
-    const auto& [topk_idxs, topk_length, indexer_physical_rows, q_padding_mask] = outputs ? *outputs : none;
+void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at::Tensor>& cu_seqlens_unpadded,
+                           const std::optional<at::Tensor>& cu_seqlens_compressed,
+                           const std::optional<at::Tensor>& compressed_topk,
+                           const std::optional<at::Tensor>& seq_to_rank_row, const at::Tensor& topk_idxs,
+                           const std::optional<at::Tensor>& topk_length,
+                           const std::optional<at::Tensor>& indexer_physical_rows,
+                           const std::optional<at::Tensor>& q_padding_mask, int64_t global_start, int d_window,
+                           int window_size, int ratio, int compressed_width, int compressed_rows, int compressed_base,
+                           bool compressed_is_sequence_major) {
     REQUIRE(cu_seqlens.is_cuda(), "build_attention_indices: cu_seqlens must be a tensor on a cuda device");
     if (cu_seqlens_unpadded) {
         REQUIRE(cu_seqlens_unpadded->is_cuda(),
@@ -1893,90 +1875,62 @@ py::object buildAttentionIndices(const at::Tensor& cu_seqlens, int64_t global_st
         REQUIRE(seq_to_rank_row->is_cuda(),
                 "build_attention_indices: seq_to_rank_row must be a tensor on a cuda device");
     }
-    if (window_indices_out) {
-        REQUIRE(window_indices_out->is_cuda(),
-                "build_attention_indices: window_indices_out must be a tensor on a cuda device");
+    REQUIRE(topk_idxs.is_cuda(), "build_attention_indices: topk_idxs must be a tensor on a cuda device");
+    if (topk_length) {
+        REQUIRE(topk_length->is_cuda(), "build_attention_indices: topk_length must be a tensor on a cuda device");
     }
-    if (outputs) {
-        REQUIRE(topk_idxs, "build_attention_indices: topk_idxs, the first of outputs, must be a tensor;");
-        if (topk_length) {
-            REQUIRE(topk_length->is_cuda(), "build_attention_indices: topk_length must be a tensor on a cuda device");
-        }
-        if (indexer_physical_rows) {
-            REQUIRE(indexer_physical_rows->is_cuda(),
-                    "build_attention_indices: indexer_physical_rows must be a tensor on a cuda device");
-        }
-        if (q_padding_mask) {
-            REQUIRE(q_padding_mask->is_cuda(),
-                    "build_attention_indices: q_padding_mask must be a tensor on a cuda device");
-        }
+    if (indexer_physical_rows) {
+        REQUIRE(indexer_physical_rows->is_cuda(),
+                "build_attention_indices: indexer_physical_rows must be a tensor on a cuda device");
     }
-    REQUIRE(
-        l_local >= 0 && total_width >= 0 && compressed_width >= 0,
-        "build_attention_indices: l_local, total_width and compressed_width must not be negative; got %d, %d and %d",
-        l_local,
-        total_width,
-        compressed_width);
-    const int64_t mapped_rows  = compressed_is_sequence_major
-                                     ? compressed_rows
-                                     : (seq_to_rank_row ? static_cast<int64_t>(seq_to_rank_row->numel()) : 0);
-    const int64_t mapped_limit = seq_major_rows.value_or(mapped_rows);
+    if (q_padding_mask) {
+        REQUIRE(q_padding_mask->is_cuda(), "build_attention_indices: q_padding_mask must be a tensor on a cuda device");
+    }
 
     const at::Device device  = cu_seqlens.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
     DeviceGuard device_guard(device.index());
 
-    const at::Tensor indices_out = outputs ? *topk_idxs : emptyOnCurrentDevice({l_local, total_width}, at::kInt);
-    const at::Tensor lengths_out = outputs
-                                       ? topk_length.value_or(at::Tensor{})
-                                       : (for_indexer_loss ? at::Tensor{} : emptyOnCurrentDevice({l_local}, at::kInt));
-    const at::Tensor physical_out =
-        outputs ? indexer_physical_rows.value_or(at::Tensor{})
-                : (for_indexer_loss ? emptyOnCurrentDevice({l_local, compressed_width}, at::kInt) : at::Tensor{});
-    const at::Tensor padding_out =
-        outputs ? q_padding_mask.value_or(at::Tensor{})
-                : (cu_seqlens_unpadded ? emptyOnCurrentDevice({l_local}, at::kBool) : at::Tensor{});
-    const at::Tensor real    = cu_seqlens_unpadded ? *cu_seqlens_unpadded : at::Tensor();
-    const at::Tensor compact = cu_seqlens_compressed ? *cu_seqlens_compressed : at::Tensor();
-
-    const std::optional<FTrainTensor> cu_unpadded = real.defined() ? std::optional(asFTrainTensor(real)) : std::nullopt;
+    const std::optional<FTrainTensor> cu_unpadded =
+        cu_seqlens_unpadded ? std::optional(asFTrainTensor(*cu_seqlens_unpadded)) : std::nullopt;
     const std::optional<FTrainTensor> cu_compressed =
-        compact.defined() ? std::optional(asFTrainTensor(compact)) : std::nullopt;
+        cu_seqlens_compressed ? std::optional(asFTrainTensor(*cu_seqlens_compressed)) : std::nullopt;
     const std::optional<FTrainTensor> topk =
         compressed_topk ? std::optional(asFTrainTensor(*compressed_topk)) : std::nullopt;
     const std::optional<FTrainTensor> rank_row =
         seq_to_rank_row ? std::optional(asFTrainTensor(*seq_to_rank_row)) : std::nullopt;
     const std::optional<FTrainTensor> lengths =
-        lengths_out.defined() ? std::optional(asFTrainTensor(lengths_out)) : std::nullopt;
+        topk_length ? std::optional(asFTrainTensor(*topk_length)) : std::nullopt;
     const std::optional<FTrainTensor> physical_rows =
-        physical_out.defined() ? std::optional(asFTrainTensor(physical_out)) : std::nullopt;
+        indexer_physical_rows ? std::optional(asFTrainTensor(*indexer_physical_rows)) : std::nullopt;
     const std::optional<FTrainTensor> padding_mask =
-        padding_out.defined() ? std::optional(asFTrainTensor(padding_out)) : std::nullopt;
-    const std::optional<FTrainTensor> window =
-        window_indices_out ? std::optional(asFTrainTensor(*window_indices_out)) : std::nullopt;
+        q_padding_mask ? std::optional(asFTrainTensor(*q_padding_mask)) : std::nullopt;
+    const bool for_indexer_loss  = indexer_physical_rows.has_value();
+    const int64_t seq_major_rows = compressed_is_sequence_major ? static_cast<int64_t>(compressed_rows)
+                                                                : (seq_to_rank_row ? seq_to_rank_row->numel() : 0);
 
     const FTrainDSAThdAttentionIndicesArgs args{asFTrainTensor(cu_seqlens),
                                                 cu_unpadded ? &*cu_unpadded : nullptr,
                                                 cu_compressed ? &*cu_compressed : nullptr,
                                                 topk ? &*topk : nullptr,
                                                 rank_row ? &*rank_row : nullptr,
-                                                asFTrainTensor(indices_out),
+                                                asFTrainTensor(topk_idxs),
                                                 lengths ? &*lengths : nullptr,
                                                 physical_rows ? &*physical_rows : nullptr,
                                                 padding_mask ? &*padding_mask : nullptr,
-                                                window ? &*window : nullptr,
+                                                nullptr,  // window_indices
                                                 global_start,
                                                 d_window,
                                                 window_size,
                                                 ratio,
                                                 compressed_width,
-                                                mapped_limit,
+                                                seq_major_rows,
                                                 compressed_rows,
                                                 compressed_base,
                                                 for_indexer_loss,
                                                 compressed_is_sequence_major,
-                                                compressed_topk_is_physical,
-                                                mask_padding_rows};
+                                                false,   // compressed_topk_is_physical
+                                                false};  // mask_padding_rows
 
     ThdAttentionIndicesPlan plan(args);
 
@@ -2000,8 +1954,6 @@ py::object buildAttentionIndices(const at::Tensor& cu_seqlens, int64_t global_st
                  workspace_ptr,
                  ws_bytes,
                  reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
-    if (outputs) { return py::none(); }
-    return py::make_tuple(indices_out, lengths_out, physical_out, padding_out);
 }
 
 }  // namespace
@@ -2114,9 +2066,11 @@ void bindDSA(py::module_& module) {
             "the indices are row ids of the flattened batch, not ids within the batch entry.");
     dsa.def("sparse_attn_target", &sparseAttnTarget, py::arg("q"), py::arg("k"), py::arg("lse"),
             py::arg("topk_idxs"), py::arg("softmax_scale") = 1.0, py::arg("topk_indices_global") = false,
+            py::arg("topk_length") = py::none(),
             "The attention's distribution over the selected keys, recomputed from the forward's lse.\n\n"
             "q is [B,Sq,Hq,D] and k is [B,Sk,D], both FP32, FP16 or BF16; lse is the FP32 [B,Sq,Hq] log-sum-exp of "
-            "the forward attention and topk_idxs the int32 [B,Sq,K] selection; softmax_scale, 1.0 by default, is the "
+            "the forward attention and topk_idxs the int32 [B,Sq,K] selection; and topk_length the int32 [B,Sq] count "
+            "of entries each row consumes, every entry of the row when omitted. softmax_scale, 1.0 by default, is the "
             "forward's. Returns the FP32 target [B,Sq,K]: for each query the sum over heads of exp(softmax_scale * "
             "dot(q, k) - lse) over each selected entry, normalized over the query's selected entries. "
             "topk_indices_global, False by default, is True when the indices are row ids of the flattened batch.");
@@ -2170,34 +2124,29 @@ void bindDSA(py::module_& module) {
             "grad_score and grad_ape, shaped like kv, score and ape: every position is zeroed and then receives the "
             "gradients of the blocks that read it.");
     dsa.def("compressor_input_compact_forward", &compressorInputCompactForward, py::arg("hidden_local"),
-            py::arg("boundary_hidden"), py::arg("cu_seqlens"), py::arg("outputs"), py::arg("global_start"),
-            py::arg("ratio"), py::arg("d_comp"), py::arg("c_cap"), py::pos_only(),
+            py::arg("boundary_hidden"), py::arg("cu_seqlens"), py::arg("hidden_compact"), py::arg("comp_ids"),
+            py::arg("position_ids"), py::arg("local_cu_seqlens"), py::arg("local_cu_seqlens_comp"),
+            py::arg("cu_seqlens_comp"), py::arg("global_start"), py::arg("ratio"), py::arg("d_comp"), py::pos_only(),
             "Gathers the compressed groups a rank's compressor reads from its own hidden rows and their left halo, "
-            "for a packed batch under context parallelism, into the caller's buffers or into buffers the call "
-            "allocates.\n\n"
+            "for a packed batch under context parallelism, into the caller's buffers.\n\n"
             "hidden_local is [l_local,...] and boundary_hidden the rows of the same shape and dtype that precede it "
             "on the left neighbour, of which the compressor reads the last d_comp; cu_seqlens is the [B+1] prefix of "
             "the padded sequences and local row 0 is global token global_start. Each complete group "
             "of ratio tokens within this rank, as far back as d_comp allows, takes the next of the c_cap slots. The "
-            "arguments are taken by position alone. outputs holds six tensors, or is None: hidden_compact "
-            "[c_cap*ratio,...], the groups' rows, an unused slot being zero; the int32 comp_ids [c_cap], each "
-            "group's number within its sequence, -1 for an unused slot; the int32 position_ids [c_cap], each "
-            "group's first token's position within its sequence; and three int32 prefixes shaped like cu_seqlens: "
-            "local_cu_seqlens of the local rows the visible complete groups cover, local_cu_seqlens_comp of the "
-            "groups the compressor reads and cu_seqlens_comp of every group of the sequences. With outputs None the "
-            "six buffers are allocated and returned as a tuple; otherwise the call returns None. hidden_local and "
-            "boundary_hidden are BF16, FP16 or FP32.");
+            "arguments are taken by position alone. hidden_compact [c_cap*ratio,...] holds the groups' rows, an "
+            "unused slot being zero; the int32 comp_ids [c_cap], each group's number within its sequence, -1 for an "
+            "unused slot; the int32 position_ids [c_cap], each group's first token's position within its sequence; "
+            "and three int32 prefixes shaped like cu_seqlens: local_cu_seqlens of the local rows the visible "
+            "complete groups cover, local_cu_seqlens_comp of the groups the compressor reads and cu_seqlens_comp of "
+            "every group of the sequences. hidden_local and boundary_hidden are BF16, FP16 or FP32.");
     dsa.def("compressor_input_compact_backward", &compressorInputCompactBackward, py::arg("grad_hidden_compact"),
-            py::arg("cu_seqlens"), py::arg("outputs"), py::arg("global_start"), py::arg("l_local"),
-            py::arg("d_window"), py::arg("ratio"), py::arg("d_comp"), py::pos_only(),
-            "Backward of compressor_input_compact_forward, into the caller's two buffers or into buffers the call "
-            "allocates.\n\n"
+            py::arg("cu_seqlens"), py::arg("grad_hidden_local"), py::arg("grad_boundary_hidden"),
+            py::arg("global_start"), py::arg("ratio"), py::arg("d_comp"), py::pos_only(),
+            "Backward of compressor_input_compact_forward, into the caller's two buffers.\n\n"
             "grad_hidden_compact is [c_cap*ratio,...], the gradient of hidden_compact; cu_seqlens, global_start, "
-            "ratio and d_comp are the forward's. l_local and d_window are the row counts of the forward's "
-            "hidden_local and boundary_hidden. The arguments are taken by position alone. outputs holds "
-            "grad_hidden_local [l_local,...] and grad_boundary_hidden [d_window,...], or is None; they receive the "
-            "gradients of hidden_local and boundary_hidden, zero outside the gathered rows. With outputs None the "
-            "two buffers are allocated and returned as a tuple.");
+            "ratio and d_comp are the forward's. grad_hidden_local [l_local,...] and grad_boundary_hidden "
+            "[d_window,...] receive the gradients of hidden_local and boundary_hidden, zero outside the gathered "
+            "rows. The arguments are taken by position alone.");
     dsa.def("compressor_rank_row", &compressorRankRow, py::arg("cu_seqlens"), py::arg("cu_seqlens_comp"),
             py::arg("seq_to_rank_row"), py::arg("l_local"), py::arg("cp_size"), py::arg("ratio"),
             py::arg("d_comp"), py::arg("c_cap"), py::pos_only(),
@@ -2209,37 +2158,30 @@ void bindDSA(py::module_& module) {
             "[l_local*cp_size//ratio] receives, for a sequence's group, c_cap times the rank that holds the group's "
             "last token plus the group's slot there, as the compressor sees it given ratio and d_comp; -1 when no "
             "rank's c_cap holds it.");
-    dsa.def("build_attention_indices", &buildAttentionIndices, py::arg("cu_seqlens"), py::arg("global_start"),
-            py::arg("l_local"), py::arg("d_window"), py::arg("window_size"), py::arg("ratio"),
-            py::arg("compressed_width"), py::arg("compressed_topk"), py::arg("cu_seqlens_compressed"),
-            py::arg("seq_to_rank_row"), py::arg("for_indexer_loss"), py::arg("compressed_base"),
-            py::arg("compressed_rows"), py::arg("compressed_is_sequence_major"), py::arg("cu_seqlens_unpadded"),
-            py::arg("compressed_topk_is_physical"), py::arg("mask_padding_rows"), py::arg("window_indices_out"),
-            py::arg("outputs"), py::arg("total_width"), py::arg("seq_major_rows"), py::pos_only(),
+    dsa.def("build_attention_indices", &buildAttentionIndices, py::arg("cu_seqlens"),
+            py::arg("cu_seqlens_unpadded"), py::arg("cu_seqlens_compressed"), py::arg("compressed_topk"),
+            py::arg("seq_to_rank_row"), py::arg("topk_idxs"), py::arg("topk_length"),
+            py::arg("indexer_physical_rows"), py::arg("q_padding_mask"), py::arg("global_start"),
+            py::arg("d_window"), py::arg("window_size"), py::arg("ratio"), py::arg("compressed_width"),
+            py::arg("compressed_rows"), py::arg("compressed_base"),
+            py::arg("compressed_is_sequence_major"), py::pos_only(),
             "Builds every local query's attention candidates in the block of halo rows, local rows and compressed "
-            "rows of a packed batch under context parallelism, into the caller's buffers or into buffers the call "
-            "allocates.\n\n"
+            "rows of a packed batch under context parallelism, into the caller's topk_idxs.\n\n"
             "cu_seqlens is the [B+1] prefix of the padded sequences; local row 0 is global token global_start, and "
             "the block holds d_window halo rows, l_local local rows and compressed_rows compressed rows. A query "
             "takes its previous window_size tokens, whose rows start at d_window + row - count + 1, then, when "
             "compressed_width > 0, compressed keys: the first compressed_width columns of the int32 compressed_topk "
             "[l_local,compressed_width], or every visible one when compressed_topk is None. cu_seqlens_compressed is "
-            "the [B+1] prefix of the compressed keys. A key ends up as compressed_base + its physical row, -1 "
-            "filling the rest of the row; ratio is the compression ratio.\n\n"
+            "the [B+1] prefix of the compressed keys, cu_seqlens when None. A key ends up as compressed_base + its "
+            "physical row, -1 filling the rest of the row; ratio is the compression ratio.\n\n"
             "How a key's number within its sequence becomes its physical row: with compressed_is_sequence_major it "
-            "is the row itself; otherwise it is read through the int32 seq_to_rank_row, the map of "
-            "compressor_rank_row, as far as seq_major_rows, which defaults to compressed_rows with "
-            "compressed_is_sequence_major and to the map's length otherwise. With compressed_topk_is_physical the "
-            "entries of compressed_topk are rows of a sequence-major block already, clipped to the query's visible "
-            "groups.\n\n"
-            "The arguments are taken by position alone. outputs holds four "
-            "tensors, None where the call leaves one out, or is None itself: then the four buffers are allocated and "
-            "returned as a tuple, None where the call leaves one out. topk_idxs, the int32 [l_local,total_width]: a "
-            "row's window, then its compressed keys, then -1. topk_length, the int32 [l_local] count of a row's "
-            "candidates, None with for_indexer_loss, which puts the compressed keys first and takes "
-            "indexer_physical_rows instead: the int32 [l_local,compressed_width] physical row of every selection, "
-            "-1 for an invalid one. q_padding_mask, the bool [l_local] mask, True for a padding row, goes with "
-            "cu_seqlens_unpadded, the [B+1] prefix of the real lengths; both are left out together otherwise. With "
-            "mask_padding_rows a padding row gets -1 throughout and length 0 instead of the single index 0. "
-            "window_indices_out, int32 [l_local,window_size], receives the window part alone when given.");
+            "is the row itself, as far as compressed_rows; otherwise it is read through the int32 seq_to_rank_row, "
+            "the map of compressor_rank_row, as far as the map is long.\n\n"
+            "The arguments are taken by position alone. topk_idxs, the int32 [l_local,total_width]: a row's window, "
+            "then its compressed keys, then -1, or the compressed keys first when indexer_physical_rows is given. "
+            "topk_length, the int32 [l_local] count of a row's candidates, or in its place with "
+            "indexer_physical_rows the int32 [l_local,compressed_width] physical row of every selection, -1 for an "
+            "invalid one. Outside indexer_physical_rows a row in no sequence gets the single index 0 and length 1. "
+            "q_padding_mask, the uint8 [l_local] mask, 1 for a padding row, goes with cu_seqlens_unpadded, the [B+1] "
+            "prefix of the real lengths; both are left out together otherwise.");
 }

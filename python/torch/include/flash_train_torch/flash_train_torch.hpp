@@ -32,11 +32,9 @@ typedef FTrainNumericType FTrainDataType;
 
 typedef struct {
     void* memory;
-    int64_t dims[FTRAIN_TENSOR_MAX_DIMS];
-    int64_t strides[FTRAIN_TENSOR_MAX_DIMS];
-    uint32_t num_dims;
+    uint32_t dims[FTRAIN_TENSOR_MAX_DIMS];
     FTrainDataType data_type;
-    bool is_contiguous;
+    uint8_t num_dims;
 } FTrainTensor;
 
 }  // extern "C"
@@ -198,26 +196,6 @@ inline FTrainDataType asFTrainDataType(at::ScalarType type) {
         case at::kUInt64: return FTRAIN_NUMERIC_TYPE_UINT64;
         default: throw std::runtime_error("torch bindings met a dtype they cannot describe");
     }
-}
-
-inline FTrainTensor asFTrainTensor(const at::Tensor& tensor) {
-    REQUIRE(!tensor.is_nested(), "torch bindings met a nested tensor");
-    REQUIRE(tensor.layout() == at::kStrided, "torch bindings met a tensor whose layout is not strided");
-    REQUIRE(tensor.dim() <= FTRAIN_TENSOR_MAX_DIMS,
-            "torch bindings met a tensor of rank %ld above %d, of shape %s",
-            tensor.dim(),
-            FTRAIN_TENSOR_MAX_DIMS,
-            tensor.sizes());
-    FTrainTensor result{};
-    result.memory        = tensor.data_ptr();
-    result.num_dims      = static_cast<uint32_t>(tensor.dim());
-    result.data_type     = asFTrainDataType(tensor.scalar_type());
-    result.is_contiguous = tensor.is_contiguous();
-    for (int64_t index = 0; index < tensor.dim(); ++index) {
-        result.dims[index]    = tensor.size(index);
-        result.strides[index] = tensor.stride(index);
-    }
-    return result;
 }
 
 template<typename Handle, typename Args, auto Create, auto Destroy>

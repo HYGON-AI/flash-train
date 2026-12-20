@@ -275,15 +275,6 @@ def sparse_attn_score_recompute_wrapper(
 
     if sm_scale is None:
         sm_scale = softmax_scale
-    if topk_length is not None:
-        if topk_length.shape != topk_idxs.shape[:-1]:
-            raise ValueError(
-                f"sparse_attn_score_recompute_wrapper: topk_length.shape {tuple(topk_length.shape)} must match "
-                f"topk_idxs.shape[:-1] {tuple(topk_idxs.shape[:-1])}"
-            )
-        positions = torch.arange(topk_idxs.shape[-1], device=topk_idxs.device)
-        topk_idxs = topk_idxs.masked_fill(positions >= topk_length.to(device=topk_idxs.device).unsqueeze(-1), -1)
-
     target = _sparse_attn_target(
         q=q,
         k=k,
@@ -291,6 +282,7 @@ def sparse_attn_score_recompute_wrapper(
         topk_idxs=topk_idxs,
         softmax_scale=sm_scale,
         topk_indices_global=topk_indices_global,
+        topk_length=topk_length,
     )
     return {"target": target}
 
@@ -542,40 +534,17 @@ def run_compressor_input_compact_bwd(
     grad_hidden_local: torch.Tensor,
     grad_boundary_hidden: torch.Tensor,
     cu_seqlens: torch.Tensor,
-    n_seq: int,
     global_start: int,
-    l_local: int,
     ratio: int,
     d_comp: int,
-    d_window: int,
-    compact_len: int,
-    row_width: int,
-    total_work: int,
 ):
-    """Write the two supplied gradient buffers using the CuTe launch ABI."""
-    if (
-        n_seq != cu_seqlens.numel() - 1
-        or grad_hidden_compact.shape != (compact_len, row_width)
-        or grad_hidden_local.shape != (l_local, row_width)
-        or grad_boundary_hidden.shape != (d_window, row_width)
-        or total_work != l_local + d_window
-    ):
-        raise ValueError(
-            "run_compressor_input_compact_bwd: inconsistent launch geometry; got "
-            f"n_seq={n_seq} for {cu_seqlens.numel() - 1} sequences, "
-            f"grad_hidden_compact.shape={tuple(grad_hidden_compact.shape)}, "
-            f"grad_hidden_local.shape={tuple(grad_hidden_local.shape)}, "
-            f"grad_boundary_hidden.shape={tuple(grad_boundary_hidden.shape)}, total_work={total_work}; expected "
-            f"({compact_len}, {row_width}), ({l_local}, {row_width}), ({d_window}, {row_width}) and "
-            f"{l_local + d_window}"
-        )
+    """Write the two supplied gradient buffers."""
     _compressor_input_compact_backward(
         grad_hidden_compact,
         cu_seqlens,
-        (grad_hidden_local, grad_boundary_hidden),
+        grad_hidden_local,
+        grad_boundary_hidden,
         global_start,
-        grad_hidden_local.shape[0],
-        grad_boundary_hidden.shape[0],
         ratio,
         d_comp,
     )
@@ -591,41 +560,24 @@ def run_compressor_input_compact_fwd(
     local_cu_seqlens: torch.Tensor,
     local_cu_seqlens_comp: torch.Tensor,
     cu_seqlens_comp: torch.Tensor,
-    n_seq: int,
     global_start: int,
-    l_local: int,
     ratio: int,
     d_comp: int,
-    d_window: int,
-    compact_len: int,
-    row_width: int,
 ):
-    """Compaction launch with the Megatron CuTe argument order and output buffers."""
-    if (
-        hidden_local.shape != (l_local, row_width)
-        or boundary_hidden.shape != (d_window, row_width)
-        or hidden_compact.shape != (compact_len, row_width)
-        or n_seq != cu_seqlens.numel() - 1
-        or ratio <= 0
-        or compact_len % ratio != 0
-    ):
-        raise ValueError(
-            "run_compressor_input_compact_fwd: inconsistent launch geometry; got "
-            f"n_seq={n_seq} for {cu_seqlens.numel() - 1} sequences, "
-            f"hidden_local.shape={tuple(hidden_local.shape)}, boundary_hidden.shape={tuple(boundary_hidden.shape)}, "
-            f"hidden_compact.shape={tuple(hidden_compact.shape)}, ratio={ratio}, compact_len={compact_len}; expected "
-            f"({l_local}, {row_width}), ({d_window}, {row_width}), ({compact_len}, {row_width}), ratio > 0 and "
-            "compact_len divisible by ratio"
-        )
+    """Fill the six supplied output buffers."""
     _compressor_input_compact_forward(
         hidden_local,
         boundary_hidden,
         cu_seqlens,
-        (hidden_compact, comp_ids, position_ids, local_cu_seqlens, local_cu_seqlens_comp, cu_seqlens_comp),
+        hidden_compact,
+        comp_ids,
+        position_ids,
+        local_cu_seqlens,
+        local_cu_seqlens_comp,
+        cu_seqlens_comp,
         global_start,
         ratio,
         d_comp,
-        compact_len // ratio,
     )
 
 
@@ -633,21 +585,13 @@ def run_compressor_rank_row(
     cu_seqlens: torch.Tensor,
     cu_seqlens_comp: torch.Tensor,
     seq_to_rank_row: torch.Tensor,
-    n_seq: int,
     l_local: int,
     cp_size: int,
     ratio: int,
     d_comp: int,
     c_cap: int,
-    seq_major_rows: int,
 ):
     """Build sequence-major to rank-major rows as a separate launch."""
-    if n_seq != cu_seqlens.numel() - 1 or seq_to_rank_row.numel() != seq_major_rows:
-        raise ValueError(
-            f"run_compressor_rank_row: inconsistent launch geometry; got n_seq={n_seq} for "
-            f"{cu_seqlens.numel() - 1} sequences and seq_to_rank_row.numel()={seq_to_rank_row.numel()} for "
-            f"seq_major_rows={seq_major_rows}"
-        )
     _compressor_rank_row(
         cu_seqlens,
         cu_seqlens_comp,
@@ -664,68 +608,46 @@ def run_build_attention_indices(
     cu_seqlens: torch.Tensor,
     cu_seqlens_unpadded: torch.Tensor,
     cu_seqlens_compressed: torch.Tensor,
-    indexer_topk: torch.Tensor,
+    compressed_topk: torch.Tensor,
     seq_to_rank_row: torch.Tensor,
     topk_idxs: torch.Tensor,
     topk_length: torch.Tensor,
     indexer_physical_rows: torch.Tensor,
     q_padding_mask: torch.Tensor,
-    window_indices_out: torch.Tensor,
-    n_seq: int,
     global_start: int,
-    l_local: int,
     d_window: int,
     window_size: int,
     ratio: int,
     compressed_width: int,
-    seq_major_rows: int,
     compressed_rows: int,
     compressed_base: int,
-    total_width: int,
     index_mode: int,
     compressed_is_sequence_major: bool,
     has_unpadded_seqlens: bool,
-    compressed_topk_is_physical: bool,
-    mask_padding_rows: bool,
-    emit_window_indices: bool,
 ):
     """Translate CuTe's mode flags and placeholder tensors into the HIP launch."""
     if index_mode not in (0, 1, 2):
         raise ValueError(f"run_build_attention_indices: index_mode must be 0, 1 or 2; got {index_mode}")
-    if n_seq != cu_seqlens.numel() - 1:
-        raise ValueError(f"run_build_attention_indices: n_seq={n_seq} for {cu_seqlens.numel() - 1} sequences")
     for_indexer_loss = index_mode == 2
-    if has_unpadded_seqlens and q_padding_mask.dtype not in (torch.uint8, torch.bool):
-        raise ValueError(
-            f"run_build_attention_indices: q_padding_mask.dtype must be uint8 or bool; got {q_padding_mask.dtype}"
-        )
+    compressed_keys = ratio > 1 and compressed_width > 0
     _build_attention_indices(
         cu_seqlens,
+        cu_seqlens_unpadded if has_unpadded_seqlens else None,
+        cu_seqlens_compressed if compressed_keys else None,
+        None if index_mode == 1 else compressed_topk,
+        None if compressed_is_sequence_major or not compressed_keys else seq_to_rank_row,
+        topk_idxs,
+        None if for_indexer_loss else topk_length,
+        indexer_physical_rows if for_indexer_loss else None,
+        q_padding_mask if has_unpadded_seqlens else None,
         global_start,
-        l_local,
         d_window,
         window_size,
         ratio,
         compressed_width,
-        None if index_mode == 1 else indexer_topk,
-        cu_seqlens_compressed,
-        None if compressed_is_sequence_major else seq_to_rank_row,
-        for_indexer_loss,
-        compressed_base,
         compressed_rows,
+        compressed_base,
         compressed_is_sequence_major,
-        cu_seqlens_unpadded if has_unpadded_seqlens else None,
-        compressed_topk_is_physical,
-        mask_padding_rows,
-        window_indices_out if emit_window_indices else None,
-        (
-            topk_idxs,
-            None if for_indexer_loss else topk_length,
-            indexer_physical_rows if for_indexer_loss else None,
-            q_padding_mask.view(torch.bool) if has_unpadded_seqlens else None,
-        ),
-        total_width,
-        seq_major_rows,
     )
 
 

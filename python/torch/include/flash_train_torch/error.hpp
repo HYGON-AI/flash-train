@@ -44,7 +44,7 @@ namespace error {
 // Overflow truncates.
 class Buffer final {
   public:
-    static constexpr std::size_t kCapacity = 4096;
+    static constexpr std::size_t kCapacity = 1024;
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 2, 3)))
 #endif

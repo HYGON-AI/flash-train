@@ -529,19 +529,14 @@ typedef struct {
     const FTrainTensor* topk_length;
     const FTrainTensor* physical_rows;
     const FTrainTensor* padding_mask;
-    const FTrainTensor* window_indices;
     int64_t global_start;
     int64_t window_halo;
     int64_t window_size;
     int64_t ratio;
     int64_t compressed_width;
-    int64_t sequence_major_rows;
     int64_t compressed_rows;
     int64_t compressed_base;
-    bool for_indexer_loss;
     bool compressed_is_sequence_major;
-    bool compressed_topk_is_physical;
-    bool mask_padding_rows;
 } FTrainDSAThdAttentionIndicesArgs;
 
 FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanCreate(FTrainDSAThdAttentionIndicesPlan* plan,
@@ -1928,9 +1923,6 @@ void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at:
         indexer_physical_rows ? std::optional(asFTrainTensor(*indexer_physical_rows)) : std::nullopt;
     const std::optional<FTrainTensor> padding_mask =
         q_padding_mask ? std::optional(asFTrainTensor(*q_padding_mask)) : std::nullopt;
-    const bool for_indexer_loss  = indexer_physical_rows.has_value();
-    const int64_t seq_major_rows = compressed_is_sequence_major ? static_cast<int64_t>(compressed_rows)
-                                                                : (seq_to_rank_row ? seq_to_rank_row->numel() : 0);
 
     const FTrainDSAThdAttentionIndicesArgs args{asFTrainTensor(cu_seqlens),
                                                 cu_unpadded ? &*cu_unpadded : nullptr,
@@ -1941,19 +1933,14 @@ void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at:
                                                 lengths ? &*lengths : nullptr,
                                                 physical_rows ? &*physical_rows : nullptr,
                                                 padding_mask ? &*padding_mask : nullptr,
-                                                nullptr,  // window_indices
                                                 global_start,
                                                 d_window,
                                                 window_size,
                                                 ratio,
                                                 compressed_width,
-                                                seq_major_rows,
                                                 compressed_rows,
                                                 compressed_base,
-                                                for_indexer_loss,
-                                                compressed_is_sequence_major,
-                                                false,   // compressed_topk_is_physical
-                                                false};  // mask_padding_rows
+                                                compressed_is_sequence_major};
 
     ThdAttentionIndicesPlan plan(args);
 

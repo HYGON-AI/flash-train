@@ -56,6 +56,47 @@ class DeviceGuard final {
     int current_  = 0;
 };
 
+template<typename Handle, typename Args, auto Create, auto Destroy>
+class Plan final {
+  public:
+    explicit Plan(const Args& args) { FTRAIN_TORCH_CHECK_API(Create, &handle_, &args); }
+    Plan(const Plan&)            = delete;
+    Plan& operator=(const Plan&) = delete;
+    ~Plan() { static_cast<void>(Destroy(handle_)); }
+
+    Handle get() const { return handle_; }
+
+  private:
+    Handle handle_ = nullptr;
+};
+
+inline at::Tensor emptyOnCurrentDevice(at::IntArrayRef shape, at::ScalarType dtype) {
+    return at::detail::empty_generic(shape,
+                                     at::detail::getCUDAHooks().getCUDADeviceAllocator(),
+                                     c10::DispatchKeySet(c10::DispatchKey::CUDA),
+                                     dtype,
+                                     std::nullopt);
+}
+
+inline FTrainDataType asFTrainDataType(at::ScalarType type) {
+    switch (type) {
+        case at::kBFloat16: return FTRAIN_DATA_TYPE_BF16;
+        case at::kHalf: return FTRAIN_DATA_TYPE_FP16;
+        case at::kFloat: return FTRAIN_DATA_TYPE_FP32;
+        case at::kDouble: return FTRAIN_DATA_TYPE_FP64;
+        case at::kChar: return FTRAIN_DATA_TYPE_INT8;
+        case at::kShort: return FTRAIN_DATA_TYPE_INT16;
+        case at::kInt: return FTRAIN_DATA_TYPE_INT32;
+        case at::kLong: return FTRAIN_DATA_TYPE_INT64;
+        case at::kBool: return FTRAIN_DATA_TYPE_UINT8;
+        case at::kByte: return FTRAIN_DATA_TYPE_UINT8;
+        case at::kUInt16: return FTRAIN_DATA_TYPE_UINT16;
+        case at::kUInt32: return FTRAIN_DATA_TYPE_UINT32;
+        case at::kUInt64: return FTRAIN_DATA_TYPE_UINT64;
+        default: FTRAIN_TORCH_RUNTIME_ERROR("torch bindings met a dtype they cannot describe");
+    }
+}
+
 namespace error {
 
 inline void toErrorText(Buffer& out, const at::ScalarType& type) {
@@ -82,47 +123,6 @@ inline void toErrorText(Buffer& out, const at::IntArrayRef& shape) {
 }
 
 }  // namespace error
-
-inline at::Tensor emptyOnCurrentDevice(at::IntArrayRef shape, at::ScalarType dtype) {
-    return at::detail::empty_generic(shape,
-                                     at::detail::getCUDAHooks().getCUDADeviceAllocator(),
-                                     c10::DispatchKeySet(c10::DispatchKey::CUDA),
-                                     dtype,
-                                     std::nullopt);
-}
-
-inline FTrainDataType asFTrainDataType(at::ScalarType type) {
-    switch (type) {
-        case at::kBFloat16: return FTRAIN_NUMERIC_TYPE_BF16;
-        case at::kHalf: return FTRAIN_NUMERIC_TYPE_FP16;
-        case at::kFloat: return FTRAIN_NUMERIC_TYPE_FP32;
-        case at::kDouble: return FTRAIN_NUMERIC_TYPE_FP64;
-        case at::kChar: return FTRAIN_NUMERIC_TYPE_INT8;
-        case at::kShort: return FTRAIN_NUMERIC_TYPE_INT16;
-        case at::kInt: return FTRAIN_NUMERIC_TYPE_INT32;
-        case at::kLong: return FTRAIN_NUMERIC_TYPE_INT64;
-        case at::kBool: return FTRAIN_NUMERIC_TYPE_UINT8;
-        case at::kByte: return FTRAIN_NUMERIC_TYPE_UINT8;
-        case at::kUInt16: return FTRAIN_NUMERIC_TYPE_UINT16;
-        case at::kUInt32: return FTRAIN_NUMERIC_TYPE_UINT32;
-        case at::kUInt64: return FTRAIN_NUMERIC_TYPE_UINT64;
-        default: FTRAIN_TORCH_RUNTIME_ERROR("torch bindings met a dtype they cannot describe");
-    }
-}
-
-template<typename Handle, typename Args, auto Create, auto Destroy>
-class Plan final {
-  public:
-    explicit Plan(const Args& args) { FTRAIN_TORCH_CHECK_API(Create, &handle_, &args); }
-    Plan(const Plan&)            = delete;
-    Plan& operator=(const Plan&) = delete;
-    ~Plan() { static_cast<void>(Destroy(handle_)); }
-
-    Handle get() const { return handle_; }
-
-  private:
-    Handle handle_ = nullptr;
-};
 
 }  // namespace ftrain_torch
 

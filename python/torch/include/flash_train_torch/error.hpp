@@ -16,13 +16,13 @@
 
 #include <flash_train/flash_train.h>
 
-#define FTRAIN_TORCH_REQUIRE(condition, ...)                                       \
-    do {                                                                           \
-        if (!(condition)) { ::ftrain_torch::error::throwValueError(__VA_ARGS__); } \
+#define FTRAIN_TORCH_REQUIRE(condition, ...)                                               \
+    do {                                                                                   \
+        if (!(condition)) { ::ftrain_torch::error::detail::throwValueError(__VA_ARGS__); } \
     } while (false)
 
 #define FTRAIN_TORCH_RUNTIME_ERROR(...) \
-    do { ::ftrain_torch::error::throwRuntimeError(__VA_ARGS__); } while (false)
+    do { ::ftrain_torch::error::detail::throwRuntimeError(__VA_ARGS__); } while (false)
 
 #define FTRAIN_TORCH_CHECK_API(callee, ...)                                                                  \
     do {                                                                                                     \
@@ -49,6 +49,7 @@ class Buffer final {
     __attribute__((format(printf, 2, 3)))
 #endif
     void appendFormat(const char* pattern, ...) noexcept;
+    void clear() noexcept { size_ = 0; }
     void appendStr(std::string_view text) noexcept;
     const char* data() const noexcept { return data_.data(); }
     std::size_t size() const noexcept { return size_; }
@@ -76,10 +77,10 @@ template<typename T>
 NoText toErrorText(Buffer&, const T&);
 
 template<typename T, typename = void>
-struct HasToText : std::false_type {};
+struct HasToErrorText : std::false_type {};
 
 template<typename T>
-struct HasToText<
+struct HasToErrorText<
     T, std::enable_if_t<std::is_same_v<decltype(toErrorText(std::declval<Buffer&>(), std::declval<const T&>())), void>>>
     : std::true_type {};
 
@@ -87,7 +88,7 @@ struct HasToText<
 // arena.
 template<typename Type>
 auto parseArg(Buffer& rendered, const Type& value) {
-    if constexpr (HasToText<Type>::value) {
+    if constexpr (HasToErrorText<Type>::value) {
         const std::size_t begin = rendered.size();
         if (begin == Buffer::kCapacity) { return ""; }
         toErrorText(rendered, value);
@@ -107,18 +108,16 @@ auto parseArg(Buffer& rendered, const Type& value) {
 // marker "...[truncated]" follows.
 void toMessage(Buffer& out, const Buffer& text) noexcept;
 
-}  // namespace detail
-
 template<typename... Arguments>
 [[noreturn]] void throwValueError(const char* pattern, const Arguments&... arguments) {
     if constexpr (sizeof...(Arguments) == 0) {
         throw py::value_error(std::string(pattern));
     } else {
-        Buffer rendered;
         Buffer text;
-        text.appendFormat(pattern, detail::parseArg(rendered, arguments)...);
         Buffer message;
-        detail::toMessage(message, text);
+        text.appendFormat(pattern, parseArg(message, arguments)...);
+        message.clear();
+        toMessage(message, text);
         throw py::value_error(message.data());
     }
 }
@@ -128,14 +127,16 @@ template<typename... Arguments>
     if constexpr (sizeof...(Arguments) == 0) {
         throw std::runtime_error(pattern);
     } else {
-        Buffer rendered;
         Buffer text;
-        text.appendFormat(pattern, detail::parseArg(rendered, arguments)...);
         Buffer message;
-        detail::toMessage(message, text);
+        text.appendFormat(pattern, parseArg(message, arguments)...);
+        message.clear();
+        toMessage(message, text);
         throw std::runtime_error(message.data());
     }
 }
+
+}  // namespace detail
 
 }  // namespace error
 

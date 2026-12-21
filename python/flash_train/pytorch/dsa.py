@@ -37,6 +37,10 @@ def _check_thd(function, **metadata):
         raise ValueError(f"{function}: THD mode requires {', '.join(metadata)}; missing {', '.join(missing)}")
 
 
+def _contiguous_inputs(*tensors):
+    return tuple(tensor.contiguous() if tensor is not None else None for tensor in tensors)
+
+
 def sparse_attn_forward(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -49,6 +53,7 @@ def sparse_attn_forward(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(out (T,H,d_v), lse (T,H) f32)``."""
 
+    q, kv, attn_sink, topk_idxs, topk_length = _contiguous_inputs(q, kv, attn_sink, topk_idxs, topk_length)
     out, lse = _sparse_attn_fwd(
         q=q,
         kv=kv,
@@ -83,6 +88,7 @@ def sparse_attn_fwd_indexer(
         raise ValueError(f"sparse_attn_fwd_indexer: indexer_topk must be non-negative; got {indexer_topk}")
     if indexer_topk == 0:
         raise ValueError("Call sparse_attn_forward instead of sparse_attn_fwd_indexer when indexer_topk == 0")
+    q, kv, attn_sink, topk_idxs, topk_length = _contiguous_inputs(q, kv, attn_sink, topk_idxs, topk_length)
     out, max_logits, lse, lse_indexer = _sparse_attn_fwd_indexer(
         q=q,
         kv=kv,
@@ -110,6 +116,9 @@ def sparse_attention_backward_wrapper(
 ) -> dict:
     """Sparse attention backward; returns ``{'dq', 'dkv', 'd_sink'}``."""
 
+    q, kv, out, dout, lse, attn_sink, topk_idxs, topk_length = _contiguous_inputs(
+        q, kv, out, dout, lse, attn_sink, topk_idxs, topk_length
+    )
     dq, dkv, dsink = _sparse_attn_bwd(
         q=q,
         kv=kv,
@@ -151,7 +160,6 @@ def indexer_forward_wrapper(
     if max_seqlen_k is not None and max_seqlen_kv is None:
         max_seqlen_kv = max_seqlen_k
     is_thd = cu_seqlens_q is not None or cu_seqlens_kv is not None
-
     if is_thd:
         _check_thd(
             "indexer_forward_wrapper",
@@ -159,6 +167,11 @@ def indexer_forward_wrapper(
             cu_seqlens_kv=cu_seqlens_kv,
             max_seqlen_kv=max_seqlen_kv,
         )
+
+    q, k, w, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets = _contiguous_inputs(
+        q, k, w, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets
+    )
+    if is_thd:
         scores = _indexer_fwd_thd(
             q=q,
             k=k,
@@ -205,7 +218,6 @@ def dense_indexer_score_recompute_wrapper(
     if max_seqlen_k is not None and max_seqlen_kv is None:
         max_seqlen_kv = max_seqlen_k
     is_thd = cu_seqlens_q is not None or cu_seqlens_kv is not None
-
     if is_thd:
         _check_thd(
             "dense_indexer_score_recompute_wrapper",
@@ -213,6 +225,11 @@ def dense_indexer_score_recompute_wrapper(
             cu_seqlens_kv=cu_seqlens_kv,
             max_seqlen_kv=max_seqlen_kv,
         )
+
+    q, k, w, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets = _contiguous_inputs(
+        q, k, w, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets
+    )
+    if is_thd:
         out, denom = _dense_indexer_score_thd(
             q=q,
             k=k,
@@ -248,6 +265,7 @@ def sparse_indexer_score_recompute_wrapper(
 
     if softmax_scale is None:
         softmax_scale = sm_scale
+    q, k, w, topk_idxs = _contiguous_inputs(q, k, w, topk_idxs)
     predict = _sparse_indexer_predict(
         q=q,
         k=k,
@@ -275,6 +293,7 @@ def sparse_attn_score_recompute_wrapper(
 
     if sm_scale is None:
         sm_scale = softmax_scale
+    q, k, lse, topk_idxs, topk_length = _contiguous_inputs(q, k, lse, topk_idxs, topk_length)
     target = _sparse_attn_target(
         q=q,
         k=k,
@@ -310,7 +329,6 @@ def dense_attn_score_recompute_wrapper(
     if max_seqlen_k is not None and max_seqlen_kv is None:
         max_seqlen_kv = max_seqlen_k
     is_thd = cu_seqlens_q is not None or cu_seqlens_kv is not None
-
     if is_thd:
         _check_thd(
             "dense_attn_score_recompute_wrapper",
@@ -318,6 +336,11 @@ def dense_attn_score_recompute_wrapper(
             cu_seqlens_kv=cu_seqlens_kv,
             max_seqlen_kv=max_seqlen_kv,
         )
+
+    q, k, lse, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets = _contiguous_inputs(
+        q, k, lse, cu_seqlens_q, cu_seqlens_kv, q_causal_offsets
+    )
+    if is_thd:
         out, denom = _dense_attn_score_thd(
             q=q,
             k=k,
@@ -350,6 +373,7 @@ def indexer_top_k_wrapper(
     ``values`` is ``None`` when ``return_val`` is False, matching the
     official wrapper convention.
     """
+    input_values, seq_lens = _contiguous_inputs(input_values, seq_lens)
     indices, values = _indexer_topk(
         input_values=input_values,
         seq_lens=seq_lens,
@@ -362,7 +386,7 @@ def indexer_top_k_wrapper(
 
 def compactify_wrapper(indices: torch.Tensor) -> dict:
     """Pack the valid selections; returns ``{'indices', 'topk_length'}``."""
-    output, topk_length = _compactify(indices=indices)
+    output, topk_length = _compactify(indices=indices.contiguous())
     return {"indices": output, "topk_length": topk_length}
 
 
@@ -391,6 +415,9 @@ def indexer_backward_wrapper(
     writes the selection gradient through it).
     """
 
+    index_q, weights, index_k, index_score, topk_indices, grad_loss = _contiguous_inputs(
+        index_q, weights, index_k, index_score, topk_indices, grad_loss
+    )
     _, dq, dw, dk = _indexer_bwd_sparse(
         index_q=index_q,
         weights=weights,
@@ -439,9 +466,14 @@ def dense_indexer_backward_wrapper(
     if cu_seqlens_k is None:
         cu_seqlens_k = cu_seqlens_kv
     is_thd = cu_seqlens_q is not None or cu_seqlens_k is not None
-
     if is_thd:
         _check_thd("dense_indexer_backward_wrapper", cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k)
+
+    index_q, weights, index_k, attn_score, attn_l1norm, index_lse, grad_loss = _contiguous_inputs(
+        index_q, weights, index_k, attn_score, attn_l1norm, index_lse, grad_loss
+    )
+    cu_seqlens_q, cu_seqlens_k, q_causal_offsets = _contiguous_inputs(cu_seqlens_q, cu_seqlens_k, q_causal_offsets)
+    if is_thd:
         _, dq, dw, dk = _indexer_bwd_dense_thd(
             index_q=index_q,
             weights=weights,
@@ -489,6 +521,7 @@ def csa_compressor_forward_wrapper(
     total_comp: int,
 ) -> dict:
     """Fused gated-pooling forward; returns ``{'out'}``."""
+    kv, score, ape, cu_seqlens, cu_seqlens_comp = _contiguous_inputs(kv, score, ape, cu_seqlens, cu_seqlens_comp)
     out = _csa_compressor_fwd(
         kv=kv,
         score=score,
@@ -515,6 +548,9 @@ def csa_compressor_backward_wrapper(
     coff: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused gated-pooling backward; returns ``(gkv, gs, gape)``."""
+    kv, score, ape, cu_seqlens, cu_seqlens_comp, grad_out = _contiguous_inputs(
+        kv, score, ape, cu_seqlens, cu_seqlens_comp, grad_out
+    )
     gkv, gs, gape = _csa_compressor_bwd(
         kv=kv,
         score=score,
@@ -539,6 +575,7 @@ def run_compressor_input_compact_bwd(
     d_comp: int,
 ):
     """Write the two supplied gradient buffers."""
+    grad_hidden_compact, cu_seqlens = _contiguous_inputs(grad_hidden_compact, cu_seqlens)
     _compressor_input_compact_backward(
         grad_hidden_compact,
         cu_seqlens,
@@ -565,6 +602,7 @@ def run_compressor_input_compact_fwd(
     d_comp: int,
 ):
     """Fill the six supplied output buffers."""
+    hidden_local, boundary_hidden, cu_seqlens = _contiguous_inputs(hidden_local, boundary_hidden, cu_seqlens)
     _compressor_input_compact_forward(
         hidden_local,
         boundary_hidden,
@@ -592,6 +630,7 @@ def run_compressor_rank_row(
     c_cap: int,
 ):
     """Build sequence-major to rank-major rows as a separate launch."""
+    cu_seqlens, cu_seqlens_comp = _contiguous_inputs(cu_seqlens, cu_seqlens_comp)
     _compressor_rank_row(
         cu_seqlens,
         cu_seqlens_comp,
@@ -630,6 +669,9 @@ def run_build_attention_indices(
         raise ValueError(f"run_build_attention_indices: index_mode must be 0, 1 or 2; got {index_mode}")
     for_indexer_loss = index_mode == 2
     compressed_keys = ratio > 1 and compressed_width > 0
+    cu_seqlens, cu_seqlens_unpadded, cu_seqlens_compressed, compressed_topk, seq_to_rank_row = _contiguous_inputs(
+        cu_seqlens, cu_seqlens_unpadded, cu_seqlens_compressed, compressed_topk, seq_to_rank_row
+    )
     _build_attention_indices(
         cu_seqlens,
         cu_seqlens_unpadded if has_unpadded_seqlens else None,

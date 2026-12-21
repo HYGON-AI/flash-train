@@ -13,7 +13,7 @@
 #include <c10/hip/HIPStream.h>
 #include <torch/extension.h>
 
-#include <flash_train/flash_train.h>
+#include <flash_train/common.h>
 
 #include "flash_train_torch/flash_train_torch.hpp"
 
@@ -44,7 +44,7 @@ FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanGetPrimName(FTrainDSAIndexerFwdPl
 FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanGetPrimWs(FTrainDSAIndexerFwdPlan plan, uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerFwdPlanExecutePrim(FTrainDSAIndexerFwdPlan plan, uint32_t index,
                                                            void* workspace, uint64_t workspace_bytes,
-                                                           FTrainStream stream);
+                                                           hipStream_t stream);
 
 typedef struct FTrainDSAIndexerFwdThdPlanStruct* FTrainDSAIndexerFwdThdPlan;
 
@@ -71,7 +71,7 @@ FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanGetPrimWs(FTrainDSAIndexerFwdT
                                                             uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerFwdThdPlanExecutePrim(FTrainDSAIndexerFwdThdPlan plan, uint32_t index,
                                                               void* workspace, uint64_t workspace_bytes,
-                                                              FTrainStream stream);
+                                                              hipStream_t stream);
 
 typedef struct FTrainDSADenseIndexerScorePlanStruct* FTrainDSADenseIndexerScorePlan;
 
@@ -96,7 +96,7 @@ FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanGetPrimWs(FTrainDSADenseIn
                                                                 uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSADenseIndexerScorePlanExecutePrim(FTrainDSADenseIndexerScorePlan plan, uint32_t index,
                                                                   void* workspace, uint64_t workspace_bytes,
-                                                                  FTrainStream stream);
+                                                                  hipStream_t stream);
 
 typedef struct FTrainDSADenseIndexerScoreThdPlanStruct* FTrainDSADenseIndexerScoreThdPlan;
 
@@ -125,7 +125,7 @@ FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanGetPrimWs(FTrainDSADens
                                                                    uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSADenseIndexerScoreThdPlanExecutePrim(FTrainDSADenseIndexerScoreThdPlan plan,
                                                                      uint32_t index, void* workspace,
-                                                                     uint64_t workspace_bytes, FTrainStream stream);
+                                                                     uint64_t workspace_bytes, hipStream_t stream);
 
 typedef struct FTrainDSADenseAttnScorePlanStruct* FTrainDSADenseAttnScorePlan;
 
@@ -149,7 +149,7 @@ FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanGetPrimWs(FTrainDSADenseAttnS
                                                              uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSADenseAttnScorePlanExecutePrim(FTrainDSADenseAttnScorePlan plan, uint32_t index,
                                                                void* workspace, uint64_t workspace_bytes,
-                                                               FTrainStream stream);
+                                                               hipStream_t stream);
 
 typedef struct FTrainDSADenseAttnScoreThdPlanStruct* FTrainDSADenseAttnScoreThdPlan;
 
@@ -178,7 +178,7 @@ FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanGetPrimWs(FTrainDSADenseAt
                                                                 uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanExecutePrim(FTrainDSADenseAttnScoreThdPlan plan, uint32_t index,
                                                                   void* workspace, uint64_t workspace_bytes,
-                                                                  FTrainStream stream);
+                                                                  hipStream_t stream);
 
 typedef struct FTrainDSASparseIndexerPredictPlanStruct* FTrainDSASparseIndexerPredictPlan;
 
@@ -203,7 +203,7 @@ FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanGetPrimWs(FTrainDSASpar
                                                                    uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanExecutePrim(FTrainDSASparseIndexerPredictPlan plan,
                                                                      uint32_t index, void* workspace,
-                                                                     uint64_t workspace_bytes, FTrainStream stream);
+                                                                     uint64_t workspace_bytes, hipStream_t stream);
 
 typedef struct FTrainDSASparseAttnTargetPlanStruct* FTrainDSASparseAttnTargetPlan;
 
@@ -228,7 +228,7 @@ FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanGetPrimWs(FTrainDSASparseAt
                                                                uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnTargetPlanExecutePrim(FTrainDSASparseAttnTargetPlan plan, uint32_t index,
                                                                  void* workspace, uint64_t workspace_bytes,
-                                                                 FTrainStream stream);
+                                                                 hipStream_t stream);
 
 typedef struct FTrainDSASparseAttnFwdPlanStruct* FTrainDSASparseAttnFwdPlan;
 
@@ -253,7 +253,7 @@ FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanGetPrimWs(FTrainDSASparseAttnF
                                                             uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdPlanExecutePrim(FTrainDSASparseAttnFwdPlan plan, uint32_t index,
                                                               void* workspace, uint64_t workspace_bytes,
-                                                              FTrainStream stream);
+                                                              hipStream_t stream);
 
 typedef struct FTrainDSASparseAttnFwdIndexerPlanStruct* FTrainDSASparseAttnFwdIndexerPlan;
 
@@ -282,7 +282,7 @@ FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanGetPrimWs(FTrainDSASpar
                                                                    uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnFwdIndexerPlanExecutePrim(FTrainDSASparseAttnFwdIndexerPlan plan,
                                                                      uint32_t index, void* workspace,
-                                                                     uint64_t workspace_bytes, FTrainStream stream);
+                                                                     uint64_t workspace_bytes, hipStream_t stream);
 
 typedef struct FTrainDSASparseAttnBwdPlanStruct* FTrainDSASparseAttnBwdPlan;
 
@@ -311,7 +311,7 @@ FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanGetPrimWs(FTrainDSASparseAttnB
                                                             uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSASparseAttnBwdPlanExecutePrim(FTrainDSASparseAttnBwdPlan plan, uint32_t index,
                                                               void* workspace, uint64_t workspace_bytes,
-                                                              FTrainStream stream);
+                                                              hipStream_t stream);
 
 typedef struct FTrainDSAIndexerBwdSparsePlanStruct* FTrainDSAIndexerBwdSparsePlan;
 
@@ -342,7 +342,7 @@ FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanGetPrimWs(FTrainDSAIndexerB
                                                                uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdSparsePlanExecutePrim(FTrainDSAIndexerBwdSparsePlan plan, uint32_t index,
                                                                  void* workspace, uint64_t workspace_bytes,
-                                                                 FTrainStream stream);
+                                                                 hipStream_t stream);
 
 typedef struct FTrainDSAIndexerBwdDensePlanStruct* FTrainDSAIndexerBwdDensePlan;
 
@@ -374,7 +374,7 @@ FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanGetPrimWs(FTrainDSAIndexerBw
                                                               uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDensePlanExecutePrim(FTrainDSAIndexerBwdDensePlan plan, uint32_t index,
                                                                 void* workspace, uint64_t workspace_bytes,
-                                                                FTrainStream stream);
+                                                                hipStream_t stream);
 
 typedef struct FTrainDSAIndexerBwdDenseThdPlanStruct* FTrainDSAIndexerBwdDenseThdPlan;
 
@@ -410,7 +410,7 @@ FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanGetPrimWs(FTrainDSAIndexe
                                                                  uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerBwdDenseThdPlanExecutePrim(FTrainDSAIndexerBwdDenseThdPlan plan, uint32_t index,
                                                                    void* workspace, uint64_t workspace_bytes,
-                                                                   FTrainStream stream);
+                                                                   hipStream_t stream);
 
 typedef struct FTrainDSAIndexerTopKPlanStruct* FTrainDSAIndexerTopKPlan;
 
@@ -434,7 +434,7 @@ FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanGetPrimWs(FTrainDSAIndexerTopKPl
                                                           uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAIndexerTopKPlanExecutePrim(FTrainDSAIndexerTopKPlan plan, uint32_t index,
                                                             void* workspace, uint64_t workspace_bytes,
-                                                            FTrainStream stream);
+                                                            hipStream_t stream);
 
 typedef struct FTrainDSAThdCompressorCompactFwdPlanStruct* FTrainDSAThdCompressorCompactFwdPlan;
 
@@ -464,7 +464,7 @@ FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanGetPrimWs(FTrainDSAT
                                                                       uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactFwdPlanExecutePrim(FTrainDSAThdCompressorCompactFwdPlan plan,
                                                                         uint32_t index, void* workspace,
-                                                                        uint64_t workspace_bytes, FTrainStream stream);
+                                                                        uint64_t workspace_bytes, hipStream_t stream);
 
 typedef struct FTrainDSAThdCompressorCompactBwdPlanStruct* FTrainDSAThdCompressorCompactBwdPlan;
 
@@ -489,7 +489,7 @@ FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanGetPrimWs(FTrainDSAT
                                                                       uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorCompactBwdPlanExecutePrim(FTrainDSAThdCompressorCompactBwdPlan plan,
                                                                         uint32_t index, void* workspace,
-                                                                        uint64_t workspace_bytes, FTrainStream stream);
+                                                                        uint64_t workspace_bytes, hipStream_t stream);
 
 typedef struct FTrainDSAThdCompressorRankRowPlanStruct* FTrainDSAThdCompressorRankRowPlan;
 
@@ -515,7 +515,7 @@ FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanGetPrimWs(FTrainDSAThdC
                                                                    uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAThdCompressorRankRowPlanExecutePrim(FTrainDSAThdCompressorRankRowPlan plan,
                                                                      uint32_t index, void* workspace,
-                                                                     uint64_t workspace_bytes, FTrainStream stream);
+                                                                     uint64_t workspace_bytes, hipStream_t stream);
 
 typedef struct FTrainDSAThdAttentionIndicesPlanStruct* FTrainDSAThdAttentionIndicesPlan;
 
@@ -550,7 +550,7 @@ FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanGetPrimWs(FTrainDSAThdAt
                                                                   uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSAThdAttentionIndicesPlanExecutePrim(FTrainDSAThdAttentionIndicesPlan plan,
                                                                     uint32_t index, void* workspace,
-                                                                    uint64_t workspace_bytes, FTrainStream stream);
+                                                                    uint64_t workspace_bytes, hipStream_t stream);
 
 typedef struct FTrainDSACompactifyPlanStruct* FTrainDSACompactifyPlan;
 
@@ -569,7 +569,7 @@ FTRAIN_API FTrainStatus ftrainDSACompactifyPlanGetPrimName(FTrainDSACompactifyPl
 FTRAIN_API FTrainStatus ftrainDSACompactifyPlanGetPrimWs(FTrainDSACompactifyPlan plan, uint32_t index, uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSACompactifyPlanExecutePrim(FTrainDSACompactifyPlan plan, uint32_t index,
                                                            void* workspace, uint64_t workspace_bytes,
-                                                           FTrainStream stream);
+                                                           hipStream_t stream);
 
 typedef struct FTrainDSACSACompressorFwdPlanStruct* FTrainDSACSACompressorFwdPlan;
 
@@ -596,7 +596,7 @@ FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanGetPrimWs(FTrainDSACSACompr
                                                                uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSACSACompressorFwdPlanExecutePrim(FTrainDSACSACompressorFwdPlan plan, uint32_t index,
                                                                  void* workspace, uint64_t workspace_bytes,
-                                                                 FTrainStream stream);
+                                                                 hipStream_t stream);
 
 typedef struct FTrainDSACSACompressorBwdPlanStruct* FTrainDSACSACompressorBwdPlan;
 
@@ -625,7 +625,7 @@ FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanGetPrimWs(FTrainDSACSACompr
                                                                uint64_t* bytes);
 FTRAIN_API FTrainStatus ftrainDSACSACompressorBwdPlanExecutePrim(FTrainDSACSACompressorBwdPlan plan, uint32_t index,
                                                                  void* workspace, uint64_t workspace_bytes,
-                                                                 FTrainStream stream);
+                                                                 hipStream_t stream);
 
 }  // extern "C"
 
@@ -745,7 +745,7 @@ at::Tensor indexerFwd(const at::Tensor& q, const at::Tensor& k, const at::Tensor
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return scores;
 }
 
@@ -803,7 +803,7 @@ at::Tensor indexerFwdThd(const at::Tensor& q, const at::Tensor& k, const at::Ten
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return scores;
 }
 
@@ -849,7 +849,7 @@ std::vector<at::Tensor> denseIndexerScore(const at::Tensor& q, const at::Tensor&
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -913,7 +913,7 @@ std::vector<at::Tensor> denseIndexerScoreThd(const at::Tensor& q, const at::Tens
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -959,7 +959,7 @@ std::vector<at::Tensor> denseAttnScore(const at::Tensor& q, const at::Tensor& k,
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -1023,7 +1023,7 @@ std::vector<at::Tensor> denseAttnScoreThd(const at::Tensor& q, const at::Tensor&
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {out, denom};
 }
 
@@ -1087,7 +1087,7 @@ std::vector<at::Tensor> indexerBwdDense(const at::Tensor& index_q, const at::Ten
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {index_score, dq, dw, dk};
 }
 
@@ -1165,7 +1165,7 @@ std::vector<at::Tensor> indexerBwdDenseThd(const at::Tensor& index_q, const at::
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {index_score, dq, dw, dk};
 }
 
@@ -1227,7 +1227,7 @@ std::vector<at::Tensor> indexerBwdSparse(const at::Tensor& index_q, const at::Te
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {attn_score, dq, dw, dk};
 }
 
@@ -1274,7 +1274,7 @@ std::vector<at::Tensor> indexerTopK(const at::Tensor& input_values, const at::Te
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {indices, values};
 }
 
@@ -1311,7 +1311,7 @@ std::vector<at::Tensor> compactify(const at::Tensor& indices) {
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {output, topk_length};
 }
 
@@ -1357,7 +1357,7 @@ at::Tensor sparseIndexerPredict(const at::Tensor& q, const at::Tensor& k, const 
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return predict;
 }
 
@@ -1411,7 +1411,7 @@ at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return target;
 }
 
@@ -1466,7 +1466,7 @@ std::vector<at::Tensor> sparseAttnFwd(const at::Tensor& q, const at::Tensor& kv,
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {out, lse};
 }
 
@@ -1528,7 +1528,7 @@ std::vector<at::Tensor> sparseAttnFwdIndexer(const at::Tensor& q, const at::Tens
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {out, max_logits, lse, lse_indexer};
 }
 
@@ -1591,7 +1591,7 @@ std::vector<at::Tensor> sparseAttnBwd(const at::Tensor& q, const at::Tensor& kv,
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {dq, dkv, dsink};
 }
 
@@ -1643,7 +1643,7 @@ at::Tensor csaCompressorFwd(const at::Tensor& kv, const at::Tensor& score, const
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return compressed;
 }
 
@@ -1702,7 +1702,7 @@ std::vector<at::Tensor> csaCompressorBwd(const at::Tensor& kv, const at::Tensor&
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
     return {grad_kv, grad_score, grad_ape};
 }
 
@@ -1768,7 +1768,7 @@ void compressorInputCompactForward(const at::Tensor& hidden_local, const at::Ten
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 void compressorInputCompactBackward(const at::Tensor& grad_hidden_compact, const at::Tensor& cu_seqlens,
@@ -1816,7 +1816,7 @@ void compressorInputCompactBackward(const at::Tensor& grad_hidden_compact, const
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 void compressorRankRow(const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlens_comp,
@@ -1862,7 +1862,7 @@ void compressorRankRow(const at::Tensor& cu_seqlens, const at::Tensor& cu_seqlen
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at::Tensor>& cu_seqlens_unpadded,
@@ -1963,7 +1963,7 @@ void buildAttentionIndices(const at::Tensor& cu_seqlens, const std::optional<at:
                            index,
                            workspace_ptr,
                            ws_bytes,
-                           reinterpret_cast<FTrainStream>(c10::cuda::CUDAStream(stream).stream()));
+                           reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
 }
 
 }  // namespace

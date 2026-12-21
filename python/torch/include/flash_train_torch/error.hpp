@@ -14,7 +14,7 @@
 
 #include <pybind11/pybind11.h>
 
-#include <flash_train/flash_train.h>
+#include <flash_train/common.h>
 
 #define FTRAIN_TORCH_REQUIRE(condition, ...)                                               \
     do {                                                                                   \

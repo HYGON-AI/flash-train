@@ -15,25 +15,9 @@
 #include <c10/hip/HIPStream.h>
 #include <torch/extension.h>
 
-#include <flash_train/flash_train.h>
+#include <flash_train/common.h>
 
 #include "flash_train_torch/error.hpp"
-
-// The SDK header does not declare the tensor the SDK takes yet; remove this block once it does.
-extern "C" {
-
-enum { FTRAIN_TENSOR_MAX_DIMS = 8 };
-
-typedef FTrainNumericType FTrainDataType;
-
-typedef struct {
-    void* memory;
-    uint32_t dims[FTRAIN_TENSOR_MAX_DIMS];
-    FTrainDataType data_type;
-    uint8_t num_dims;
-} FTrainTensor;
-
-}  // extern "C"
 
 namespace ftrain_torch {
 

@@ -1,0 +1,14 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef FTRAIN_VERSION_H_
+#define FTRAIN_VERSION_H_
+
+// clang-format off
+#define FTRAIN_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define FTRAIN_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define FTRAIN_VERSION_PATCH @PROJECT_VERSION_PATCH@
+// clang-format on
+#define FTRAIN_VERSION "@PROJECT_VERSION@"
+
+#endif  // FTRAIN_VERSION_H_

@@ -1,26 +1,26 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <cstddef>
 #include <memory>
 
 #include "flash_train/api.hpp"
 #include "flash_train/logging.hpp"
+#include "flash_train/dsa.hpp"
 #include "flash_train/tensor.hpp"
 
 namespace {
 
 // The Primitive at index of a non-null Plan; throws when index is out of range.
 ftrain::Primitive& primitiveAt(FTrainDSAIndexerFwdPlan plan, uint32_t index, const char* function) {
-    const std::size_t count = plan->primitives.size();
-    if (index >= count) {
+    const auto& primitives = plan->getPrimitives();
+    if (index >= primitives.size()) {
         throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
                                 "%s: index %u is out of range for %u primitives",
                                 function,
                                 index,
-                                static_cast<unsigned>(count));
+                                static_cast<unsigned>(primitives.size()));
     }
-    return *plan->primitives[index];
+    return *primitives[index];
 }
 
 }  // namespace
@@ -44,9 +44,7 @@ extern "C" FTrainStatus ftrainDSAIndexerFwdPlanCreate(FTrainDSAIndexerFwdPlan* p
                    args->scores,
                    static_cast<long long>(args->ratio),
                    static_cast<double>(args->sm_scale));
-        auto created        = std::make_unique<FTrainDSAIndexerFwdPlanStruct>();
-        created->primitives = ftrain::selectIndexerFwd(*args);
-        *plan               = created.release();
+        *plan = std::make_unique<FTrainDSAIndexerFwdPlanStruct>(*args).release();
     });
 }
 
@@ -64,7 +62,7 @@ extern "C" FTrainStatus ftrainDSAIndexerFwdPlanGetPrimsCount(FTrainDSAIndexerFwd
             throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
                                     "ftrainDSAIndexerFwdPlanGetPrimsCount: count output must not be null");
         }
-        *count = static_cast<uint32_t>(plan->primitives.size());
+        *count = static_cast<uint32_t>(plan->getPrimitives().size());
     });
 }
 

@@ -10,15 +10,20 @@
 #include "flash_train/dsa.h"
 #include "flash_train/primitive.hpp"
 
-namespace ftrain {
+// Opaque C API handle backs. The structs live in the global namespace to
+// match the C header declarations.
+struct FTrainDSAIndexerFwdPlanStruct final {
+    // Converts args into the Problem of one Indexer forward call, then takes the
+    // Primitives that support it, each configured for that Problem: the generic one
+    // first, the optimized one after it when there is one, none when no
+    // implementation supports it, and never a null one. Throws Exception with
+    // FTRAIN_STATUS_INVALID_ARGUMENT when args are inconsistent.
+    explicit FTrainDSAIndexerFwdPlanStruct(const FTrainDSAIndexerFwdArgs& args);
 
-// The Primitives that support one Indexer forward call, each configured for
-// args: the generic one first, the optimized one after it when there is one,
-// and none when no implementation supports args. The result never holds a
-// null Primitive. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when
-// args are inconsistent.
-std::vector<std::unique_ptr<Primitive>> selectIndexerFwd(const FTrainDSAIndexerFwdArgs& args);
+    const std::vector<std::unique_ptr<ftrain::Primitive>>& getPrimitives() const noexcept { return primitives; }
 
-}  // namespace ftrain
+  private:
+    std::vector<std::unique_ptr<ftrain::Primitive>> primitives;
+};
 
 #endif

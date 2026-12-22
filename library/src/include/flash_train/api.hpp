@@ -5,13 +5,10 @@
 #define FTRAIN_API_HPP_
 
 #include <exception>
-#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
-#include "flash_train/dsa.hpp"
 #include "flash_train/error.hpp"
 
 namespace ftrain {
@@ -62,11 +59,5 @@ FTrainStatus invokeApi(Function&& function) noexcept {
 }
 
 }  // namespace ftrain
-
-// Opaque C API handle backs. The structs live in the global namespace to
-// match the C header declarations.
-struct FTrainDSAIndexerFwdPlanStruct final {
-    std::vector<std::unique_ptr<ftrain::Primitive>> primitives;
-};
 
 #endif

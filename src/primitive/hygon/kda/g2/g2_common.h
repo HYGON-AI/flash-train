@@ -24,7 +24,29 @@ namespace g2 {
 
 typedef short v4bh __attribute__((ext_vector_type(4)));
 typedef float f4 __attribute__((ext_vector_type(4)));
+typedef float f2 __attribute__((ext_vector_type(2)));
+typedef uint32_t u2x __attribute__((ext_vector_type(2)));
 typedef __hip_bfloat16 bf16;
+
+#if defined(__gfx938__)
+// Shared gfx938 packed fp32 / bf16 helpers (100% bit-identical to scalar ops).
+// gfx938 v_pk_add_f32 has no neg modifier and LLVM splits packed fsub/fma(-1) into 2 scalar v_sub_f32;
+// emit native 1-cycle v_pk_fma_f32(b, {-1,-1}, a) directly (exact * -1 -> bit-identical to a - b).
+__device__ __forceinline__ f2 g2_pk_sub(f2 a, f2 b) {
+    const f2 m1 = {-1.f, -1.f};
+    f2 r;
+    asm("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(r) : "v"(b), "v"(m1), "v"(a));
+    return r;
+}
+__device__ __forceinline__ f2 g2_bf2f2(uint32_t w) { return f2{__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u)}; }
+__device__ __forceinline__ uint32_t g2_bf_rne2(f2 x) {
+    return (uint32_t)__builtin_hcu_cvt_pk_bf16_f32(0, x.x, 0, x.y, false);
+}
+__device__ __forceinline__ v4bh g2_bf_pack4(f4 x) {
+    u2x u{g2_bf_rne2(f2{x[0], x[1]}), g2_bf_rne2(f2{x[2], x[3]})};
+    return __builtin_bit_cast(v4bh, u);
+}
+#endif
 
 __device__ __forceinline__ int c_row(int l) { return l & 15; }
 // C-fragment column mapping of the 16x16x16 MMAC on gfx936 (validated at runtime by
@@ -130,6 +152,15 @@ typedef short v8bh_l16 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ void st16x2(void* p, v4bh a, v4bh b) {
     *reinterpret_cast<v8bh_l16*>(p) = __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7);
 }
+#if defined(__gfx938__)
+__device__ __forceinline__ void st16x2_nt(void* p, v4bh a, v4bh b) {
+    __builtin_nontemporal_store(__builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7),
+                                reinterpret_cast<v8bh_l16*>(p));
+}
+__device__ __forceinline__ void st8_nt(void* p, v4bh a) {
+    __builtin_nontemporal_store(a, reinterpret_cast<v4bh*>(p));
+}
+#endif
 // fragments of sub-blocks 2j, 2j+1: p = base(512-aligned) + 512*j + 8*lane
 __device__ __forceinline__ void ld16x2(const bf16* p, v4bh& a, v4bh& b) {
     const v8bh_l16 x = *reinterpret_cast<const v8bh_l16*>(p);
@@ -174,6 +205,24 @@ __device__ __forceinline__ float msum(float x) {        // sum over the 16 lanes
     x += __shfl_xor(x, 1, 64); x += __shfl_xor(x, 2, 64); x += __shfl_xor(x, 4, 64); x += __shfl_xor(x, 8, 64);
     return x;
 }
+#if defined(__gfx938__)
+// Fast 32-lane xor-tree reduction (off = 1, 2, 4, 8, 16) via DPP + ds_swizzle BitMode (bit15=0);
+// used on non-LDS-saturated kernels (bwd_tail) where eliminating ds_bpermute saves VGPRs and ALU.
+__device__ __forceinline__ float g2_sum32_dpp(float x) {
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xB1, 0xf, 0xf, true));
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4E, 0xf, 0xf, true));
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x101F));
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x201F));
+    x += __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
+    return x;
+}
+// Broadcast lane (16*q + j) to all 16 lanes in each 16-lane group via ds_swizzle BitMode (bit15=0):
+// and=0x10 (keep bit 4), or=j, xor=0 -> (j << 5) | 0x10; zero ds_bpermute_b32.
+template <int J>
+__device__ __forceinline__ float g2_bcast_m(float x) {
+    return __uint_as_float((uint32_t)__builtin_amdgcn_ds_swizzle(__float_as_int(x), (J << 5) | 0x10));
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // The ONE native-layout addressing authority (REVIEW_S3-12 §1).  Three rounds
@@ -242,10 +291,13 @@ __device__ __forceinline__ T* g2_glb(T* x) {
 // independent.  0 = chunk-fastest (blockIdx.x = chunk); 1 = head-fastest; 2 = diagonal (i = (L/H + hh) % NT);
 // 3 = M adjacent heads per chunk (M | H).
 __device__ __forceinline__ void g2_cta_order(int order, int m, int H, int NT, int& i, int& hh) {
+    if (order == 0) { i = (int)blockIdx.x; hh = (int)blockIdx.y; return; }
     const int L = blockIdx.y * gridDim.x + blockIdx.x;
-    if (order == 0) { i = blockIdx.x; hh = blockIdx.y; }
-    else if (order == 3) { const int r = L / m; hh = (r / NT) * m + L % m; i = r % NT; }
-    else { hh = L % H; i = order == 1 ? L / H : (L / H + hh) % NT; }
+    if (order == 3) {
+        const int r = L / m; hh = (r / NT) * m + L % m; i = r % NT;
+    } else {
+        hh = L % H; i = order == 1 ? L / H : (L / H + hh) % NT;
+    }
 }
 
 __device__ __forceinline__ size_t g2_nat_blk(int i, int hh, int H, int NT,
@@ -290,6 +342,23 @@ __device__ __forceinline__ void g2_vl_dispatch(int len, F&& body) {
     } else {
         if (len == 64) body(g2_mode<1>{});
         else body(g2_mode<2>{});
+    }
+}
+
+// Single-body varlen dispatch (gfx938 only) for kernels where M=2 masking is cheap and
+// halving VL=1 code size improves SQC I-cache / VGPR allocation (s4a, bwd_tail, wu).
+template <int VL, typename F>
+__device__ __forceinline__ void g2_vl_dispatch_m2(int len, F&& body) {
+    if constexpr (VL == 0) {
+        body(g2_mode<0>{});
+    } else {
+#if defined(__gfx938__)
+        (void)len;
+        body(g2_mode<2>{});
+#else
+        if (len == 64) body(g2_mode<1>{});
+        else body(g2_mode<2>{});
+#endif
     }
 }
 

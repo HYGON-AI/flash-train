@@ -8,6 +8,9 @@
 #include <cstdarg>
 #include <cstddef>
 #include <exception>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 
 #include "flash_train/common.h"
 
@@ -79,6 +82,102 @@ class Exception final : public std::exception {
   private:
     Result result_;
 };
+
+// Bounded arena for rendering custom types as text. Consecutive writes concatenate in order;
+// ends() finalizes the accumulation into one terminated string that is safe as a "%s" argument.
+// Overflow truncates.
+class ErrorBuffer final {
+  public:
+    static constexpr std::size_t kCapacity = 2048;
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    void appendFormat(const char* pattern, ...) noexcept;
+    void clear() noexcept { size_ = 0; }
+    void appendStr(std::string_view text) noexcept;
+    const char* data() const noexcept { return data_.data(); }
+    std::size_t size() const noexcept { return size_; }
+    void ends() noexcept {
+        if (size_ < kCapacity) {
+            data_[size_]  = '\0';
+            size_        += 1;
+        }
+    }
+
+  private:
+    std::array<char, kCapacity> data_{};
+    std::size_t size_ = 0;
+};
+
+// How to make a type render at "%s":
+//   void toErrorText(ftrain::ErrorBuffer& out, const MyType& value);
+// A throwing overload renders its argument as "[format_error]".
+
+// Renders pattern with arguments as one message that ends with "...[truncated]"
+// when it does not fit the ErrorBuffer. With no argument the pattern is plain text.
+template<typename... Arguments>
+ErrorBuffer makeErrorMessage(const char* pattern, const Arguments&... arguments) noexcept;
+
+namespace detail {
+
+// Overload resolution prefers this one to any toErrorText that needs a conversion, so the trait below
+// accepts an exact overload only, wherever a call would find it.
+struct NoText {};
+template<typename T>
+NoText toErrorText(ErrorBuffer&, const T&);
+
+template<typename T, typename = void>
+struct HasToErrorText : std::false_type {};
+
+template<typename T>
+struct HasToErrorText<T, std::enable_if_t<std::is_same_v<
+                             decltype(toErrorText(std::declval<ErrorBuffer&>(), std::declval<const T&>())), void>>>
+    : std::true_type {};
+
+// Types with a toErrorText overload render here before the printf call, each at its own offset of the
+// arena.
+template<typename Type>
+auto parseArg(ErrorBuffer& rendered, const Type& value) noexcept {
+    if constexpr (HasToErrorText<Type>::value) {
+        const std::size_t begin = rendered.size();
+        if (begin == ErrorBuffer::kCapacity) { return ""; }
+        try {
+            toErrorText(rendered, value);
+        }
+        catch (...) {
+            return "[format_error]";
+        }
+        rendered.ends();
+        return rendered.data() + begin;
+    } else if constexpr (std::is_arithmetic_v<Type> || std::is_enum_v<Type> || std::is_pointer_v<Type> ||
+                         std::is_convertible_v<Type, const char*>) {
+        return value;
+    } else {
+        static_assert(sizeof(Type) == 0,
+                      "flash-train: type is not formattable. Pass text as const char* or overload "
+                      "toErrorText(ftrain::ErrorBuffer&, const T&) next to the type");
+    }
+}
+
+// Copies text into out; when text is too long to be followed by the marker, it is cut and the
+// marker "...[truncated]" follows.
+void toMessage(ErrorBuffer& out, const ErrorBuffer& text) noexcept;
+
+}  // namespace detail
+
+template<typename... Arguments>
+ErrorBuffer makeErrorMessage(const char* pattern, const Arguments&... arguments) noexcept {
+    ErrorBuffer text;
+    ErrorBuffer message;
+    if constexpr (sizeof...(Arguments) == 0) {
+        text.appendStr(pattern);
+    } else {
+        text.appendFormat(pattern, detail::parseArg(message, arguments)...);
+    }
+    message.clear();
+    detail::toMessage(message, text);
+    return message;
+}
 
 }  // namespace ftrain
 

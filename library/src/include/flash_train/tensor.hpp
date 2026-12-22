@@ -44,7 +44,7 @@ inline const char* dataTypeToText(FTrainDataType type) noexcept {
 
 // FTrainTensor lives in the global namespace, so does its overload: that is where FTRAIN_LOG
 // looks for it.
-inline void toLogText(ftrain::log::Buffer& out, const FTrainTensor& tensor) noexcept {
+inline void toErrorText(ftrain::ErrorBuffer& out, const FTrainTensor& tensor) noexcept {
     out.appendFormat("memory=%p num_dims=%u dims=(", tensor.memory, static_cast<unsigned>(tensor.num_dims));
     for (uint8_t index = 0; index < tensor.num_dims && index < FTRAIN_TENSOR_MAX_DIMS; ++index) {
         out.appendFormat(index == 0 ? "%u" : ", %u", static_cast<unsigned>(tensor.dims[index]));

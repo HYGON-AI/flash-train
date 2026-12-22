@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cctype>
-#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,7 +51,7 @@ bool permit(Level level) noexcept {
     return permitImpl(level, getLevel());
 }
 
-void addPrefix(Buffer& buf, Level level) noexcept {
+void addPrefix(ErrorBuffer& buf, Level level) noexcept {
     std::tm local{};
     long micros        = 0;
     char timestamp[32] = "time_unavailable";
@@ -66,9 +65,9 @@ void addPrefix(Buffer& buf, Level level) noexcept {
                      levelToText(level));
 }
 
-void toOneLine(Buffer& out, const Buffer& input) noexcept {
+void toOneLine(ErrorBuffer& out, const ErrorBuffer& input) noexcept {
     constexpr std::string_view marker{"...[truncated]"};
-    constexpr std::size_t limit = Buffer::kCapacity - 2 - marker.size();
+    constexpr std::size_t limit = ErrorBuffer::kCapacity - 2 - marker.size();
     const std::string_view text{input.data(), input.size()};
     for (std::size_t i = 0; i < text.size();) {
         const auto c = static_cast<unsigned char>(text[i]);
@@ -105,7 +104,7 @@ void toOneLine(Buffer& out, const Buffer& input) noexcept {
     out.appendStr("\n");
 }
 
-void writeRecord(const Buffer& record) {
+void writeRecord(const ErrorBuffer& record) {
     // Function-local lifetime; no business locks or callbacks inside this lock.
     static std::mutex mutex;
     const std::lock_guard<std::mutex> lock(mutex);
@@ -201,32 +200,6 @@ bool ignoreCaseCompare(std::string_view text, const char* expected) noexcept {
 }
 
 }  // namespace detail
-
-void Buffer::appendFormat(const char* fmt, ...) noexcept {
-    if (fmt != nullptr && size_ < kCapacity) {
-        std::va_list arguments;
-        va_start(arguments, fmt);
-        const int count = std::vsnprintf(data_.data() + size_, kCapacity - size_, fmt, arguments);
-        va_end(arguments);
-        // vsnprintf leaves a pending terminator at data_[size_ + written]; the
-        // next write overwrites it, so consecutive writes concatenate, and
-        // ends() promotes the last one into the argument's terminator.
-        if (count < 0) {
-            appendStr(std::string_view{"[format_error]"});
-        } else {
-            size_ += std::min(static_cast<std::size_t>(count), kCapacity - size_ - 1);
-        }
-    }
-}
-
-void Buffer::appendStr(std::string_view str) noexcept {
-    if (str.empty() || size_ >= kCapacity - 1) { return; }
-    const std::size_t room  = kCapacity - 1 - size_;
-    const std::size_t count = str.size() < room ? str.size() : room;
-    std::memcpy(data_.data() + size_, str.data(), count);
-    size_        += count;
-    data_[size_]  = '\0';
-}
 
 }  // namespace log
 }  // namespace ftrain

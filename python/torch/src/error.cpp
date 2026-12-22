@@ -12,9 +12,7 @@
 
 namespace ftrain_torch {
 
-namespace error {
-
-void Buffer::appendFormat(const char* pattern, ...) noexcept {
+void ErrorBuffer::appendFormat(const char* pattern, ...) noexcept {
     if (pattern == nullptr || size_ == kCapacity) { return; }
     va_list arguments;
     va_start(arguments, pattern);
@@ -27,7 +25,7 @@ void Buffer::appendFormat(const char* pattern, ...) noexcept {
     size_ += std::min(static_cast<std::size_t>(count), kCapacity - size_ - 1);
 }
 
-void Buffer::appendStr(std::string_view text) noexcept {
+void ErrorBuffer::appendStr(std::string_view text) noexcept {
     if (text.empty() || size_ >= kCapacity - 1) { return; }
     const std::size_t count = std::min(text.size(), kCapacity - 1 - size_);
     std::memcpy(data_.data() + size_, text.data(), count);
@@ -35,11 +33,12 @@ void Buffer::appendStr(std::string_view text) noexcept {
     data_[size_]  = '\0';
 }
 
+namespace error {
 namespace detail {
 
-void toMessage(Buffer& out, const Buffer& text) noexcept {
+void toMessage(ErrorBuffer& out, const ErrorBuffer& text) noexcept {
     constexpr std::string_view marker{"...[truncated]"};
-    constexpr std::size_t limit = Buffer::kCapacity - 1 - marker.size();
+    constexpr std::size_t limit = ErrorBuffer::kCapacity - 1 - marker.size();
     const std::string_view input{text.data(), text.size()};
     if (input.size() > limit) {
         out.appendStr(input.substr(0, limit));

@@ -7,7 +7,6 @@
 #include <array>
 #include <cstddef>
 #include <stdexcept>
-#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -16,13 +15,13 @@
 
 #include <flash_train/common.h>
 
-#define FTRAIN_TORCH_REQUIRE(condition, ...)                                               \
-    do {                                                                                   \
-        if (!(condition)) { ::ftrain_torch::error::detail::throwValueError(__VA_ARGS__); } \
+#define FTRAIN_TORCH_REQUIRE(condition, ...)                                                                   \
+    do {                                                                                                       \
+        if (!(condition)) { ::ftrain_torch::error::detail::throwError<::pybind11::value_error>(__VA_ARGS__); } \
     } while (false)
 
 #define FTRAIN_TORCH_RUNTIME_ERROR(...) \
-    do { ::ftrain_torch::error::detail::throwRuntimeError(__VA_ARGS__); } while (false)
+    do { ::ftrain_torch::error::detail::throwError<::std::runtime_error>(__VA_ARGS__); } while (false)
 
 #define FTRAIN_TORCH_CHECK_API(callee, ...)                                                                  \
     do {                                                                                                     \
@@ -37,12 +36,10 @@ namespace ftrain_torch {
 
 namespace py = pybind11;
 
-namespace error {
-
 // Bounded arena for rendering custom types as text. Consecutive writes concatenate in order;
 // ends() finalizes the accumulation into one terminated string that is safe as a "%s" argument.
 // Overflow truncates.
-class Buffer final {
+class ErrorBuffer final {
   public:
     static constexpr std::size_t kCapacity = 1024;
 #if defined(__GNUC__) || defined(__clang__)
@@ -66,32 +63,55 @@ class Buffer final {
 };
 
 // How to make a type render at "%s":
-//   void toErrorText(ftrain_torch::error::Buffer& out, const MyType& value);
+//   void toErrorText(ftrain_torch::ErrorBuffer& out, const MyType& value);
+// A throwing overload renders its argument as "[format_error]".
 
+// Renders pattern with arguments as one message that ends with "...[truncated]"
+// when it does not fit the ErrorBuffer. With no argument the pattern is plain text.
+template<typename... Arguments>
+ErrorBuffer makeErrorMessage(const char* pattern, const Arguments&... arguments) noexcept;
+
+namespace error {
 namespace detail {
+
+// Throws Exception with the message makeErrorMessage renders from pattern and arguments.
+template<typename Exception, typename... Arguments>
+[[noreturn]] void throwError(const char* pattern, const Arguments&... arguments);
+
+// Types with a toErrorText overload render here before the printf call, each at its own offset of the
+// arena.
+template<typename Type>
+auto parseArg(ErrorBuffer& rendered, const Type& value) noexcept;
+
+// Copies text into out; when text is too long to be followed by the marker, it is cut and the
+// marker "...[truncated]" follows.
+void toMessage(ErrorBuffer& out, const ErrorBuffer& text) noexcept;
 
 // Overload resolution prefers this one to any toErrorText that needs a conversion, so the trait below
 // accepts an exact overload only, wherever a call would find it.
 struct NoText {};
 template<typename T>
-NoText toErrorText(Buffer&, const T&);
+NoText toErrorText(ErrorBuffer&, const T&);
 
 template<typename T, typename = void>
 struct HasToErrorText : std::false_type {};
 
 template<typename T>
-struct HasToErrorText<
-    T, std::enable_if_t<std::is_same_v<decltype(toErrorText(std::declval<Buffer&>(), std::declval<const T&>())), void>>>
+struct HasToErrorText<T, std::enable_if_t<std::is_same_v<
+                             decltype(toErrorText(std::declval<ErrorBuffer&>(), std::declval<const T&>())), void>>>
     : std::true_type {};
 
-// Types with a toErrorText overload render here before the printf call, each at its own offset of the
-// arena.
 template<typename Type>
-auto parseArg(Buffer& rendered, const Type& value) {
+auto parseArg(ErrorBuffer& rendered, const Type& value) noexcept {
     if constexpr (HasToErrorText<Type>::value) {
         const std::size_t begin = rendered.size();
-        if (begin == Buffer::kCapacity) { return ""; }
-        toErrorText(rendered, value);
+        if (begin == ErrorBuffer::kCapacity) { return ""; }
+        try {
+            toErrorText(rendered, value);
+        }
+        catch (...) {
+            return "[format_error]";
+        }
         rendered.ends();
         return rendered.data() + begin;
     } else if constexpr (std::is_arithmetic_v<Type> || std::is_enum_v<Type> || std::is_pointer_v<Type> ||
@@ -100,45 +120,32 @@ auto parseArg(Buffer& rendered, const Type& value) {
     } else {
         static_assert(sizeof(Type) == 0,
                       "torch bindings: type is not formattable. Pass text as const char* or overload "
-                      "toErrorText(ftrain_torch::error::Buffer&, const T&) next to the type");
+                      "toErrorText(ftrain_torch::ErrorBuffer&, const T&) next to the type");
     }
 }
 
-// Copies text into out; when text is too long to be followed by the marker, it is cut and the
-// marker "...[truncated]" follows.
-void toMessage(Buffer& out, const Buffer& text) noexcept;
-
-template<typename... Arguments>
-[[noreturn]] void throwValueError(const char* pattern, const Arguments&... arguments) {
-    if constexpr (sizeof...(Arguments) == 0) {
-        throw py::value_error(std::string(pattern));
-    } else {
-        Buffer text;
-        Buffer message;
-        text.appendFormat(pattern, parseArg(message, arguments)...);
-        message.clear();
-        toMessage(message, text);
-        throw py::value_error(message.data());
-    }
-}
-
-template<typename... Arguments>
-[[noreturn]] void throwRuntimeError(const char* pattern, const Arguments&... arguments) {
-    if constexpr (sizeof...(Arguments) == 0) {
-        throw std::runtime_error(pattern);
-    } else {
-        Buffer text;
-        Buffer message;
-        text.appendFormat(pattern, parseArg(message, arguments)...);
-        message.clear();
-        toMessage(message, text);
-        throw std::runtime_error(message.data());
-    }
+template<typename Exception, typename... Arguments>
+[[noreturn]] void throwError(const char* pattern, const Arguments&... arguments) {
+    throw Exception(makeErrorMessage(pattern, arguments...).data());
 }
 
 }  // namespace detail
 
 }  // namespace error
+
+template<typename... Arguments>
+ErrorBuffer makeErrorMessage(const char* pattern, const Arguments&... arguments) noexcept {
+    ErrorBuffer text;
+    ErrorBuffer message;
+    if constexpr (sizeof...(Arguments) == 0) {
+        text.appendStr(pattern);
+    } else {
+        text.appendFormat(pattern, error::detail::parseArg(message, arguments)...);
+    }
+    message.clear();
+    error::detail::toMessage(message, text);
+    return message;
+}
 
 }  // namespace ftrain_torch
 

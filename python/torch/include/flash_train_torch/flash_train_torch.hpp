@@ -81,9 +81,7 @@ inline FTrainDataType asFTrainDataType(at::ScalarType type) {
     }
 }
 
-namespace error {
-
-inline void toErrorText(Buffer& out, const at::ScalarType& type) {
+inline void toErrorText(ErrorBuffer& out, const at::ScalarType& type) {
     switch (type) {
         case at::kFloat: out.appendStr("FP32"); break;
         case at::kHalf: out.appendStr("FP16"); break;
@@ -97,7 +95,7 @@ inline void toErrorText(Buffer& out, const at::ScalarType& type) {
     }
 }
 
-inline void toErrorText(Buffer& out, const at::IntArrayRef& shape) {
+inline void toErrorText(ErrorBuffer& out, const at::IntArrayRef& shape) {
     out.appendStr("(");
     for (size_t index = 0; index < shape.size(); ++index) {
         if (index != 0) { out.appendStr(", "); }
@@ -105,8 +103,6 @@ inline void toErrorText(Buffer& out, const at::IntArrayRef& shape) {
     }
     out.appendStr(shape.size() == 1 ? ",)" : ")");
 }
-
-}  // namespace error
 
 }  // namespace ftrain_torch
 

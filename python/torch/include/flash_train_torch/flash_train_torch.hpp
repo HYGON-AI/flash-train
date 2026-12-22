@@ -27,7 +27,7 @@ class DeviceGuard final {
   public:
     explicit DeviceGuard(int device) {
         if (hipGetDevice(&previous_) != hipSuccess || (previous_ != device && hipSetDevice(device) != hipSuccess)) {
-            FTRAIN_TORCH_RUNTIME_ERROR("Cannot select the HIP device");
+            FTRAIN_TORCH_THROW("Cannot select the HIP device");
         }
         current_ = device;
     }
@@ -77,7 +77,7 @@ inline FTrainDataType asFTrainDataType(at::ScalarType type) {
         case at::kUInt16: return FTRAIN_DATA_TYPE_UINT16;
         case at::kUInt32: return FTRAIN_DATA_TYPE_UINT32;
         case at::kUInt64: return FTRAIN_DATA_TYPE_UINT64;
-        default: FTRAIN_TORCH_RUNTIME_ERROR("torch bindings met a dtype they cannot describe");
+        default: FTRAIN_TORCH_THROW("torch bindings met a dtype they cannot describe");
     }
 }
 

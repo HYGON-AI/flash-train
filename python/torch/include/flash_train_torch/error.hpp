@@ -20,14 +20,14 @@
         if (!(condition)) { ::ftrain_torch::error::detail::throwError<::pybind11::value_error>(__VA_ARGS__); } \
     } while (false)
 
-#define FTRAIN_TORCH_RUNTIME_ERROR(...) \
+#define FTRAIN_TORCH_THROW(...) \
     do { ::ftrain_torch::error::detail::throwError<::std::runtime_error>(__VA_ARGS__); } while (false)
 
 #define FTRAIN_TORCH_CHECK_API(callee, ...)                                                                  \
     do {                                                                                                     \
         const FTrainStatus ftrain_status_ = callee(__VA_ARGS__);                                             \
         if (ftrain_status_ != FTRAIN_STATUS_SUCCESS) {                                                       \
-            FTRAIN_TORCH_RUNTIME_ERROR(                                                                      \
+            FTRAIN_TORCH_THROW(                                                                              \
                 "%s: %s failed (status %d): %s", __func__, #callee, ftrain_status_, ftrainGetLastMessage()); \
         }                                                                                                    \
     } while (false)
@@ -36,9 +36,9 @@ namespace ftrain_torch {
 
 namespace py = pybind11;
 
-// Bounded arena for rendering custom types as text. Consecutive writes concatenate in order;
-// ends() finalizes the accumulation into one terminated string that is safe as a "%s" argument.
-// Overflow truncates.
+// Bounded arena for rendering custom types as text. Consecutive writes concatenate in order and
+// data() is always a terminated string; ends() closes the current string so that the next write
+// starts a new one. Overflow truncates.
 class ErrorBuffer final {
   public:
     static constexpr std::size_t kCapacity = 1024;
@@ -46,7 +46,10 @@ class ErrorBuffer final {
     __attribute__((format(printf, 2, 3)))
 #endif
     void appendFormat(const char* pattern, ...) noexcept;
-    void clear() noexcept { size_ = 0; }
+    void clear() noexcept {
+        size_    = 0;
+        data_[0] = '\0';
+    }
     void appendStr(std::string_view text) noexcept;
     const char* data() const noexcept { return data_.data(); }
     std::size_t size() const noexcept { return size_; }
@@ -66,15 +69,11 @@ class ErrorBuffer final {
 //   void toErrorText(ftrain_torch::ErrorBuffer& out, const MyType& value);
 // A throwing overload renders its argument as "[format_error]".
 
-// Renders pattern with arguments as one message that ends with "...[truncated]"
-// when it does not fit the ErrorBuffer. With no argument the pattern is plain text.
-template<typename... Arguments>
-ErrorBuffer makeErrorMessage(const char* pattern, const Arguments&... arguments) noexcept;
-
 namespace error {
 namespace detail {
 
-// Throws Exception with the message makeErrorMessage renders from pattern and arguments.
+// Throws Exception with the message pattern and arguments render: with no argument the pattern is
+// plain text; a message that does not fit the ErrorBuffer ends with "...[truncated]".
 template<typename Exception, typename... Arguments>
 [[noreturn]] void throwError(const char* pattern, const Arguments&... arguments);
 
@@ -126,26 +125,21 @@ auto parseArg(ErrorBuffer& rendered, const Type& value) noexcept {
 
 template<typename Exception, typename... Arguments>
 [[noreturn]] void throwError(const char* pattern, const Arguments&... arguments) {
-    throw Exception(makeErrorMessage(pattern, arguments...).data());
+    ErrorBuffer text;
+    ErrorBuffer message;
+    if constexpr (sizeof...(Arguments) == 0) {
+        if (pattern != nullptr) { text.appendStr(pattern); }
+    } else {
+        text.appendFormat(pattern, parseArg(message, arguments)...);
+    }
+    message.clear();
+    toMessage(message, text);
+    throw Exception(message.data());
 }
 
 }  // namespace detail
 
 }  // namespace error
-
-template<typename... Arguments>
-ErrorBuffer makeErrorMessage(const char* pattern, const Arguments&... arguments) noexcept {
-    ErrorBuffer text;
-    ErrorBuffer message;
-    if constexpr (sizeof...(Arguments) == 0) {
-        text.appendStr(pattern);
-    } else {
-        text.appendFormat(pattern, error::detail::parseArg(message, arguments)...);
-    }
-    message.clear();
-    error::detail::toMessage(message, text);
-    return message;
-}
 
 }  // namespace ftrain_torch
 

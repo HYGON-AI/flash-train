@@ -69,11 +69,16 @@ class ErrorBuffer final {
 //   void toErrorText(ftrain_torch::ErrorBuffer& out, const MyType& value);
 // A throwing overload renders its argument as "[format_error]".
 
+// Renders pattern with arguments into out as one message that ends with "...[truncated]"
+// when it does not fit the ErrorBuffer. With no argument the pattern is plain text. Neither
+// pattern nor arguments may point into out.
+template<typename... Arguments>
+void genMessage(ErrorBuffer& out, const char* pattern, const Arguments&... arguments) noexcept;
+
 namespace error {
 namespace detail {
 
-// Throws Exception with the message pattern and arguments render: with no argument the pattern is
-// plain text; a message that does not fit the ErrorBuffer ends with "...[truncated]".
+// Throws Exception with the message genMessage renders from pattern and arguments.
 template<typename Exception, typename... Arguments>
 [[noreturn]] void throwError(const char* pattern, const Arguments&... arguments);
 
@@ -125,21 +130,27 @@ auto parseArg(ErrorBuffer& rendered, const Type& value) noexcept {
 
 template<typename Exception, typename... Arguments>
 [[noreturn]] void throwError(const char* pattern, const Arguments&... arguments) {
-    ErrorBuffer text;
     ErrorBuffer message;
-    if constexpr (sizeof...(Arguments) == 0) {
-        if (pattern != nullptr) { text.appendStr(pattern); }
-    } else {
-        text.appendFormat(pattern, parseArg(message, arguments)...);
-    }
-    message.clear();
-    toMessage(message, text);
+    genMessage(message, pattern, arguments...);
     throw Exception(message.data());
 }
 
 }  // namespace detail
 
 }  // namespace error
+
+template<typename... Arguments>
+void genMessage(ErrorBuffer& out, const char* pattern, const Arguments&... arguments) noexcept {
+    ErrorBuffer text;
+    if constexpr (sizeof...(Arguments) == 0) {
+        if (pattern != nullptr) { text.appendStr(pattern); }
+    } else {
+        out.clear();
+        text.appendFormat(pattern, error::detail::parseArg(out, arguments)...);
+    }
+    out.clear();
+    error::detail::toMessage(out, text);
+}
 
 }  // namespace ftrain_torch
 

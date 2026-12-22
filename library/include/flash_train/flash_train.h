@@ -4,8 +4,8 @@
 #ifndef FTRAIN_FLASH_TRAIN_H_
 #define FTRAIN_FLASH_TRAIN_H_
 
+#include <flash_train/env.h>
 #include <flash_train/common.h>
 #include <flash_train/dsa.h>
-#include <flash_train/env.h>
 
 #endif

@@ -25,7 +25,7 @@ void clearLastResult() noexcept;
 void setLastResult(FTrainStatus status, const char* message) noexcept;
 
 // Runs a void callable at a C API exception boundary and converts exceptions
-// to a status: ftrain::Exception maps to its own Result, std::bad_alloc maps
+// to a status: ftrain::error::detail::Exception maps to its own Result, std::bad_alloc maps
 // to FTRAIN_STATUS_OUT_OF_MEMORY, other std::exception map to
 // FTRAIN_STATUS_INTERNAL_ERROR with what(), and anything else maps to
 // FTRAIN_STATUS_INTERNAL_ERROR with a fixed message. Normal completion resets
@@ -39,7 +39,7 @@ FTrainStatus invokeApi(Function&& function) noexcept {
         clearLastResult();
         return FTRAIN_STATUS_SUCCESS;
     }
-    catch (const Exception& exception) {
+    catch (const error::detail::Exception& exception) {
         const Result& result = exception.getResult();
         setLastResult(result.getStatus(), result.getMessage());
         return result.getStatus();

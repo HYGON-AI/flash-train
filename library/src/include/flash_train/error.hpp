@@ -5,6 +5,7 @@
 #define FTRAIN_ERROR_HPP_
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <exception>
 #include <string_view>
@@ -13,10 +14,10 @@
 
 #include "flash_train/common.h"
 
-// Throws Exception with status and the message makeErrorMessage renders from pattern and arguments.
+// Throws Exception with status and the message genMessage renders from pattern and arguments.
 #define FTRAIN_THROW(status, ...) ::ftrain::error::detail::throwError<status>(__VA_ARGS__)
 
-// Throws Exception with status and the message makeErrorMessage renders from pattern and arguments
+// Throws Exception with status and the message genMessage renders from pattern and arguments
 // when condition is false.
 #define FTRAIN_REQUIRE(condition, status, ...)                   \
     do {                                                         \
@@ -69,14 +70,24 @@ class ErrorBuffer final {
     std::size_t size_ = 0;
 };
 
+// How to make a type render at "%s":
+//   void toErrorText(ftrain::ErrorBuffer& out, const MyType& value);
+// A throwing overload renders its argument as "[format_error]".
+
+// Renders pattern with arguments into out as one message that ends with "...[truncated]"
+// when it does not fit the ErrorBuffer. With no argument the pattern is plain text. Neither
+// pattern nor arguments may point into out.
+template<typename... Arguments>
+void genMessage(ErrorBuffer& out, const char* pattern, const Arguments&... arguments) noexcept;
+
 // A status code plus a diagnostic message stored inside the object (at most
 // 1023 characters). A successful Result always has an empty message; the
 // message is always null-terminated. Copies are independent.
 struct Result final {
     Result() noexcept = default;
 
-    // Stores status and a copy of message's text. A success status stores an empty message.
-    Result(FTrainStatus status, const ErrorBuffer& message) noexcept;
+    // Initializes with the same status and message semantics as set().
+    Result(FTrainStatus status, const char* message) noexcept { set(status, message); }
 
     void clear() noexcept { set(FTRAIN_STATUS_SUCCESS, nullptr); }
 
@@ -86,6 +97,12 @@ struct Result final {
     // truncated.
     void set(FTrainStatus status, const char* message) noexcept;
 
+    // Stores status in place of what this Result held; a success status also clears the message.
+    void setStatus(FTrainStatus status) noexcept {
+        status_ = status;
+        if (status == FTRAIN_STATUS_SUCCESS) { message_.clear(); }
+    }
+
     bool isSuccess() const noexcept { return status_ == FTRAIN_STATUS_SUCCESS; }
 
     FTrainStatus getStatus() const noexcept { return status_; }
@@ -94,41 +111,48 @@ struct Result final {
     // pointer stays valid until this Result is modified or destroyed.
     const char* getMessage() const noexcept { return message_.data(); }
 
+    // Returns this Result's message buffer; the reference stays valid until this Result is
+    // modified or destroyed.
+    const ErrorBuffer& getBuffer() const noexcept { return message_; }
+    ErrorBuffer& getBuffer() noexcept { return message_; }
+
   private:
     FTrainStatus status_{FTRAIN_STATUS_SUCCESS};
     ErrorBuffer message_{};
 };
 
-// How to make a type render at "%s":
-//   void toErrorText(ftrain::ErrorBuffer& out, const MyType& value);
-// A throwing overload renders its argument as "[format_error]".
-
-// Renders pattern with arguments as one message that ends with "...[truncated]"
-// when it does not fit the ErrorBuffer. With no argument the pattern is plain text.
+// Stores status and the message genMessage renders from pattern and arguments into out, in place
+// of what it held. A success status stores an empty message.
 template<typename... Arguments>
-ErrorBuffer makeErrorMessage(const char* pattern, const Arguments&... arguments) noexcept;
+void genResult(Result& out, FTrainStatus status, const char* pattern, const Arguments&... arguments) noexcept;
 
-// Returns status with the message makeErrorMessage renders from pattern and arguments.
-template<typename... Arguments>
-Result makeResult(FTrainStatus status, const char* pattern, const Arguments&... arguments) noexcept;
+namespace error {
+namespace detail {
 
 // An exception carrying a non-success Result; what() returns that Result's
-// message. Constructing an Exception with FTRAIN_STATUS_SUCCESS instead stores
-// FTRAIN_STATUS_INTERNAL_ERROR with the message "Exception cannot be
-// constructed with FTRAIN_STATUS_SUCCESS".
+// message. Constructing it with FTRAIN_STATUS_SUCCESS trips an assert.
 class Exception final : public std::exception {
   public:
-    // Stores a copy of result.
-    explicit Exception(const Result& result) noexcept;
+    // Stores status and a copy of message.
+    Exception(FTrainStatus status, const char* message) noexcept {
+        assert(status != FTRAIN_STATUS_SUCCESS);
+        result_.set(status, message);
+    }
 
-    // Stores status and the message makeResult renders from pattern and arguments.
+    // Stores status and the message genMessage renders from pattern and arguments.
     template<typename... Arguments>
-    Exception(FTrainStatus status, const char* pattern, const Arguments&... arguments) noexcept
-        : Exception(makeResult(status, pattern, arguments...)) {}
+    Exception(FTrainStatus status, const char* pattern, const Arguments&... arguments) noexcept {
+        assert(status != FTRAIN_STATUS_SUCCESS);
+        result_.setStatus(status);
+        genMessage(result_.getBuffer(), pattern, arguments...);
+    }
 
     // Returns the stored Result; the reference stays valid for this
     // exception's lifetime.
     const Result& getResult() const noexcept { return result_; }
+    Result& getResult() noexcept { return result_; }
+
+    FTrainStatus getStatus() const noexcept { return result_.getStatus(); }
 
     const char* what() const noexcept override { return result_.getMessage(); }
 
@@ -136,10 +160,7 @@ class Exception final : public std::exception {
     Result result_;
 };
 
-namespace error {
-namespace detail {
-
-// Throws Exception with kStatus and the message makeErrorMessage renders from pattern and arguments.
+// Throws Exception with kStatus and the message genMessage renders from pattern and arguments.
 template<FTrainStatus kStatus, typename... Arguments>
 [[noreturn]] void throwError(const char* pattern, const Arguments&... arguments);
 
@@ -189,7 +210,7 @@ void toMessage(ErrorBuffer& out, const ErrorBuffer& text) noexcept;
 template<FTrainStatus kStatus, typename... Arguments>
 [[noreturn]] void throwError(const char* pattern, const Arguments&... arguments) {
     static_assert(kStatus != FTRAIN_STATUS_SUCCESS, "flash-train: throwError needs a failure status");
-    throw Exception(makeResult(kStatus, pattern, arguments...));
+    throw Exception(kStatus, pattern, arguments...);
 }
 
 }  // namespace detail
@@ -197,22 +218,26 @@ template<FTrainStatus kStatus, typename... Arguments>
 }  // namespace error
 
 template<typename... Arguments>
-ErrorBuffer makeErrorMessage(const char* pattern, const Arguments&... arguments) noexcept {
+void genMessage(ErrorBuffer& out, const char* pattern, const Arguments&... arguments) noexcept {
     ErrorBuffer text;
-    ErrorBuffer message;
     if constexpr (sizeof...(Arguments) == 0) {
         if (pattern != nullptr) { text.appendStr(pattern); }
     } else {
-        text.appendFormat(pattern, error::detail::parseArg(message, arguments)...);
+        out.clear();
+        text.appendFormat(pattern, error::detail::parseArg(out, arguments)...);
     }
-    message.clear();
-    error::detail::toMessage(message, text);
-    return message;
+    out.clear();
+    error::detail::toMessage(out, text);
 }
 
 template<typename... Arguments>
-Result makeResult(FTrainStatus status, const char* pattern, const Arguments&... arguments) noexcept {
-    return Result(status, makeErrorMessage(pattern, arguments...));
+void genResult(Result& out, FTrainStatus status, const char* pattern, const Arguments&... arguments) noexcept {
+    if (status == FTRAIN_STATUS_SUCCESS) {
+        out.clear();
+        return;
+    }
+    out.setStatus(status);
+    genMessage(out.getBuffer(), pattern, arguments...);
 }
 
 }  // namespace ftrain

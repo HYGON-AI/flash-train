@@ -11,20 +11,10 @@
 
 namespace ftrain {
 
-Result::Result(FTrainStatus status, const ErrorBuffer& message) noexcept : status_(status) {
-    if (status != FTRAIN_STATUS_SUCCESS) { message_ = message; }
-}
-
 void Result::set(FTrainStatus status, const char* message) noexcept {
     status_ = status;
     message_.clear();
     if (status != FTRAIN_STATUS_SUCCESS && message != nullptr) { message_.appendStr(message); }
-}
-
-Exception::Exception(const Result& result) noexcept : result_(result) {
-    if (result_.isSuccess()) {
-        result_.set(FTRAIN_STATUS_INTERNAL_ERROR, "Exception cannot be constructed with FTRAIN_STATUS_SUCCESS");
-    }
 }
 
 void ErrorBuffer::appendFormat(const char* pattern, ...) noexcept {

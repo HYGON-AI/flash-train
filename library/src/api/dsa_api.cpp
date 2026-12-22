@@ -13,13 +13,12 @@ namespace {
 // The Primitive at index of a non-null Plan; throws when index is out of range.
 ftrain::Primitive& primitiveAt(FTrainDSAIndexerFwdPlan plan, uint32_t index, const char* function) {
     const auto& primitives = plan->getPrimitives();
-    if (index >= primitives.size()) {
-        throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                "%s: index %u is out of range for %u primitives",
-                                function,
-                                index,
-                                static_cast<unsigned>(primitives.size()));
-    }
+    FTRAIN_REQUIRE(index < primitives.size(),
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: index %u is out of range for %u primitives",
+                   function,
+                   index,
+                   static_cast<unsigned>(primitives.size()));
     return *primitives[index];
 }
 
@@ -28,14 +27,11 @@ ftrain::Primitive& primitiveAt(FTrainDSAIndexerFwdPlan plan, uint32_t index, con
 extern "C" FTrainStatus ftrainDSAIndexerFwdPlanCreate(FTrainDSAIndexerFwdPlan* plan,
                                                       const FTrainDSAIndexerFwdArgs* args) {
     return ftrain::invokeApi([&] {
-        if (plan == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanCreate: plan output must not be null");
-        }
-        if (args == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanCreate: args must not be null");
-        }
+        FTRAIN_REQUIRE(plan != nullptr,
+                       FTRAIN_STATUS_INVALID_ARGUMENT,
+                       "ftrainDSAIndexerFwdPlanCreate: plan output must not be null");
+        FTRAIN_REQUIRE(
+            args != nullptr, FTRAIN_STATUS_INVALID_ARGUMENT, "ftrainDSAIndexerFwdPlanCreate: args must not be null");
         FTRAIN_LOG(ftrain::log::Level::kInfo,
                    "ftrainDSAIndexerFwdPlanCreate: q {%s} k {%s} w {%s} scores {%s} ratio %lld sm_scale %g",
                    args->q,
@@ -54,14 +50,12 @@ extern "C" FTrainStatus ftrainDSAIndexerFwdPlanDestroy(FTrainDSAIndexerFwdPlan p
 
 extern "C" FTrainStatus ftrainDSAIndexerFwdPlanGetPrimsCount(FTrainDSAIndexerFwdPlan plan, uint32_t* count) {
     return ftrain::invokeApi([&] {
-        if (plan == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanGetPrimsCount: plan must not be null");
-        }
-        if (count == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanGetPrimsCount: count output must not be null");
-        }
+        FTRAIN_REQUIRE(plan != nullptr,
+                       FTRAIN_STATUS_INVALID_ARGUMENT,
+                       "ftrainDSAIndexerFwdPlanGetPrimsCount: plan must not be null");
+        FTRAIN_REQUIRE(count != nullptr,
+                       FTRAIN_STATUS_INVALID_ARGUMENT,
+                       "ftrainDSAIndexerFwdPlanGetPrimsCount: count output must not be null");
         *count = static_cast<uint32_t>(plan->getPrimitives().size());
     });
 }
@@ -69,14 +63,12 @@ extern "C" FTrainStatus ftrainDSAIndexerFwdPlanGetPrimsCount(FTrainDSAIndexerFwd
 extern "C" FTrainStatus ftrainDSAIndexerFwdPlanGetPrimName(FTrainDSAIndexerFwdPlan plan, uint32_t index,
                                                            const char** name) {
     return ftrain::invokeApi([&] {
-        if (plan == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanGetPrimName: plan must not be null");
-        }
-        if (name == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanGetPrimName: name output must not be null");
-        }
+        FTRAIN_REQUIRE(plan != nullptr,
+                       FTRAIN_STATUS_INVALID_ARGUMENT,
+                       "ftrainDSAIndexerFwdPlanGetPrimName: plan must not be null");
+        FTRAIN_REQUIRE(name != nullptr,
+                       FTRAIN_STATUS_INVALID_ARGUMENT,
+                       "ftrainDSAIndexerFwdPlanGetPrimName: name output must not be null");
         *name = primitiveAt(plan, index, "ftrainDSAIndexerFwdPlanGetPrimName").getName();
     });
 }
@@ -84,14 +76,11 @@ extern "C" FTrainStatus ftrainDSAIndexerFwdPlanGetPrimName(FTrainDSAIndexerFwdPl
 extern "C" FTrainStatus ftrainDSAIndexerFwdPlanGetPrimWs(FTrainDSAIndexerFwdPlan plan, uint32_t index,
                                                          uint64_t* bytes) {
     return ftrain::invokeApi([&] {
-        if (plan == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanGetPrimWs: plan must not be null");
-        }
-        if (bytes == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanGetPrimWs: bytes output must not be null");
-        }
+        FTRAIN_REQUIRE(
+            plan != nullptr, FTRAIN_STATUS_INVALID_ARGUMENT, "ftrainDSAIndexerFwdPlanGetPrimWs: plan must not be null");
+        FTRAIN_REQUIRE(bytes != nullptr,
+                       FTRAIN_STATUS_INVALID_ARGUMENT,
+                       "ftrainDSAIndexerFwdPlanGetPrimWs: bytes output must not be null");
         *bytes = primitiveAt(plan, index, "ftrainDSAIndexerFwdPlanGetPrimWs").getRequiredWorkspaceBytes();
     });
 }
@@ -100,19 +89,16 @@ extern "C" FTrainStatus ftrainDSAIndexerFwdPlanExecutePrim(FTrainDSAIndexerFwdPl
                                                            void* workspace, uint64_t workspace_bytes,
                                                            hipStream_t stream) {
     return ftrain::invokeApi([&] {
-        if (plan == nullptr) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanExecutePrim: plan must not be null");
-        }
+        FTRAIN_REQUIRE(plan != nullptr,
+                       FTRAIN_STATUS_INVALID_ARGUMENT,
+                       "ftrainDSAIndexerFwdPlanExecutePrim: plan must not be null");
         ftrain::Primitive& primitive = primitiveAt(plan, index, "ftrainDSAIndexerFwdPlanExecutePrim");
         const uint64_t required      = primitive.getRequiredWorkspaceBytes();
-        if (workspace_bytes < required || (required != 0 && workspace == nullptr)) {
-            throw ftrain::Exception(FTRAIN_STATUS_INVALID_ARGUMENT,
-                                    "ftrainDSAIndexerFwdPlanExecutePrim: primitive %u needs %llu workspace bytes "
-                                    "and a non-null workspace when that is nonzero, got %llu bytes at %p",
-                                    index, static_cast<unsigned long long>(required),
-                                    static_cast<unsigned long long>(workspace_bytes), workspace);
-        }
+        FTRAIN_REQUIRE(workspace_bytes >= required && (required == 0 || workspace != nullptr), FTRAIN_STATUS_INVALID_ARGUMENT,
+                       "ftrainDSAIndexerFwdPlanExecutePrim: primitive %u needs %llu workspace bytes "
+                       "and a non-null workspace when that is nonzero, got %llu bytes at %p",
+                       index, static_cast<unsigned long long>(required),
+                       static_cast<unsigned long long>(workspace_bytes), workspace);
         primitive.execute(workspace, workspace_bytes, stream);
     });
 }

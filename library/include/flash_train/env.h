@@ -19,4 +19,20 @@
  */
 #define FTRAIN_LOG_LEVEL "FTRAIN_LOG_LEVEL"
 
+/**
+ * @brief Forces deterministic implementations only.
+ *
+ * A switch, read once at first use: on when the value, trimmed of spaces
+ * and tabs, is neither empty nor "0".
+ */
+#define FTRAIN_FORCE_DETERMINISTIC "FTRAIN_FORCE_DETERMINISTIC"
+
+/**
+ * @brief Skips the finds that select a call's implementations.
+ *
+ * A switch, read once at first use: on when the value, trimmed of spaces
+ * and tabs, is neither empty nor "0".
+ */
+#define FTRAIN_SKIP_FINDS "FTRAIN_SKIP_FINDS"
+
 #endif

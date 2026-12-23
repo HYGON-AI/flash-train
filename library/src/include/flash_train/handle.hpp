@@ -17,10 +17,10 @@
 
 namespace ftrain {
 
-// The process-wide selection cache: one table shared by every op keeps at most capacity
-// selections, an op name and a Problem key identifying one. find() counts one hit per entry, and
-// once a shard is full, storing a new key evicts from that shard a batch of its least-hit entries.
-// Thread-safe.
+// The process-wide Handle: the ops registered in it and the selection cache they share. The cache,
+// one table shared by every op, keeps at most capacity selections, an op name and a Problem key
+// identifying one. find() counts one hit per entry, and once a shard is full, storing a new key
+// evicts from that shard a batch of its least-hit entries. Thread-safe.
 class Handle final {
   public:
     // The capacity of the process-wide Handle: the most selections kept across every op.
@@ -33,15 +33,25 @@ class Handle final {
     // equal keys must select the same implementations.
     using Key = std::string;
 
-    // The implementations an op selected for one key, in preference order, as the numbers the op
-    // gives its implementations.
-    using Selection = std::vector<uint32_t>;
+    // The implementations an op selected for one key, in preference order, by name: the op's
+    // table knows each of them.
+    using Selection = std::vector<const char*>;
 
     // A Handle of kDefaultCapacity.
     Handle() noexcept : Handle(kDefaultCapacity) {}
 
     // A Handle of capacity selections. Zero throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT.
     explicit Handle(std::size_t capacity);
+
+    // Registers table as op's, where the op keeps its implementations by name. The Handle keeps
+    // the pointer, which must stay valid while the process runs. Registering op's own table again
+    // changes nothing. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when op is null or
+    // empty, table is null or op has another table.
+    void registerOp(const char* op, const void* table);
+
+    // The table op registered, or nullptr when op is not registered. Throws Exception with
+    // FTRAIN_STATUS_INVALID_ARGUMENT when op is null or empty.
+    const void* findOp(const char* op) const;
 
     // Returns the selection stored for op under key, counting one hit for the entry, or no value
     // when there is none. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when op is null or
@@ -104,6 +114,9 @@ class Handle final {
 
     std::size_t shard_capacity_ = 0;
     mutable std::array<Shard, kShardCount> shards_{};
+
+    mutable std::shared_mutex ops_mutex_;
+    std::unordered_map<std::string, const void*> ops_;
 };
 
 // Returns the process-wide Handle.

@@ -4,6 +4,9 @@
 #ifndef FTRAIN_PRIMITIVE_HPP_
 #define FTRAIN_PRIMITIVE_HPP_
 
+#include <memory>
+#include <vector>
+
 #include "flash_train/common.h"
 
 namespace ftrain {
@@ -16,16 +19,27 @@ namespace ftrain {
 struct Primitive {
     virtual ~Primitive() = default;
 
-    // The name the implementation was selected under. The string stays valid
-    // while the Primitive lives.
-    virtual const char* getName() const noexcept = 0;
-
     // The workspace bytes execute() needs.
     virtual uint64_t getRequiredWorkspaceBytes() const noexcept = 0;
 
     // workspace holds at least getRequiredWorkspaceBytes() bytes, and is
     // non-null when that is nonzero.
     virtual void execute(void* workspace, uint64_t workspace_bytes, hipStream_t stream) const = 0;
+};
+
+// One implementation of an operator over one kind of Problem, as a selection reads it. TImpl provides
+// static isApplicable(const TProblem&), a constructor from const TProblem& and static getName().
+template<typename TImpl, typename TProblem>
+class PrimitiveMeta final {
+  public:
+    // Whether TImpl supports problem.
+    bool isApplicable(const TProblem& problem) { return TImpl::isApplicable(problem); }
+
+    // A TImpl configured for problem.
+    std::unique_ptr<Primitive> makePrimitive(const TProblem& problem) { return std::make_unique<TImpl>(problem); }
+
+    // The name of TImpl.
+    const char* getName() { return TImpl::getName(); }
 };
 
 }  // namespace ftrain

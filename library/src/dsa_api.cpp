@@ -5,7 +5,7 @@
 
 #include "flash_train/logging.hpp"
 #include "flash_train/common.hpp"
-#include "flash_train/op/dsa.hpp"
+#include "flash_train/dsa/indexer_fwd.hpp"
 
 namespace {
 
@@ -68,7 +68,9 @@ extern "C" FTrainStatus ftrainDSAIndexerFwdPlanGetPrimName(FTrainDSAIndexerFwdPl
         FTRAIN_REQUIRE(name != nullptr,
                        FTRAIN_STATUS_INVALID_ARGUMENT,
                        "ftrainDSAIndexerFwdPlanGetPrimName: name output must not be null");
-        *name = primitiveAt(plan, index, "ftrainDSAIndexerFwdPlanGetPrimName").getName();
+        // The range check covers the names too: the Plan keeps one per Primitive.
+        (void)primitiveAt(plan, index, "ftrainDSAIndexerFwdPlanGetPrimName");
+        *name = plan->getPrimitiveName(index);
     });
 }
 

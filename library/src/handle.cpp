@@ -29,6 +29,25 @@ Handle::Handle(std::size_t capacity) {
     shard_capacity_ = (capacity + kShardCount - 1) / kShardCount;
 }
 
+void Handle::registerOp(const char* op, const void* table) {
+    FTRAIN_REQUIRE(op != nullptr && op[0] != '\0' && table != nullptr,
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "Handle::registerOp: op must not be empty and table must not be null");
+    const std::unique_lock lock(ops_mutex_);
+    const auto insertion = ops_.emplace(op, table);
+    if (!insertion.second && insertion.first->second != table) {
+        FTRAIN_THROW(FTRAIN_STATUS_INVALID_ARGUMENT, "Handle::registerOp: %s has another table registered", op);
+    }
+}
+
+const void* Handle::findOp(const char* op) const {
+    FTRAIN_REQUIRE(
+        op != nullptr && op[0] != '\0', FTRAIN_STATUS_INVALID_ARGUMENT, "Handle::findOp: op must not be empty");
+    const std::shared_lock lock(ops_mutex_);
+    const auto found = ops_.find(op);
+    return found == ops_.end() ? nullptr : found->second;
+}
+
 std::optional<Handle::Selection> Handle::find(const char* op, const Key& key) const {
     FTRAIN_REQUIRE(
         op != nullptr && op[0] != '\0', FTRAIN_STATUS_INVALID_ARGUMENT, "Handle::find: op must not be empty");

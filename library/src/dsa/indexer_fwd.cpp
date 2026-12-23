@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,12 +14,11 @@
 #include "flash_train/common.hpp"
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
-#include "flash_train/handle.hpp"
 #include "flash_train/dsa/indexer_fwd.hpp"
 
 namespace {
 
-// The Indexer forward's name: in the selection cache and at the head of its messages.
+// The Indexer forward's name: at the head of its messages.
 constexpr const char* kDSAIndexerFwd = "DSAIndexerFwd";
 
 std::uint64_t elementBytes(FTrainDataType type) noexcept {
@@ -229,13 +227,10 @@ std::vector<std::string_view> findCandidateNames(const IndexerFwdProblem& proble
 }  // namespace
 
 const IndexerFwdMetaTable& indexerFwdMetas() {
-    ftrain::Handle& handle = ftrain::getGlobalHandle();
-    if (const void* table = handle.findOp(kDSAIndexerFwd)) { return *static_cast<const IndexerFwdMetaTable*>(table); }
     static const IndexerFwdMetaTable table = [] {
         IndexerFwdMetaTable table;
         return table;
     }();
-    handle.registerOp(kDSAIndexerFwd, &table);
     return table;
 }
 
@@ -249,9 +244,9 @@ const IndexerFwdMeta* IndexerFwdMetaTable::find(std::string_view name) const noe
 // The names of the implementations that support problem, the generic one first and then the MMAC
 // ones of their dtype chain ranked by shape; empty when none does. Only when no candidate
 // supports the call does every implementation follow in registration order.
-ftrain::Handle::Selection selectIndexerFwd(const IndexerFwdProblem& problem) {
+std::vector<const char*> selectIndexerFwd(const IndexerFwdProblem& problem) {
     const IndexerFwdMetaTable& table = indexerFwdMetas();
-    ftrain::Handle::Selection selected;
+    std::vector<const char*> selected;
     for (const std::string_view name : findCandidateNames(problem)) {
         const IndexerFwdMeta* meta = table.find(name);
         if (meta != nullptr && meta->isApplicable(problem)) { selected.push_back(meta->name); }
@@ -264,24 +259,13 @@ ftrain::Handle::Selection selectIndexerFwd(const IndexerFwdProblem& problem) {
     return selected;
 }
 
-// The implementations selected for problem, as the Handle has them cached under the call's key; a
-// key without a cached selection gets it selected and stored. Empty when none supports the call.
-ftrain::Handle::Selection cachedIndexerFwdSelection(const IndexerFwdProblem& problem) {
-    ftrain::Handle& handle        = ftrain::getGlobalHandle();
-    const ftrain::Handle::Key key = problem.getKey();
-    if (std::optional<ftrain::Handle::Selection> cached = handle.find(kDSAIndexerFwd, key)) { return *cached; }
-    const ftrain::Handle::Selection selection = selectIndexerFwd(problem);
-    handle.store(kDSAIndexerFwd, key, selection);
-    return selection;
-}
-
 }  // namespace dsa
 }  // namespace ftrain
 
 FTrainDSAIndexerFwdPlanStruct::FTrainDSAIndexerFwdPlanStruct(const FTrainDSAIndexerFwdArgs& args) {
     const ftrain::dsa::IndexerFwdProblem problem{args};
     const ftrain::dsa::IndexerFwdMetaTable& table = ftrain::dsa::indexerFwdMetas();
-    const ftrain::Handle::Selection selection     = ftrain::dsa::cachedIndexerFwdSelection(problem);
+    const std::vector<const char*> selection      = ftrain::dsa::selectIndexerFwd(problem);
     primitives.reserve(selection.size());
     names.reserve(selection.size());
     for (const char* name : selection) {

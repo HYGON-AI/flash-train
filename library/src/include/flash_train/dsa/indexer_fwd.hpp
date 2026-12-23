@@ -107,8 +107,7 @@ void IndexerFwdMetaTable::add() {
                                     [](const IndexerFwdProblem& problem) { return Meta{}.makePrimitive(problem); }});
 }
 
-// The op's table, registered in the process-wide Handle: every implementation, in registration
-// order.
+// The op's table: every implementation, in registration order.
 const IndexerFwdMetaTable& indexerFwdMetas();
 
 }  // namespace dsa

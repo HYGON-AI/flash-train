@@ -6,7 +6,7 @@
 #include "flash_train/logging.hpp"
 #include "flash_train/api.hpp"
 #include "flash_train/tensor.hpp"
-#include "flash_train/dsa.hpp"
+#include "flash_train/op/dsa.hpp"
 
 namespace {
 

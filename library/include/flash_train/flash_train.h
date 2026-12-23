@@ -6,6 +6,6 @@
 
 #include <flash_train/env.h>
 #include <flash_train/common.h>
-#include <flash_train/dsa.h>
+#include <flash_train/op/dsa.h>
 
 #endif

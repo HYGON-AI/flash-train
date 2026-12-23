@@ -7,7 +7,7 @@
 #include <memory>
 #include <vector>
 
-#include "flash_train/dsa.h"
+#include "flash_train/op/dsa.h"
 #include "flash_train/primitive.hpp"
 
 // Opaque C API handle backs. The structs live in the global namespace to

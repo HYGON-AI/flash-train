@@ -12,7 +12,7 @@
 
 #include "flash_train/error.hpp"
 #include "flash_train/op/dsa.hpp"
-#include "flash_train/tensor.hpp"
+#include "flash_train/common.hpp"
 
 namespace {
 

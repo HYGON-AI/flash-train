@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "flash_train/api.hpp"
+#include "flash_train/common.hpp"
 
 namespace ftrain {
 namespace {

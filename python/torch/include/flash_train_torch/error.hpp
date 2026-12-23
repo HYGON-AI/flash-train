@@ -41,7 +41,7 @@ namespace py = pybind11;
 // starts a new one. Overflow truncates.
 class ErrorBuffer final {
   public:
-    static constexpr std::size_t kCapacity = 1024;
+    static constexpr std::size_t kCapacity = 2048;
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 2, 3)))
 #endif

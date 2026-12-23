@@ -46,7 +46,7 @@ namespace ftrain {
 // starts a new one. Overflow truncates.
 class ErrorBuffer final {
   public:
-    static constexpr std::size_t kCapacity = 1024;
+    static constexpr std::size_t kCapacity = 2048;
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 2, 3)))
 #endif
@@ -81,7 +81,7 @@ template<typename... Arguments>
 void genMessage(ErrorBuffer& out, const char* pattern, const Arguments&... arguments) noexcept;
 
 // A status code plus a diagnostic message stored inside the object (at most
-// 1023 characters). A successful Result always has an empty message; the
+// 2047 characters). A successful Result always has an empty message; the
 // message is always null-terminated. Copies are independent.
 struct Result final {
     Result() noexcept = default;

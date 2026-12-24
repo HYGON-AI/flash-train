@@ -15,9 +15,9 @@
 
 namespace ftrain {
 
-// The data type's name as its constant spells it, without the
-// FTRAIN_DATA_TYPE_ prefix; nullptr for any other value.
-inline const char* dataTypeToText(FTrainDataType type) noexcept {
+// The data type's name as its constant spells it, without the FTRAIN_DATA_TYPE_ prefix. Throws Exception
+// with FTRAIN_STATUS_INVALID_ARGUMENT for any other value.
+inline const char* dataTypeToText(FTrainDataType type) {
     switch (type) {
         case FTRAIN_DATA_TYPE_FP64: return "FP64";
         case FTRAIN_DATA_TYPE_INT64: return "INT64";
@@ -42,7 +42,26 @@ inline const char* dataTypeToText(FTrainDataType type) noexcept {
         case FTRAIN_DATA_TYPE_UINT4: return "UINT4";
         case FTRAIN_DATA_TYPE_UFP1_E1M0: return "UFP1_E1M0";
         case FTRAIN_DATA_TYPE_UINT1: return "UINT1";
-        default: return nullptr;
+        default:
+            FTRAIN_THROW(
+                FTRAIN_STATUS_INVALID_ARGUMENT, "dataTypeToText: %u is not a data type", static_cast<unsigned>(type));
+    }
+}
+
+// The bytes one element of a data type takes; 1 for any value that is not a data type.
+inline uint64_t elementBytes(FTrainDataType type) {
+    switch (type) {
+        case FTRAIN_DATA_TYPE_FP64:
+        case FTRAIN_DATA_TYPE_INT64:
+        case FTRAIN_DATA_TYPE_UINT64: return 8;
+        case FTRAIN_DATA_TYPE_FP32:
+        case FTRAIN_DATA_TYPE_INT32:
+        case FTRAIN_DATA_TYPE_UINT32: return 4;
+        case FTRAIN_DATA_TYPE_FP16:
+        case FTRAIN_DATA_TYPE_BF16:
+        case FTRAIN_DATA_TYPE_INT16:
+        case FTRAIN_DATA_TYPE_UINT16: return 2;
+        default: return 1;
     }
 }
 
@@ -95,17 +114,13 @@ FTrainStatus invokeApi(Function&& function) noexcept {
 
 // FTrainTensor lives in the global namespace, so does its overload: that is where FTRAIN_LOG
 // looks for it.
-inline void toErrorText(ftrain::ErrorBuffer& out, const FTrainTensor& tensor) noexcept {
+inline void toErrorText(ftrain::ErrorBuffer& out, const FTrainTensor& tensor) {
     out.appendFormat("memory=%p num_dims=%u dims=(", tensor.memory, static_cast<unsigned>(tensor.num_dims));
     for (uint8_t index = 0; index < tensor.num_dims && index < FTRAIN_TENSOR_MAX_DIMS; ++index) {
         out.appendFormat(index == 0 ? "%u" : ", %u", static_cast<unsigned>(tensor.dims[index]));
     }
     out.appendStr(") dtype=");
-    if (const char* text = ftrain::dataTypeToText(tensor.data_type); text != nullptr) {
-        out.appendStr(text);
-    } else {
-        out.appendFormat("%u", static_cast<unsigned>(tensor.data_type));
-    }
+    out.appendStr(ftrain::dataTypeToText(tensor.data_type));
 }
 
 #endif

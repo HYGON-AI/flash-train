@@ -28,7 +28,7 @@ Restrictions readRestrictions() {
 }  // namespace
 
 // The process's Restrictions, read once: the environment does not change while the process runs.
-const Restrictions& restrictions() noexcept {
+const Restrictions& restrictions() {
     static const Restrictions current = readRestrictions();
     return current;
 }

@@ -18,7 +18,7 @@ struct Restrictions final {
 // The process's Restrictions, read once from the environment on the first call: FTRAIN_FORCE_DETERMINISTIC
 // and FTRAIN_SKIP_FINDS each turn their switch on when they hold a value other than empty or "0" once
 // trimmed of spaces and tabs.
-const Restrictions& restrictions() noexcept;
+const Restrictions& restrictions();
 
 }  // namespace ftrain
 

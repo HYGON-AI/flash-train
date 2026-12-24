@@ -20,7 +20,7 @@ struct Primitive {
     virtual ~Primitive() = default;
 
     // The workspace bytes execute() needs.
-    virtual uint64_t getRequiredWorkspaceBytes() const noexcept = 0;
+    virtual uint64_t getRequiredWorkspaceBytes() const = 0;
 
     // workspace holds at least getRequiredWorkspaceBytes() bytes, and is
     // non-null when that is nonzero.

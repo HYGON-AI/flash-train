@@ -30,21 +30,6 @@ struct Primitive {
     virtual const char* getName() const noexcept = 0;
 };
 
-// One implementation of an operator over one kind of Problem, as a registry reads it. TImpl provides
-// static isApplicable(const TProblem&), a constructor from const TProblem& and static name().
-template<typename TImpl, typename TProblem>
-class PrimitiveMeta final {
-  public:
-    // Whether TImpl supports problem.
-    bool isApplicable(const TProblem& problem) { return TImpl::isApplicable(problem); }
-
-    // A TImpl configured for problem.
-    std::unique_ptr<Primitive> makePrimitive(const TProblem& problem) { return std::make_unique<TImpl>(problem); }
-
-    // The name of TImpl.
-    const char* name() { return TImpl::name(); }
-};
-
 }  // namespace ftrain
 
 #endif

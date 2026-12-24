@@ -1,6 +1,10 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -13,8 +17,108 @@
 #include "flash_train/dsa/indexer_fwd.hpp"
 #include "flash_train/dsa/indexer_fwd/generic_indexer_fwd.hpp"
 
+namespace {
+
+// The Indexer forward's name: at the head of its messages.
+constexpr const char* kDSAIndexerFwd = "DSAIndexerFwd";
+
+// FTRAIN_STATUS_OVERFLOW when name's elements take more bytes than a uint64_t counts.
+void requireBytesFit(const FTrainTensor& tensor, const char* name) {
+    std::uint64_t bytes = ftrain::elementBytes(tensor.data_type);
+    for (std::uint32_t index = 0; index < tensor.num_dims && index < FTRAIN_TENSOR_MAX_DIMS; ++index) {
+        const std::uint32_t dim = tensor.dims[index];
+        if (dim != 0 && bytes > std::numeric_limits<std::uint64_t>::max() / dim) {
+            FTRAIN_THROW(FTRAIN_STATUS_OVERFLOW, "%s: %s's byte size does not fit in uint64_t", kDSAIndexerFwd, name);
+        }
+        bytes *= dim;
+    }
+}
+
+}  // namespace
+
 namespace ftrain {
 namespace dsa {
+
+IndexerFwdProblem::IndexerFwdProblem(const FTrainDSAIndexerFwdArgs& args, const Device& device,
+                                     const Restrictions& restrictions)
+    : q_(args.q), k_(args.k), w_(args.w), scores_(args.scores), ratio_(args.ratio), sm_scale_(args.sm_scale),
+      device_(device), restrictions_(restrictions) {
+    const FTrainTensor* const tensors[4] = {&q_, &k_, &w_, &scores_};
+    const char* const names[4]           = {"q", "k", "w", "scores"};
+    for (std::size_t index = 0; index < 4; ++index) {
+        FTRAIN_REQUIRE(
+            tensors[index]->data_type != FTRAIN_DATA_TYPE_INVALID && tensors[index]->data_type < FTRAIN_DATA_TYPE_COUNT,
+            FTRAIN_STATUS_INVALID_ARGUMENT,
+            "%s: %s has an invalid data type %u",
+            kDSAIndexerFwd,
+            names[index],
+            static_cast<unsigned>(tensors[index]->data_type));
+        requireBytesFit(*tensors[index], names[index]);
+    }
+    FTRAIN_REQUIRE(
+        q_.num_dims == 4, FTRAIN_STATUS_INVALID_ARGUMENT, "%s: q must be (B,Sq,Hq,D), got %s", kDSAIndexerFwd, q_);
+    FTRAIN_REQUIRE(k_.num_dims == 4 && k_.dims[2] == 1,
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: k must be (B,Sk,1,D), got %s",
+                   kDSAIndexerFwd,
+                   k_);
+    FTRAIN_REQUIRE(
+        w_.num_dims == 3, FTRAIN_STATUS_INVALID_ARGUMENT, "%s: w must be (B,Sq,Hq), got %s", kDSAIndexerFwd, w_);
+    FTRAIN_REQUIRE(scores_.num_dims == 3,
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: scores must be (B,Sq,Sk), got %s",
+                   kDSAIndexerFwd,
+                   scores_);
+    FTRAIN_REQUIRE(k_.dims[0] == q_.dims[0] && k_.dims[3] == q_.dims[3],
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: k %s does not match q %s in batch and head dimension",
+                   kDSAIndexerFwd,
+                   k_,
+                   q_);
+    FTRAIN_REQUIRE(w_.dims[0] == q_.dims[0] && w_.dims[1] == q_.dims[1] && w_.dims[2] == q_.dims[2],
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: w %s does not match q %s in batch, query length and heads",
+                   kDSAIndexerFwd,
+                   w_,
+                   q_);
+    FTRAIN_REQUIRE(scores_.dims[0] == q_.dims[0] && scores_.dims[1] == q_.dims[1] && scores_.dims[2] == k_.dims[1],
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: scores %s does not match q %s and k %s in batch, query length and key length",
+                   kDSAIndexerFwd,
+                   scores_,
+                   q_,
+                   k_);
+    FTRAIN_REQUIRE(scores_.data_type == FTRAIN_DATA_TYPE_FP32,
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: scores must be FP32, got %s",
+                   kDSAIndexerFwd,
+                   scores_);
+    FTRAIN_REQUIRE(ratio_ >= 1,
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: ratio must be at least 1, got %lld",
+                   kDSAIndexerFwd,
+                   static_cast<long long>(ratio_));
+    FTRAIN_REQUIRE(std::isfinite(sm_scale_),
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: sm_scale must be finite, got %g",
+                   kDSAIndexerFwd,
+                   static_cast<double>(sm_scale_));
+}
+
+bool IndexerFwdProblem::hasInt32Indexing() const noexcept {
+    constexpr std::int32_t limit = std::numeric_limits<std::int32_t>::max();
+    if (ratio_ > limit) { return false; }
+    for (const FTrainTensor* tensor : {&q_, &k_, &w_, &scores_}) {
+        std::uint64_t count = 1;
+        for (std::uint32_t index = 0; index < tensor->num_dims; ++index) {
+            const std::uint32_t dim = tensor->dims[index];
+            if (dim > static_cast<std::uint32_t>(limit)) { return false; }
+            if (dim != 0 && count > static_cast<std::uint64_t>(limit) / dim) { return false; }
+            count *= dim;
+        }
+    }
+    return true;
+}
 
 // The Meta of an implementation of the Indexer forward: the entry points a Plan takes it through.
 struct IndexerFwdPrimMeta final {

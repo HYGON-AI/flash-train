@@ -1,26 +1,27 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <math.h>
 #include <type_traits>
 
 #include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include "flash_train/device.hpp"
-#include "flash_train/dsa/dense_score_bf16.hpp"
-#include "flash_train/dsa/dense_typed_score.hpp"
-#include "flash_train/dsa/mmac_device.hpp"
 #include "flash_train/error.hpp"
+#include "flash_train/dsa/mmac_device.hpp"
+#include "flash_train/dsa/dense_typed_score.hpp"
+#include "flash_train/dsa/indexer_fwd/bf16_indexer_fwd.hpp"
 
+// Multi-query index-score implementation.
+// Four query waves share one 64-key BF16 tile; each wave retains its own Q.
 #if FTRAIN_DSA_SUPPORTED_DEVICE
 #    include <du_mma.h>
 #endif
-
-namespace ftrain {
-namespace dsa {
 namespace hip_dsa_mla64 {
 using bf = __hip_bfloat16;
 #if FTRAIN_DSA_SUPPORTED_DEVICE
@@ -39,9 +40,6 @@ __device__ __forceinline__ void waitn(int n) {
     if (n == 0) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     bar();
 }
-// The asm below drives the load through m0, a register the compiler reserves and flags in a clobber list.
-#    pragma clang diagnostic push
-#    pragma clang diagnostic ignored "-Winline-asm"
 __device__ __forceinline__ void ld(Desc desc, int off, bf* dst) {
     asm volatile(
         "s_mov_b32 m0, %1\n\ts_nop 0\n\tbuffer_load_dwordx4 %0, %2, 0 " "offen lds" ::"v"(off),
@@ -49,8 +47,11 @@ __device__ __forceinline__ void ld(Desc desc, int off, bf* dst) {
         "s"(desc)
         : "m0", "memory");
 }
-#    pragma clang diagnostic pop
-
+#endif
+}  // namespace hip_dsa_mla64
+namespace hip_dsa_index_multi {
+using namespace hip_dsa_mla64;
+#if FTRAIN_DSA_SUPPORTED_DEVICE
 using saf_f2 = float __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ saf_f2 saf_pk_mul(saf_f2 a, saf_f2 b) {
     saf_f2 c;
@@ -119,9 +120,192 @@ __device__ __forceinline__ float target_xor(float x, int off) {
     }
     return __shfl_xor(x, off);
 }
-#endif
-}  // namespace hip_dsa_mla64
 
+template<int H, int MODE, int NT = 256, bool THD = false>
+__global__ __launch_bounds__(NT, 1) void index_score(const bf* q, const bf* kv, const bf* weights, const int* idx,
+                                                     float* out, float* denom, int T, int S, int K, int ratio,
+                                                     float scale, const int* cuq = nullptr, const int* cuk = nullptr,
+                                                     const int* offsets = nullptr, int nseq = 0) {
+    // One 64x128 BF16 K tile occupies16KiB; H64 is primarily VGPR-limited.
+    constexpr int D      = 128;
+    constexpr int STAGES = 4;
+    constexpr int QGROUP = 4;
+    const int lane = threadIdx.x & 63, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), r = lane & 15,
+              g = lane >> 4;
+    int group = blockIdx.x, qbase = blockIdx.y * T, kbase = blockIdx.y * S, offset = 0;
+    if constexpr (THD) {
+        int lo = 0, hi = nseq;
+        while (lo + 1 < hi) {
+            int mid = (lo + hi) / 2;
+            if (cuq[mid] / 4 + mid <= group)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        group  -= cuq[lo] / 4 + lo;
+        qbase   = cuq[lo];
+        kbase   = cuk[lo];
+        T       = cuq[lo + 1] - qbase;
+        S       = cuk[lo + 1] - kbase;
+        offset  = offsets ? offsets[lo] : 0;
+        if (group * 4 >= T) return;
+    }
+    const int qgroup = w, qt = group * QGROUP + qgroup, t = qbase + qt, h = r;
+    const int valid      = qt < T ? int(max(0LL, min(((long long)qt + offset + 1) / ratio, (long long)S))) : 0;
+    const int loop_limit = int(max(0LL, min(((long long)min((group + 1) * QGROUP, T) + offset) / ratio, (long long)S)));
+    constexpr int PH     = H;
+    kv += (size_t)kbase * D;
+    __shared__ __align__(16) bf sm[STAGES * 2048];
+    static_assert(MODE == 0 || MODE == 1, "Only score and score/LSE modes are validated");
+    // The post-MMAC barrier retires all K readers before head sums.
+    // The end-of-tile barrier retires sums readers before K staging resumes.
+    float* sums                 = reinterpret_cast<float*>(sm);
+    const unsigned long long ka = (unsigned long long)kv;
+    const Desc kd               = {(int)ka, (int)((ka >> 32) | 0x40000000u), (int)0x80000000u, 0x00020000};
+    AF qf[(H / 16)][D / 16];
+#    pragma unroll
+    for (int hp = 0; hp < (H / 16); hp++) {
+        // Same aligned NN32 fragment pairing as attention forward.
+        using QVec = unsigned int __attribute__((ext_vector_type(4)));
+#    pragma unroll
+        for (int j = 0; j < D / 32; j++) {
+            QVec v = (qt < T && h + hp * 16 < H)
+                         ? *(const QVec*)(q + ((size_t)t * PH + h + hp * 16) * D + j * 32 + g * 8)
+                         : QVec{0, 0, 0, 0};
+            asm volatile("" : "+v"(v)::"memory");
+            *(unsigned long long*)&qf[hp][j * 2].x[0]     = ((unsigned long long*)&v)[0];
+            *(unsigned long long*)&qf[hp][j * 2 + 1].x[0] = ((unsigned long long*)&v)[1];
+        }
+    }
+    float lse[(H / 16)];
+#    pragma unroll
+    for (int hp = 0; hp < (H / 16); hp++)
+        lse[hp] = (qt < T && h + hp * 16 < H) ? (float)weights[(size_t)t * PH + h + hp * 16] : 0.f;
+    float row_mx = -INFINITY;
+    for (int base = 0; base < loop_limit; base += 64) {
+        int pos = base + lane, ix = pos < loop_limit ? pos : -1;
+        // Exact validity of this query tile; retain the separate K-gather index.
+        const int flat = lane * 8, unsw = flat ^ ((flat >> 6 & 7) << 3), row = w * 16 + unsw / 32, col = unsw % 32;
+        // The tile's original lane-distributed indices also serve K gathering
+        // and score masks, with no assumptions about other query rows.
+        int key     = base + row;
+        int key2    = base + row + 32;
+        auto fetchk = [&](int j) {
+            int off = (key < loop_limit) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
+            ld(kd, off, sm + (j % STAGES) * 2048 + w * 512);
+            if constexpr (NT == 128) {
+                int off2 = (key2 < loop_limit) ? key2 * (D * 2) + (j * 32 + col) * 2 : -1;
+                ld(kd, off2, sm + (j % STAGES) * 2048 + (w + 2) * 512);
+            }
+        };
+        // Lane-only swizzled offsets for the four 16-dim fragment groups.  They do
+        // not depend on the K stage or the key, so compute them once and keep them
+        // opaque: without that the backend rematerialises the whole swizzle chain
+        // (~10 VALU ops) for every one of the 64 LDS reads per tile, and VALU is
+        // this kernel's binding pipe (measured 91-94 % utilisation).
+        const int lane_r = lane & 15, lane_g = lane >> 4;
+        int frag_a[4];
+#    pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int a      = (k * 16 + lane_r) * 32 + lane_g * 8;
+            a         ^= (a >> 6 & 7) << 3;
+            frag_a[k]  = a;
+        }
+        asm volatile("" ::"v"(frag_a[0]), "v"(frag_a[1]), "v"(frag_a[2]), "v"(frag_a[3]) : "memory");
+        CF sc[(H / 16)][4];
+#    pragma unroll
+        for (int k = 0; k < 4; k++) {
+#    pragma unroll
+            for (int hp = 0; hp < (H / 16); hp++) du_fill_fragment(sc[hp][k], 0.f);
+        }
+#    pragma unroll
+        for (int j = 0; j < STAGES; j++) fetchk(j);
+#    pragma unroll
+        for (int j = 0; j < D / 32; j++) {
+            if (j == 0) waitn(0);
+#    pragma unroll
+            for (int k = 0; k < 4; k++) {
+                using U4 = unsigned int __attribute__((ext_vector_type(4)));
+                U4 v     = *(const U4*)(sm + (j % STAGES) * 2048 + frag_a[k]);
+                BC b0, b1;
+                *(unsigned long long*)&b0.x[0] = ((unsigned long long*)&v)[0];
+                *(unsigned long long*)&b1.x[0] = ((unsigned long long*)&v)[1];
+#    pragma unroll
+                for (int hp = 0; hp < (H / 16); hp++) {
+                    du_mma_sync(sc[hp][k], qf[hp][j * 2], b0, sc[hp][k]);
+                    du_mma_sync(sc[hp][k], qf[hp][j * 2 + 1], b1, sc[hp][k]);
+                }
+            }
+        }
+
+        bar();
+#    pragma unroll
+        for (int k = 0; k < 4; k++) {
+#    pragma unroll
+            for (int z = 0; z < 4; z += 2) {
+                const bool ok0 = base + k * 16 + g + 4 * z < loop_limit,
+                           ok1 = base + k * 16 + g + 4 * (z + 1) < loop_limit;
+                saf_f2 v       = {0.f, 0.f};
+#    pragma unroll
+                for (int hp = 0; hp < (H / 16); hp++) {
+                    const float x = sc[hp][k].x[z] * scale, y = sc[hp][k].x[z + 1] * scale;
+                    const float vx = (x > 0 || isnan(x)) ? x : 0.f, vy = (y > 0 || isnan(y)) ? y : 0.f;
+                    v[0] += (ok0 && h + hp * 16 < H) ? vx * lse[hp] : 0.f;
+                    v[1] += (ok1 && h + hp * 16 < H) ? vy * lse[hp] : 0.f;
+                }
+#    pragma unroll
+                for (int off = 8; off; off >>= 1) {
+                    v = saf_pk_add(v, (saf_f2){target_xor<2>(v[0], off), target_xor<2>(v[1], off)});
+                }
+                if (r == 0) {
+                    sums[w * 64 + k * 16 + g + 4 * z]       = v[0];
+                    sums[w * 64 + k * 16 + g + 4 * (z + 1)] = v[1];
+                }
+            }
+        }
+        bar();
+        if (qt < T && pos < K) {
+            float v;
+            v = sums[w * 64 + lane];
+
+            out[(size_t)t * K + pos] = (pos < valid) ? v : -INFINITY;
+            if (pos < valid) row_mx = fmaxf(row_mx, v);
+        }
+        bar();
+    }
+    if (qt < T)
+        for (int k = loop_limit + lane; k < K; k += 64) out[(size_t)t * K + k] = -INFINITY;
+    if constexpr (MODE != 0) {
+        bar();
+        if (qt < T) {
+            float mx = row_mx;
+            for (int off = 32; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off));
+            float sum = 0.f;
+            for (int j = lane; j < valid; j += 64) sum += expf(out[(size_t)t * K + j] - mx);
+            for (int off = 32; off; off >>= 1) sum += __shfl_xor(sum, off);
+            if constexpr (MODE == 1) {
+                bool any_nan = false;
+                if (!isfinite(mx)) {
+                    for (int j = lane; j < valid; j += 64) any_nan |= isnan(out[(size_t)t * K + j]);
+                    any_nan = __ballot(any_nan) != 0;
+                }
+                if (lane == 0) denom[t] = valid ? (isfinite(mx) ? mx + logf(sum) : (any_nan ? NAN : mx)) : -INFINITY;
+            }
+            if constexpr (MODE == 3) {
+                for (int j = lane; j < K; j += 64)
+                    out[(size_t)t * K + j] = mx == -INFINITY ? 0.f : expf(out[(size_t)t * K + j] - mx) / sum;
+            }
+        }
+    }
+}
+
+#else
+template<int H, int MODE, int NT = 256, bool THD = false>
+__global__ void index_score(const bf*, const bf*, const bf*, const int*, float*, float*, int, int, int, int, float,
+                            const int* = nullptr, const int* = nullptr, const int* = nullptr, int = 0) {}
+#endif
+}  // namespace hip_dsa_index_multi
+// Transposed index-score implementation.
 // Adapted from fused_dsa/hip_dsa/kernels/softmax_exp.h.
 
 namespace hip_dsa_numeric {
@@ -164,6 +348,74 @@ __device__ __forceinline__ float softmax_exp(float x) {
 namespace hip_dsa_index_transposed {
 using namespace hip_dsa_mla64;
 #if FTRAIN_DSA_SUPPORTED_DEVICE
+using saf_f2 = float __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ saf_f2 saf_pk_mul(saf_f2 a, saf_f2 b) {
+    saf_f2 c;
+    asm volatile("v_pk_mul_f32 %0, %1, %2" : "=v"(c) : "v"(a), "v"(b));
+    return c;
+}
+__device__ __forceinline__ saf_f2 saf_pk_add(saf_f2 a, saf_f2 b) {
+    saf_f2 c;
+    asm volatile("v_pk_add_f32 %0, %1, %2" : "=v"(c) : "v"(a), "v"(b));
+    return c;
+}
+__device__ __forceinline__ saf_f2 saf_pk_fma(saf_f2 a, saf_f2 b, saf_f2 c) {
+    saf_f2 d;
+    asm volatile("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(d) : "v"(a), "v"(b), "v"(c));
+    return d;
+}
+__device__ __forceinline__ saf_f2 saf_exp_pair(saf_f2 x) {
+#    pragma clang fp contract(off)
+    const float hi = __uint_as_float(0x3fb8aa3bu), lo = __uint_as_float(0x32a5705fu);
+    const saf_f2 y = saf_pk_mul(x, (saf_f2){hi, hi});
+    const saf_f2 n = {__builtin_rintf(y[0]), __builtin_rintf(y[1])};
+    // First compensation retains scalar negate operands; packed negation would
+    // cost two extra instructions. Pair the independent second FMA and finaladd.
+    saf_f2 r       = {__builtin_fmaf(x[0], hi, -y[0]), __builtin_fmaf(x[1], hi, -y[1])};
+    r              = saf_pk_fma(x, (saf_f2){lo, lo}, r);
+    const saf_f2 f = saf_pk_add((saf_f2){y[0] - n[0], y[1] - n[1]}, r);
+    saf_f2 z;
+#    pragma unroll
+    for (int i = 0; i < 2; i++) {
+        int exponent;
+        asm("v_cvt_i32_f32 %0, %1" : "=v"(exponent) : "v"(n[i]));
+        float v = __builtin_amdgcn_ldexpf(__builtin_amdgcn_exp2f(f[i]), exponent);
+        if (x[i] < __uint_as_float(0xc2ce8ed0u)) v = 0.f;
+        if (x[i] > __uint_as_float(0x42b17218u)) v = INFINITY;
+        z[i] = v;
+    }
+    return z;
+}
+// AITER Hygon hip_reduce.h uses row_ror:8 (0x128); warp_sort.h
+// uses quad_perm 0xb1/0x4e and masked row_shl/shr:4 for exact XOR swaps.
+// Compiler intrinsics retain dependency/hazard tracking. Reduction order
+// stays XOR 8,4,2,1, and every floating-point addition is unchanged.
+template<int MODE>
+__device__ __forceinline__ float target_xor(float x, int off) {
+    int bits = __builtin_bit_cast(int, x), y;
+    if constexpr (MODE > 0) {
+        if (off == 1) {
+            y = __builtin_amdgcn_mov_dpp(bits, 0xb1, 0xf, 0xf, true);
+            return __builtin_bit_cast(float, y);
+        }
+        if (off == 2) {
+            y = __builtin_amdgcn_mov_dpp(bits, 0x4e, 0xf, 0xf, true);
+            return __builtin_bit_cast(float, y);
+        }
+    }
+    if constexpr (MODE == 2) {
+        if (off == 8) {
+            y = __builtin_amdgcn_mov_dpp(bits, 0x128, 0xf, 0xf, true);
+            return __builtin_bit_cast(float, y);
+        }
+        if (off == 4) {
+            y = __builtin_amdgcn_update_dpp(bits, bits, 0x104, 0xf, 0x5, true);
+            y = __builtin_amdgcn_update_dpp(y, bits, 0x114, 0xf, 0xa, true);
+            return __builtin_bit_cast(float, y);
+        }
+    }
+    return __shfl_xor(x, off);
+}
 
 // The common launcher selects exact unit-scale/LSE work where supported.
 // Defaults retain the original arithmetic for every other route.
@@ -174,11 +426,10 @@ __device__ __forceinline__ float index_lse_exp(float x) {
 }
 
 template<int H, int MODE, int NT = 256, bool THD = false, bool FAST_UNIT_SCALE = false, typename Weight = bf>
-__global__ __launch_bounds__(NT, 1) void index_score(const bf* q, const bf* kv, const Weight* weights,
-                                                     const int* /*idx*/, float* out, float* denom, int T, int S, int K,
-                                                     int ratio, float scale, const int* cuq = nullptr,
-                                                     const int* cuk = nullptr, const int* offsets = nullptr,
-                                                     int nseq = 0) {
+__global__ __launch_bounds__(NT, 1) void index_score(const bf* q, const bf* kv, const Weight* weights, const int* idx,
+                                                     float* out, float* denom, int T, int S, int K, int ratio,
+                                                     float scale, const int* cuq = nullptr, const int* cuk = nullptr,
+                                                     const int* offsets = nullptr, int nseq = 0) {
     // One 64x128 BF16 K tile occupies16KiB; H64 is primarily VGPR-limited.
     constexpr int D           = 128;
     constexpr int STAGES      = 4;
@@ -306,7 +557,7 @@ __global__ __launch_bounds__(NT, 1) void index_score(const bf* q, const bf* kv, 
     float row_mx = -INFINITY, row_sum = 0.f;
     bool row_nan = false;
     for (int base = 0; base < loop_limit; base += 64) {
-        int pos = base + lane;
+        int pos = base + lane, ix = pos < loop_limit ? pos : -1;
         // Exact validity of this query tile; retain the separate K-gather index.
         const int flat = lane * 8, unsw = flat ^ ((flat >> 6 & 7) << 3), row = w * 16 + unsw / 32, col = unsw % 32;
         // The tile's original lane-distributed indices also serve K gathering
@@ -504,200 +755,37 @@ __global__ void index_score(const bf*, const bf*, const Weight*, const int*, flo
 #endif
 }  // namespace hip_dsa_index_transposed
 
-// Four query rows share one 64-key BF16 K tile, one query a wave.
-namespace hip_dsa_index_multi {
-using namespace hip_dsa_mla64;
-#if FTRAIN_DSA_SUPPORTED_DEVICE
-template<int H, int MODE, int NT = 256, bool THD = false>
-__global__ __launch_bounds__(NT, 1) void index_score(const bf* q, const bf* kv, const bf* weights, const int* /*idx*/,
-                                                     float* out, float* denom, int T, int S, int K, int ratio,
-                                                     float scale, const int* cuq = nullptr, const int* cuk = nullptr,
-                                                     const int* offsets = nullptr, int nseq = 0) {
-    // One 64x128 BF16 K tile occupies16KiB; H64 is primarily VGPR-limited.
-    constexpr int D      = 128;
-    constexpr int STAGES = 4;
-    constexpr int QGROUP = 4;
-    const int lane = threadIdx.x & 63, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), r = lane & 15,
-              g = lane >> 4;
-    int group = blockIdx.x, qbase = blockIdx.y * T, kbase = blockIdx.y * S, offset = 0;
-    if constexpr (THD) {
-        int lo = 0, hi = nseq;
-        while (lo + 1 < hi) {
-            int mid = (lo + hi) / 2;
-            if (cuq[mid] / 4 + mid <= group)
-                lo = mid;
-            else
-                hi = mid;
-        }
-        group  -= cuq[lo] / 4 + lo;
-        qbase   = cuq[lo];
-        kbase   = cuk[lo];
-        T       = cuq[lo + 1] - qbase;
-        S       = cuk[lo + 1] - kbase;
-        offset  = offsets ? offsets[lo] : 0;
-        if (group * 4 >= T) return;
-    }
-    const int qgroup = w, qt = group * QGROUP + qgroup, t = qbase + qt, h = r;
-    const int valid      = qt < T ? int(max(0LL, min(((long long)qt + offset + 1) / ratio, (long long)S))) : 0;
-    const int loop_limit = int(max(0LL, min(((long long)min((group + 1) * QGROUP, T) + offset) / ratio, (long long)S)));
-    constexpr int PH     = H;
-    kv += (size_t)kbase * D;
-    __shared__ __align__(16) bf sm[STAGES * 2048];
-    static_assert(MODE == 0 || MODE == 1, "Only score and score/LSE modes are validated");
-    // The post-MMAC barrier retires all K readers before head sums.
-    // The end-of-tile barrier retires sums readers before K staging resumes.
-    float* sums                 = reinterpret_cast<float*>(sm);
-    const unsigned long long ka = (unsigned long long)kv;
-    const Desc kd               = {(int)ka, (int)((ka >> 32) | 0x40000000u), (int)0x80000000u, 0x00020000};
-    AF qf[(H / 16)][D / 16];
-#    pragma unroll
-    for (int hp = 0; hp < (H / 16); hp++) {
-        // Same aligned NN32 fragment pairing as attention forward.
-        using QVec = unsigned int __attribute__((ext_vector_type(4)));
-#    pragma unroll
-        for (int j = 0; j < D / 32; j++) {
-            QVec v = (qt < T && h + hp * 16 < H)
-                         ? *(const QVec*)(q + ((size_t)t * PH + h + hp * 16) * D + j * 32 + g * 8)
-                         : QVec{0, 0, 0, 0};
-            asm volatile("" : "+v"(v)::"memory");
-            *(unsigned long long*)&qf[hp][j * 2].x[0]     = ((unsigned long long*)&v)[0];
-            *(unsigned long long*)&qf[hp][j * 2 + 1].x[0] = ((unsigned long long*)&v)[1];
-        }
-    }
-    float lse[(H / 16)];
-#    pragma unroll
-    for (int hp = 0; hp < (H / 16); hp++)
-        lse[hp] = (qt < T && h + hp * 16 < H) ? (float)weights[(size_t)t * PH + h + hp * 16] : 0.f;
-    float row_mx = -INFINITY;
-    for (int base = 0; base < loop_limit; base += 64) {
-        int pos = base + lane;
-        // Exact validity of this query tile; retain the separate K-gather index.
-        const int flat = lane * 8, unsw = flat ^ ((flat >> 6 & 7) << 3), row = w * 16 + unsw / 32, col = unsw % 32;
-        // The tile's original lane-distributed indices also serve K gathering
-        // and score masks, with no assumptions about other query rows.
-        int key     = base + row;
-        int key2    = base + row + 32;
-        auto fetchk = [&](int j) {
-            int off = (key < loop_limit) ? key * (D * 2) + (j * 32 + col) * 2 : -1;
-            ld(kd, off, sm + (j % STAGES) * 2048 + w * 512);
-            if constexpr (NT == 128) {
-                int off2 = (key2 < loop_limit) ? key2 * (D * 2) + (j * 32 + col) * 2 : -1;
-                ld(kd, off2, sm + (j % STAGES) * 2048 + (w + 2) * 512);
-            }
-        };
-        // Lane-only swizzled offsets for the four 16-dim fragment groups.  They do
-        // not depend on the K stage or the key, so compute them once and keep them
-        // opaque: without that the backend rematerialises the whole swizzle chain
-        // (~10 VALU ops) for every one of the 64 LDS reads per tile, and VALU is
-        // this kernel's binding pipe (measured 91-94 % utilisation).
-        const int lane_r = lane & 15, lane_g = lane >> 4;
-        int frag_a[4];
-#    pragma unroll
-        for (int k = 0; k < 4; k++) {
-            int a      = (k * 16 + lane_r) * 32 + lane_g * 8;
-            a         ^= (a >> 6 & 7) << 3;
-            frag_a[k]  = a;
-        }
-        asm volatile("" ::"v"(frag_a[0]), "v"(frag_a[1]), "v"(frag_a[2]), "v"(frag_a[3]) : "memory");
-        CF sc[(H / 16)][4];
-#    pragma unroll
-        for (int k = 0; k < 4; k++) {
-#    pragma unroll
-            for (int hp = 0; hp < (H / 16); hp++) du_fill_fragment(sc[hp][k], 0.f);
-        }
-#    pragma unroll
-        for (int j = 0; j < STAGES; j++) fetchk(j);
-#    pragma unroll
-        for (int j = 0; j < D / 32; j++) {
-            if (j == 0) waitn(0);
-#    pragma unroll
-            for (int k = 0; k < 4; k++) {
-                using U4 = unsigned int __attribute__((ext_vector_type(4)));
-                U4 v     = *(const U4*)(sm + (j % STAGES) * 2048 + frag_a[k]);
-                BC b0, b1;
-                *(unsigned long long*)&b0.x[0] = ((unsigned long long*)&v)[0];
-                *(unsigned long long*)&b1.x[0] = ((unsigned long long*)&v)[1];
-#    pragma unroll
-                for (int hp = 0; hp < (H / 16); hp++) {
-                    du_mma_sync(sc[hp][k], qf[hp][j * 2], b0, sc[hp][k]);
-                    du_mma_sync(sc[hp][k], qf[hp][j * 2 + 1], b1, sc[hp][k]);
-                }
-            }
-        }
-
-        bar();
-#    pragma unroll
-        for (int k = 0; k < 4; k++) {
-#    pragma unroll
-            for (int z = 0; z < 4; z += 2) {
-                const bool ok0 = base + k * 16 + g + 4 * z < loop_limit,
-                           ok1 = base + k * 16 + g + 4 * (z + 1) < loop_limit;
-                saf_f2 v       = {0.f, 0.f};
-#    pragma unroll
-                for (int hp = 0; hp < (H / 16); hp++) {
-                    const float x = sc[hp][k].x[z] * scale, y = sc[hp][k].x[z + 1] * scale;
-                    const float vx = (x > 0 || isnan(x)) ? x : 0.f, vy = (y > 0 || isnan(y)) ? y : 0.f;
-                    v[0] += (ok0 && h + hp * 16 < H) ? vx * lse[hp] : 0.f;
-                    v[1] += (ok1 && h + hp * 16 < H) ? vy * lse[hp] : 0.f;
-                }
-#    pragma unroll
-                for (int off = 8; off; off >>= 1) {
-                    v = saf_pk_add(v, (saf_f2){target_xor<2>(v[0], off), target_xor<2>(v[1], off)});
-                }
-                if (r == 0) {
-                    sums[w * 64 + k * 16 + g + 4 * z]       = v[0];
-                    sums[w * 64 + k * 16 + g + 4 * (z + 1)] = v[1];
-                }
-            }
-        }
-        bar();
-        if (qt < T && pos < K) {
-            float v;
-            v = sums[w * 64 + lane];
-
-            out[(size_t)t * K + pos] = (pos < valid) ? v : -INFINITY;
-            if (pos < valid) row_mx = fmaxf(row_mx, v);
-        }
-        bar();
-    }
-    if (qt < T)
-        for (int k = loop_limit + lane; k < K; k += 64) out[(size_t)t * K + k] = -INFINITY;
-    if constexpr (MODE != 0) {
-        bar();
-        if (qt < T) {
-            float mx = row_mx;
-            for (int off = 32; off; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off));
-            float sum = 0.f;
-            for (int j = lane; j < valid; j += 64) sum += expf(out[(size_t)t * K + j] - mx);
-            for (int off = 32; off; off >>= 1) sum += __shfl_xor(sum, off);
-            if constexpr (MODE == 1) {
-                bool any_nan = false;
-                if (!isfinite(mx)) {
-                    for (int j = lane; j < valid; j += 64) any_nan |= isnan(out[(size_t)t * K + j]);
-                    any_nan = __ballot(any_nan) != 0;
-                }
-                if (lane == 0) denom[t] = valid ? (isfinite(mx) ? mx + logf(sum) : (any_nan ? NAN : mx)) : -INFINITY;
-            }
-            if constexpr (MODE == 3) {
-                for (int j = lane; j < K; j += 64)
-                    out[(size_t)t * K + j] = mx == -INFINITY ? 0.f : expf(out[(size_t)t * K + j] - mx) / sum;
-            }
-        }
-    }
-}
-
-#else
-template<int H, int MODE, int NT = 256, bool THD = false>
-__global__ void index_score(const bf*, const bf*, const bf*, const int*, float*, float*, int, int, int, int, float,
-                            const int* = nullptr, const int* = nullptr, const int* = nullptr, int = 0) {}
-#endif
-}  // namespace hip_dsa_index_multi
-
-namespace hip_dsa_dense_mmac {
 #define DENSE_CHUNK 32
 #define DENSE_THREADS 256
 #define DENSE_DCHUNK 128
 #define DENSE_MAX_TILES 36  // D <= 576 (DSv4 absorbed MLA)
+
+static size_t dense_mmac_shm_largeD_tpl(int Hq, int D, int Sk) {
+    int Hq_pad  = (Hq + 15) & ~15;
+    int dd      = (D < DENSE_DCHUNK ? D : DENSE_DCHUNK) + 8;
+    int qk_rows = (Hq_pad > 2 * DENSE_CHUNK) ? Hq_pad : 2 * DENSE_CHUNK;
+    return (size_t)Sk * 4 + (size_t)DENSE_THREADS * 4 + (size_t)qk_rows * dd * 2;
+}
+
+static size_t dense_mmac_shm(int Hq, int D, int Sk, bool bwd) {
+    int Hq_pad  = (Hq + 15) & ~15;
+    int dd      = bwd ? D : (D < DENSE_DCHUNK ? D : DENSE_DCHUNK);
+    size_t sz   = (size_t)DENSE_CHUNK * (dd + 8) * 2;  // k_lds
+    sz         += (size_t)Sk * 4;                      // score
+    if (bwd) {
+        // K, score-gradient, reduction and BF16 dS tiles; Q stays in registers.
+        sz += DENSE_THREADS * 4;                       // red
+        sz += (size_t)Hq_pad * (DENSE_CHUNK + 2) * 2;  // a_lds (ALDS = 34)
+    } else {
+        sz += (size_t)Hq_pad * (dd + 8) * 2;  // q_lds (forward kernels)
+        sz += DENSE_THREADS * 4;              // red (denom)
+    }
+    return sz;
+}
+
+static inline size_t dense_mmac_shm_v2(int D, int Sk) {
+    return (size_t)DENSE_CHUNK * (D + 8) * 2 + (size_t)Sk * 4 + DENSE_THREADS * 4;
+}
 
 // Adapted from fused_dsa/hip_dsa/kernels/dense_mmac.hip.
 
@@ -705,7 +793,7 @@ typedef uint16_t bf16;
 
 #define DM_MODE2_NACC 2
 
-[[maybe_unused]] __device__ static inline float bf16_to_float_dm(uint16_t v) {
+__device__ static inline float bf16_to_float_dm(uint16_t v) {
     union {
         float f;
         uint32_t u;
@@ -722,7 +810,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
                             const float* __restrict__ lse,  // (B, Sq, Hq)   [MODE 2]
                             float* __restrict__ out,        // (B, Sq, Sk)
                             float* __restrict__ denom,      // (B, Sq)       [MODE 1/2]
-                            int /*B*/, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride);
+                            int B, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride);
 
 #if FTRAIN_DSA_SUPPORTED_DEVICE
 
@@ -896,7 +984,7 @@ __device__ __forceinline__ static void dm_stage_q(const bf16* __restrict__ q, in
 }
 
 __device__ __forceinline__ static void dm_stage_q_chunk(const bf16* __restrict__ q, int row, int Hq, int D, int d0,
-                                                        int dchunk, int /*Hq_pad*/, int QLD, hbf16* q_lds) {
+                                                        int dchunk, int Hq_pad, int QLD, hbf16* q_lds) {
     const hbf16* qrow = (const hbf16*)(q + (size_t)row * Hq * D + d0);
     for (int h = threadIdx.x; h < Hq; h += DENSE_THREADS) {
         for (int d = 0; d < dchunk; d += 8) {
@@ -923,13 +1011,12 @@ __device__ __forceinline__ static void dm_load_k_chunk(hbf16* k_lds, const bf16*
 template<int MODE>
 static __global__ void __launch_bounds__(DENSE_THREADS)
     dense_score_mmac_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ w,
-                            const float* __restrict__ lse, float* __restrict__ out, float* __restrict__ denom,
-                            int /*B*/, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {
+                            const float* __restrict__ lse, float* __restrict__ out, float* __restrict__ denom, int B,
+                            int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {
     const int row    = blockIdx.x;
     const int b      = row / Sq;
     const int sq     = row - b * Sq;
     const int lane   = threadIdx.x & 63;
-    const int tid    = static_cast<int>(threadIdx.x);
     const int warp   = threadIdx.x >> 6;
     const int Hq_pad = (Hq + 15) & ~15;
     const int QLD    = D + 8;
@@ -997,7 +1084,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = m;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
+            if (threadIdx.x < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
             __syncthreads();
         }
         float mx = red[0];
@@ -1007,7 +1094,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = s;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] += red[threadIdx.x + st];
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
             __syncthreads();
         }
         if (threadIdx.x == 0) denom[row] = (col_limit == 0) ? -INFINITY : mx + logf(red[0]);
@@ -1017,7 +1104,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = s;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] += red[threadIdx.x + st];
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
             __syncthreads();
         }
         if (threadIdx.x == 0) denom[row] = red[0];
@@ -1027,16 +1114,16 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
 template<int MODE, int DK>
 static __global__ void __launch_bounds__(DENSE_THREADS)
     dense_score_mmac_kernel_v2(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ w,
-                               const float* __restrict__ lse, float* __restrict__ out, float* __restrict__ denom,
-                               int /*B*/, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {
-    const int row  = blockIdx.x;
-    const int b    = row / Sq;
-    const int sq   = row - b * Sq;
-    const int lane = threadIdx.x & 63;
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = threadIdx.x >> 6;
-    const int KLD  = D + 8;
-    const int r0   = warp * 16;
+                               const float* __restrict__ lse, float* __restrict__ out, float* __restrict__ denom, int B,
+                               int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {
+    const int row    = blockIdx.x;
+    const int b      = row / Sq;
+    const int sq     = row - b * Sq;
+    const int lane   = threadIdx.x & 63;
+    const int warp   = threadIdx.x >> 6;
+    const int Hq_pad = (Hq + 15) & ~15;
+    const int KLD    = D + 8;
+    const int r0     = warp * 16;
 
     int col_limit = (sq + 1) / ratio;
     if (col_limit > Sk) col_limit = Sk;
@@ -1119,7 +1206,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = m;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
+            if (threadIdx.x < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
             __syncthreads();
         }
         float mx = red[0];
@@ -1129,7 +1216,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = s;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] += red[threadIdx.x + st];
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
             __syncthreads();
         }
         if (threadIdx.x == 0) denom[row] = (col_limit == 0) ? -INFINITY : mx + logf(red[0]);
@@ -1139,7 +1226,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = s;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] += red[threadIdx.x + st];
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
             __syncthreads();
         }
         if (threadIdx.x == 0) denom[row] = red[0];
@@ -1150,18 +1237,18 @@ template<int MODE, int DK, bool FULL_HEADS = false, bool SCORE_RING = false>
 static __global__ void __launch_bounds__(DENSE_THREADS)
     dense_indexer_prefetch_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ w,
                                   const float* __restrict__ lse, float* __restrict__ out, float* __restrict__ denom,
-                                  int /*B*/, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {
+                                  int B, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {
     static_assert(!SCORE_RING || MODE == 0);
     D = DK * 16;
     if constexpr (FULL_HEADS) Hq = 64;
-    const int row  = blockIdx.x;
-    const int b    = row / Sq;
-    const int sq   = row - b * Sq;
-    const int lane = threadIdx.x & 63;
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = threadIdx.x >> 6;
-    const int KLD  = D + 8;
-    const int r0   = warp * 16;
+    const int row    = blockIdx.x;
+    const int b      = row / Sq;
+    const int sq     = row - b * Sq;
+    const int lane   = threadIdx.x & 63;
+    const int warp   = threadIdx.x >> 6;
+    const int Hq_pad = (Hq + 15) & ~15;
+    const int KLD    = D + 8;
+    const int r0     = warp * 16;
 
     int col_limit = (sq + 1) / ratio;
     if (col_limit > Sk) col_limit = Sk;
@@ -1245,7 +1332,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
             // Existing barrier also completes the prior chunk's LDS atomics.
             // Current scores still reside in acc: flush and clear the retired
             // score tile before the existing post-K-publication barrier.
-            if (chunk > 0 && tid < DENSE_CHUNK) {
+            if (chunk > 0 && threadIdx.x < DENSE_CHUNK) {
                 const int c = threadIdx.x;
                 out[(size_t)row * score_stride + chunk - DENSE_CHUNK + c] =
                     score_part[c] + score_part[DENSE_CHUNK + c] + score_part[2 * DENSE_CHUNK + c] +
@@ -1268,7 +1355,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
     if constexpr (SCORE_RING) {
         if (col_limit > 0) {
             const int last = ((col_limit - 1) / DENSE_CHUNK) * DENSE_CHUNK;
-            if (tid < (col_limit - last)) {
+            if (threadIdx.x < (col_limit - last)) {
                 const int c                                = threadIdx.x;
                 out[(size_t)row * score_stride + last + c] = score_part[c] + score_part[DENSE_CHUNK + c] +
                                                              score_part[2 * DENSE_CHUNK + c] +
@@ -1294,7 +1381,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = m;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
+            if (threadIdx.x < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
             __syncthreads();
         }
         float mx = red[0];
@@ -1304,7 +1391,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = s;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] += red[threadIdx.x + st];
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
             __syncthreads();
         }
         if (threadIdx.x == 0) denom[row] = (col_limit == 0) ? -INFINITY : mx + logf(red[0]);
@@ -1314,7 +1401,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = s;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] += red[threadIdx.x + st];
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
             __syncthreads();
         }
         if (threadIdx.x == 0) denom[row] = red[0];
@@ -1325,12 +1412,11 @@ template<int MODE, int DIM = 0>
 static __global__ void __launch_bounds__(DENSE_THREADS)
     dense_score_mmac_largeD_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ w,
                                    const float* __restrict__ lse, float* __restrict__ out, float* __restrict__ denom,
-                                   int /*B*/, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {
+                                   int B, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {
     const int row    = blockIdx.x;
     const int b      = row / Sq;
     const int sq     = row - b * Sq;
     const int lane   = threadIdx.x & 63;
-    const int tid    = static_cast<int>(threadIdx.x);
     const int warp   = threadIdx.x >> 6;
     const int Hq_pad = (Hq + 15) & ~15;
     // DIM > 0 specializes the D-chunk loops at compile time so the hoisted
@@ -1476,7 +1562,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = m;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
+            if (threadIdx.x < st) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + st]);
             __syncthreads();
         }
         float mx = red[0];
@@ -1486,7 +1572,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = s;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] += red[threadIdx.x + st];
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
             __syncthreads();
         }
         if (threadIdx.x == 0) denom[row] = (col_limit == 0) ? -INFINITY : mx + logf(red[0]);
@@ -1496,7 +1582,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
         red[threadIdx.x] = s;
         __syncthreads();
         for (int st = DENSE_THREADS / 2; st > 0; st >>= 1) {
-            if (tid < st) red[threadIdx.x] += red[threadIdx.x + st];
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
             __syncthreads();
         }
         if (threadIdx.x == 0) denom[row] = red[0];
@@ -1507,19 +1593,20 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
 
 template<int MODE>
 static __global__ void __launch_bounds__(DENSE_THREADS)
-    dense_score_mmac_kernel(const bf16* __restrict__, const bf16* __restrict__, const bf16* __restrict__,
-                            const float* __restrict__, float* __restrict__, float* __restrict__, int /*B*/, int, int,
-                            int, int, int, float, int) {}
+    dense_score_mmac_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ w,
+                            const float* __restrict__ lse, float* __restrict__ out, float* __restrict__ denom, int B,
+                            int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {}
 
 template<int MODE, int DIM>
 static __global__ void __launch_bounds__(DENSE_THREADS)
-    dense_score_mmac_largeD_kernel(const bf16* __restrict__, const bf16* __restrict__, const bf16* __restrict__,
-                                   const float* __restrict__, float* __restrict__, float* __restrict__, int /*B*/, int,
-                                   int, int, int, int, float, int) {}
+    dense_score_mmac_largeD_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ w,
+                                   const float* __restrict__ lse, float* __restrict__ out, float* __restrict__ denom,
+                                   int B, int Sq, int Sk, int Hq, int D, int ratio, float scale, int score_stride) {}
 
 template<int MODE, int DK, bool FULL_HEADS = false, bool SCORE_RING = false>
-static __global__ void dense_indexer_prefetch_kernel(const bf16*, const bf16*, const bf16*, const float*, float*,
-                                                     float*, int /*B*/, int, int, int, int, int, float, int) {}
+static __global__ void dense_indexer_prefetch_kernel(const bf16* q, const bf16* k, const bf16* w, const float* lse,
+                                                     float* out, float* denom, int B, int Sq, int Sk, int Hq, int D,
+                                                     int ratio, float scale, int score_stride) {}
 
 template<int MODE, int DK>
 static __global__ void __launch_bounds__(DENSE_THREADS)
@@ -1527,280 +1614,394 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
                                int, int, float, int) {}
 
 #endif  // supported gfx archs
-}  // namespace hip_dsa_dense_mmac
+namespace ftrain {
+namespace dsa {
 namespace {
 
-using hip_dsa_dense_mmac::bf16;
-using hip_dsa_mla64::bf;
+template<class Implementation, int MODE, int WIDTH, int HEADS>
+static inline void launch_dense_score_mmac_dispatch(hipStream_t stream, const void* q, const void* k, const void* w,
+                                                    const float* lse, float* out, float* denom, int B, int Sq, int Sk,
+                                                    int Hq, int D, int ratio, float scale, int score_stride = 0);
+template<class Implementation, int WIDTH, int HEADS>
+static void launch_indexer_fwd_mmac(hipStream_t stream, const void* q, const void* k, const void* w, float* scores,
+                                    int B, int Sq, int Sk, int Hq, int D, int ratio, float sm_scale,
+                                    int score_stride = 0);
 
-template<bool UnitScale>
-void launchQkFp32Weight(hipStream_t stream, const Bf16IndexScoreCall& c) {
-    hipLaunchKernelGGL((hip_dsa_index_transposed::index_score<32, 0, 256, false, UnitScale, float>),
-                       dim3((c.queries + 3) / 4, c.batch),
-                       dim3(256),
-                       0,
-                       stream,
-                       static_cast<const bf*>(c.q),
-                       static_cast<const bf*>(c.k),
-                       static_cast<const float*>(c.w),
-                       nullptr,
-                       c.scores,
-                       nullptr,
-                       c.queries,
-                       c.keys,
-                       c.keys,
-                       4,
-                       c.scale);
-    FTRAIN_CHECK_HIP(hipGetLastError);
+template<class Implementation, int WIDTH, int HEADS>
+static bool launch_indexer_fwd(hipStream_t stream, const void* q, const void* k, const void* w, float* scores, int B,
+                               int Sq, int Sk, int Hq, int, int D, int ratio, float sm_scale) {
+    // Fused single-kernel path (MMAC tensor core) only.  No
+    // hipblas/hipblaslt GEMM and no non-fused fallback is used anywhere in
+    // this operator.
+    launch_indexer_fwd_mmac<Implementation, WIDTH, HEADS>(stream, q, k, w, scores, B, Sq, Sk, Hq, D, ratio, sm_scale);
+    {
+        const hipError_t status = hipGetLastError();
+        if (status != hipSuccess) {
+            FTRAIN_THROW(
+                FTRAIN_STATUS_INTERNAL_ERROR, "bf16_indexer_fwd HIP call failed: %s", hipGetErrorString(status));
+        }
+    }
+    return true;
 }
 
-template<int HEADS>
-void launchMultiQuery(hipStream_t stream, const Bf16IndexScoreCall& c) {
-    hipLaunchKernelGGL((hip_dsa_index_multi::index_score<HEADS, 0, 256, false>),
-                       dim3((c.queries + 3) / 4, c.batch),
-                       dim3(256),
-                       0,
-                       stream,
-                       static_cast<const bf*>(c.q),
-                       static_cast<const bf*>(c.k),
-                       static_cast<const bf*>(c.w),
-                       nullptr,
-                       c.scores,
-                       nullptr,
-                       c.queries,
-                       c.keys,
-                       c.keys,
-                       c.ratio,
-                       c.scale);
-    FTRAIN_CHECK_HIP(hipGetLastError);
+template<class Implementation, int MODE, int WIDTH, int HEADS>
+static inline void launch_dense_score_mmac_dispatch(hipStream_t stream, const void* q, const void* k, const void* w,
+                                                    const float* lse, float* out, float* denom, int B, int Sq, int Sk,
+                                                    int Hq, int D, int ratio, float scale, int score_stride) {
+    if (score_stride <= 0) score_stride = Sk;
+    if constexpr (Implementation::kStaged || Implementation::kLargeD) {
+        const auto bytes =
+            Implementation::kLargeD ? dense_mmac_shm_largeD_tpl(Hq, D, Sk) : dense_mmac_shm(Hq, D, Sk, false);
+        if (bytes > ftrain::currentDevice().shared_memory) {
+            launchTiledDenseTypedScore(
+                stream,
+                static_cast<DenseTypedScoreMode>(MODE),
+                FTRAIN_DATA_TYPE_BF16,
+                DenseTypedScoreCall{q, k, w, lse, out, denom, B * Sq, Sq, Sk, Hq, D, ratio, scale});
+            return;
+        }
+    }
+
+    // Hq > 64 (DSv4-pro: 128 heads) runs the large-D kernel, which processes
+    // heads in 64-head passes; the v2/v1 kernels cover Hq <= 64 only.
+    if constexpr ((Implementation::kLargeD)) {
+        hipLaunchKernelGGL((dense_score_mmac_largeD_kernel<MODE, WIDTH>),
+                           B * Sq,
+                           DENSE_THREADS,
+                           dense_mmac_shm_largeD_tpl(Hq, D, Sk),
+                           stream,
+                           (const bf16*)q,
+                           (const bf16*)k,
+                           (const bf16*)w,
+                           lse,
+                           out,
+                           denom,
+                           B,
+                           Sq,
+                           Sk,
+                           Hq,
+                           D,
+                           ratio,
+                           scale,
+                           score_stride);
+        {
+            const hipError_t status = hipGetLastError();
+            if (status != hipSuccess) {
+                FTRAIN_THROW(
+                    FTRAIN_STATUS_INTERNAL_ERROR, "bf16_indexer_fwd HIP call failed: %s", hipGetErrorString(status));
+            }
+        }
+        return;
+    }
+    // v2 wins once the A-fragment hoist is amortized over enough key chunks;
+    // the small preset (Sk=128) is faster with the staged-Q v1 kernel.
+    // Hq % 16 == 0 required: v2 hoists the A fragments straight from global
+    // memory, and for Hq not a multiple of 16 the load would read rows past
+    // the head block (out-of-bounds at the last row of q).  The staged-Q v1
+    // kernel zero-pads those rows in LDS and is safe for any Hq.
+    if constexpr ((Implementation::kHoisted) || (Implementation::kPrefetch) || (Implementation::kScoreRing)) {
+        size_t shm = dense_mmac_shm_v2(D, Sk);
+        if constexpr ((Implementation::kPrefetch) || (Implementation::kScoreRing)) {
+            // MODE0 has no row denominator: retire each32-key score tile
+            // at existing barriers and reuse128B of LDS. The large dense
+            // indexer shapes gain residency without extra launches/barriers.
+            if constexpr ((Implementation::kScoreRing)) {
+                shm = (size_t)DENSE_CHUNK * (D + 8) * 2 + DENSE_CHUNK * sizeof(float) +
+                      4 * (size_t)DENSE_CHUNK * sizeof(float);
+                hipLaunchKernelGGL((dense_indexer_prefetch_kernel<0, 8, true, true>),
+                                   B * Sq,
+                                   DENSE_THREADS,
+                                   shm,
+                                   stream,
+                                   (const bf16*)q,
+                                   (const bf16*)k,
+                                   (const bf16*)w,
+                                   lse,
+                                   out,
+                                   denom,
+                                   B,
+                                   Sq,
+                                   Sk,
+                                   Hq,
+                                   D,
+                                   ratio,
+                                   scale,
+                                   score_stride);
+                {
+                    const hipError_t status = hipGetLastError();
+                    if (status != hipSuccess) {
+                        FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
+                                     "bf16_indexer_fwd HIP call failed: %s",
+                                     hipGetErrorString(status));
+                    }
+                }
+                return;
+            }
+            hipLaunchKernelGGL((dense_indexer_prefetch_kernel<0, WIDTH / 16, HEADS == 64>),
+                               B * Sq,
+                               DENSE_THREADS,
+                               shm,
+                               stream,
+                               (const bf16*)q,
+                               (const bf16*)k,
+                               (const bf16*)w,
+                               lse,
+                               out,
+                               denom,
+                               B,
+                               Sq,
+                               Sk,
+                               Hq,
+                               D,
+                               ratio,
+                               scale,
+                               score_stride);
+            {
+                const hipError_t status = hipGetLastError();
+                if (status != hipSuccess) {
+                    FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
+                                 "bf16_indexer_fwd HIP call failed: %s",
+                                 hipGetErrorString(status));
+                }
+            }
+            return;
+        }
+
+        hipLaunchKernelGGL((dense_score_mmac_kernel_v2<MODE, WIDTH / 16>),
+                           B * Sq,
+                           DENSE_THREADS,
+                           shm,
+                           stream,
+                           (const bf16*)q,
+                           (const bf16*)k,
+                           (const bf16*)w,
+                           lse,
+                           out,
+                           denom,
+                           B,
+                           Sq,
+                           Sk,
+                           Hq,
+                           D,
+                           ratio,
+                           scale,
+                           score_stride);
+        {
+            const hipError_t status = hipGetLastError();
+            if (status != hipSuccess) {
+                FTRAIN_THROW(
+                    FTRAIN_STATUS_INTERNAL_ERROR, "bf16_indexer_fwd HIP call failed: %s", hipGetErrorString(status));
+            }
+        }
+        return;
+    }
+    if constexpr (WIDTH > DENSE_DCHUNK) {
+        hipLaunchKernelGGL((dense_score_mmac_largeD_kernel<MODE, WIDTH>),
+                           B * Sq,
+                           DENSE_THREADS,
+                           dense_mmac_shm_largeD_tpl(Hq, D, Sk),
+                           stream,
+                           (const bf16*)q,
+                           (const bf16*)k,
+                           (const bf16*)w,
+                           lse,
+                           out,
+                           denom,
+                           B,
+                           Sq,
+                           Sk,
+                           Hq,
+                           D,
+                           ratio,
+                           scale,
+                           score_stride);
+    } else {
+        hipLaunchKernelGGL((dense_score_mmac_kernel<MODE>),
+                           B * Sq,
+                           DENSE_THREADS,
+                           dense_mmac_shm(Hq, D, Sk, false),
+                           stream,
+                           (const bf16*)q,
+                           (const bf16*)k,
+                           (const bf16*)w,
+                           lse,
+                           out,
+                           denom,
+                           B,
+                           Sq,
+                           Sk,
+                           Hq,
+                           D,
+                           ratio,
+                           scale,
+                           score_stride);
+    }
+    {
+        const hipError_t status = hipGetLastError();
+        if (status != hipSuccess) {
+            FTRAIN_THROW(
+                FTRAIN_STATUS_INTERNAL_ERROR, "bf16_indexer_fwd HIP call failed: %s", hipGetErrorString(status));
+        }
+    }
 }
 
-template<int HEADS>
-void launchTransposed(hipStream_t stream, const Bf16IndexScoreCall& c) {
-    hipLaunchKernelGGL((hip_dsa_index_transposed::index_score<HEADS, 0, 256, false>),
-                       dim3((c.queries + 3) / 4, c.batch),
-                       dim3(256),
-                       0,
-                       stream,
-                       static_cast<const bf*>(c.q),
-                       static_cast<const bf*>(c.k),
-                       static_cast<const bf*>(c.w),
-                       nullptr,
-                       c.scores,
-                       nullptr,
-                       c.queries,
-                       c.keys,
-                       c.keys,
-                       c.ratio,
-                       c.scale);
-    FTRAIN_CHECK_HIP(hipGetLastError);
+template<class Implementation, int WIDTH, int HEADS>
+static void launch_indexer_fwd_mmac(hipStream_t stream, const void* q, const void* k, const void* w, float* scores,
+                                    int B, int Sq, int Sk, int Hq, int D, int ratio, float sm_scale, int score_stride) {
+    launch_dense_score_mmac_dispatch<Implementation, 0, WIDTH, HEADS>(
+        stream, q, k, w, nullptr, scores, nullptr, B, Sq, Sk, Hq, D, ratio, sm_scale, score_stride);
 }
-
-// The tiled kernel, for the rows whose own block takes more shared memory than the current device has.
-void launchTiled(hipStream_t stream, const Bf16IndexScoreCall& c) {
-    // The same call in the typed kernels' layout.
-    const DenseTypedScoreCall typed{c.q,
-                                    c.k,
-                                    c.w,
-                                    nullptr,
-                                    c.scores,
-                                    nullptr,
-                                    c.batch * c.queries,
-                                    c.queries,
-                                    c.keys,
-                                    c.heads,
-                                    c.head_dim,
-                                    c.ratio,
-                                    c.scale};
-    launchTiledDenseTypedScore(stream, DenseTypedScoreMode::Indexer, FTRAIN_DATA_TYPE_BF16, typed);
-}
-
-template<int DK>
-void launchHoisted(hipStream_t stream, const Bf16IndexScoreCall& c, std::size_t shared) {
-    hipLaunchKernelGGL((hip_dsa_dense_mmac::dense_score_mmac_kernel_v2<0, DK>),
-                       c.batch * c.queries,
-                       DENSE_THREADS,
-                       shared,
-                       stream,
-                       static_cast<const bf16*>(c.q),
-                       static_cast<const bf16*>(c.k),
-                       static_cast<const bf16*>(c.w),
-                       nullptr,
-                       c.scores,
-                       nullptr,
-                       c.batch,
-                       c.queries,
-                       c.keys,
-                       c.heads,
-                       c.head_dim,
-                       c.ratio,
-                       c.scale,
-                       c.keys);
-    FTRAIN_CHECK_HIP(hipGetLastError);
-}
-
-template<int DK, bool FULL_HEADS, bool SCORE_RING = false>
-void launchPrefetch(hipStream_t stream, const Bf16IndexScoreCall& c, std::size_t shared) {
-    hipLaunchKernelGGL((hip_dsa_dense_mmac::dense_indexer_prefetch_kernel<0, DK, FULL_HEADS, SCORE_RING>),
-                       c.batch * c.queries,
-                       DENSE_THREADS,
-                       shared,
-                       stream,
-                       static_cast<const bf16*>(c.q),
-                       static_cast<const bf16*>(c.k),
-                       static_cast<const bf16*>(c.w),
-                       nullptr,
-                       c.scores,
-                       nullptr,
-                       c.batch,
-                       c.queries,
-                       c.keys,
-                       c.heads,
-                       c.head_dim,
-                       c.ratio,
-                       c.scale,
-                       c.keys);
-    FTRAIN_CHECK_HIP(hipGetLastError);
-}
-
-template<int WIDTH>
-void launchLargeD(hipStream_t stream, const Bf16IndexScoreCall& c, std::size_t shared) {
-    hipLaunchKernelGGL((hip_dsa_dense_mmac::dense_score_mmac_largeD_kernel<0, WIDTH>),
-                       c.batch * c.queries,
-                       DENSE_THREADS,
-                       shared,
-                       stream,
-                       static_cast<const bf16*>(c.q),
-                       static_cast<const bf16*>(c.k),
-                       static_cast<const bf16*>(c.w),
-                       nullptr,
-                       c.scores,
-                       nullptr,
-                       c.batch,
-                       c.queries,
-                       c.keys,
-                       c.heads,
-                       c.head_dim,
-                       c.ratio,
-                       c.scale,
-                       c.keys);
-    FTRAIN_CHECK_HIP(hipGetLastError);
-}
-
 }  // namespace
 
-void launchBf16QkFp32WeightScore(hipStream_t stream, const Bf16IndexScoreCall& call) {
-    if (call.scale == 1.0f) {
-        launchQkFp32Weight<true>(stream, call);
-    } else {
-        launchQkFp32Weight<false>(stream, call);
+}  // namespace dsa
+}  // namespace ftrain
+
+namespace ftrain {
+namespace dsa {
+
+void launchBf16QkFp32WeightIndexerFwd(hipStream_t stream, const void* q, const void* k, const void* w, float* scores,
+                                      int batch, int queries, int keys, float scale) {
+    using hip_dsa_mla64::bf;
+    const auto launch = [&](auto unit) {
+        constexpr bool unit_scale = decltype(unit)::value;
+        hipLaunchKernelGGL((hip_dsa_index_transposed::index_score<32, 0, 256, false, unit_scale, float>),
+                           dim3((queries + 3) / 4, batch),
+                           256,
+                           0,
+                           stream,
+                           static_cast<const bf*>(q),
+                           static_cast<const bf*>(k),
+                           static_cast<const float*>(w),
+                           nullptr,
+                           scores,
+                           nullptr,
+                           queries,
+                           keys,
+                           keys,
+                           4,
+                           scale);
+    };
+    if (scale == 1.0f)
+        launch(std::true_type{});
+    else
+        launch(std::false_type{});
+    const auto status = hipGetLastError();
+    if (status != hipSuccess) {
+        FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR, "BF16 Q/K indexer launch: %s", hipGetErrorString(status));
     }
 }
 
-void launchBf16MultiQueryScore(hipStream_t stream, const Bf16IndexScoreCall& call) {
-    switch (call.heads) {
-        case 16: launchMultiQuery<16>(stream, call); return;
-        case 32: launchMultiQuery<32>(stream, call); return;
-        case 64: launchMultiQuery<64>(stream, call); return;
-        default:
-            FTRAIN_THROW(
-                FTRAIN_STATUS_INTERNAL_ERROR, "Bf16IndexerFwdMultiQuery takes 16, 32 or 64 heads, not %d", call.heads);
+template<class Implementation, int WIDTH, int HEADS>
+bool launchBf16IndexerFwd(hipStream_t stream, const void* q, const void* k, const void* w, float* scores, int batch,
+                          int query_length, int key_length, int query_heads, int kv_heads, int head_dim, int ratio,
+                          float sm_scale) {
+    if constexpr ((Implementation::kMultiQuery) || (Implementation::kTransposed)) {
+        static_assert(WIDTH == 128, "index fast path requires D=128");
+        using hip_dsa_mla64::bf;
+        if constexpr ((Implementation::kMultiQuery)) {
+            static_assert(HEADS == 16 || HEADS == 32 || HEADS == 64, "unsupported index fast-path HEADS");
+            hipLaunchKernelGGL((hip_dsa_index_multi::index_score<HEADS, 0, 256, false>),
+                               dim3((query_length + 3) / 4, batch),
+                               256,
+                               0,
+                               stream,
+                               (const bf*)q,
+                               (const bf*)k,
+                               (const bf*)w,
+                               nullptr,
+                               scores,
+                               nullptr,
+                               query_length,
+                               key_length,
+                               key_length,
+                               ratio,
+                               sm_scale);
+        }
+        if constexpr ((Implementation::kTransposed)) {
+            static_assert(HEADS == 32 || HEADS == 64, "unsupported index fast-path HEADS");
+            hipLaunchKernelGGL((hip_dsa_index_transposed::index_score<HEADS, 0, 256, false>),
+                               dim3((query_length + 3) / 4, batch),
+                               256,
+                               0,
+                               stream,
+                               (const bf*)q,
+                               (const bf*)k,
+                               (const bf*)w,
+                               nullptr,
+                               scores,
+                               nullptr,
+                               query_length,
+                               key_length,
+                               key_length,
+                               ratio,
+                               sm_scale);
+        }
+        const auto status = hipGetLastError();
+        if (status != hipSuccess) {
+            FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR, "dense fast launch failed: %s", hipGetErrorString(status));
+        }
+        return true;
     }
+
+    return launch_indexer_fwd<Implementation, WIDTH, HEADS>(
+        stream, q, k, w, scores, batch, query_length, key_length, query_heads, kv_heads, head_dim, ratio, sm_scale);
 }
 
-void launchBf16TransposedScore(hipStream_t stream, const Bf16IndexScoreCall& call) {
-    switch (call.heads) {
-        case 32: launchTransposed<32>(stream, call); return;
-        case 64: launchTransposed<64>(stream, call); return;
-        default:
-            FTRAIN_THROW(
-                FTRAIN_STATUS_INTERNAL_ERROR, "Bf16IndexerFwdTransposed takes 32 or 64 heads, not %d", call.heads);
-    }
-}
+// Explicit fixed launch instances used by the C++ configuration code.
+#define FTRAIN_INSTANTIATE_LAUNCH(Implementation, WIDTH, HEADS)                          \
+    template bool launchBf16IndexerFwd<Implementation, WIDTH, HEADS>(hipStream_t stream, \
+                                                                     const void* q,      \
+                                                                     const void* k,      \
+                                                                     const void* w,      \
+                                                                     float* scores,      \
+                                                                     int batch,          \
+                                                                     int query_length,   \
+                                                                     int key_length,     \
+                                                                     int query_heads,    \
+                                                                     int kv_heads,       \
+                                                                     int head_dim,       \
+                                                                     int ratio,          \
+                                                                     float sm_scale);
+#define FTRAIN_INSTANTIATE_LAUNCH_SET_1(Implementation, HEADS) \
+    FTRAIN_INSTANTIATE_LAUNCH(Implementation, 128, HEADS);     \
+    FTRAIN_INSTANTIATE_LAUNCH(Implementation, 64, HEADS);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwd, 0, 0);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdHoisted, 0);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdHoisted, 128);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdHoisted, 16);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdHoisted, 32);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdHoisted, 64);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 112, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 128, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 16, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 256, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 32, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 448, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 48, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 512, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 576, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 64, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 80, 0);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdLargeD, 96, 0);
 
-void launchBf16StagedScore(hipStream_t stream, const Bf16IndexScoreCall& c) {
-    const std::size_t shared = denseMmacSharedBytes(c.heads, c.head_dim, c.keys);
-    if (shared > currentDevice().shared_memory) {
-        launchTiled(stream, c);
-        return;
-    }
-    hipLaunchKernelGGL((hip_dsa_dense_mmac::dense_score_mmac_kernel<0>),
-                       c.batch * c.queries,
-                       DENSE_THREADS,
-                       shared,
-                       stream,
-                       static_cast<const bf16*>(c.q),
-                       static_cast<const bf16*>(c.k),
-                       static_cast<const bf16*>(c.w),
-                       nullptr,
-                       c.scores,
-                       nullptr,
-                       c.batch,
-                       c.queries,
-                       c.keys,
-                       c.heads,
-                       c.head_dim,
-                       c.ratio,
-                       c.scale,
-                       c.keys);
-    FTRAIN_CHECK_HIP(hipGetLastError);
-}
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdMultiQuery, 128, 16);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdMultiQuery, 128, 32);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdMultiQuery, 128, 64);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdPrefetch, 0);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdPrefetch, 128);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdPrefetch, 16);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdPrefetch, 32);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdPrefetch, 64);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdScoreRing, 0);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdScoreRing, 128);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdScoreRing, 16);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdScoreRing, 32);
+FTRAIN_INSTANTIATE_LAUNCH_SET_1(Bf16IndexerFwdScoreRing, 64);
 
-void launchBf16LargeDScore(hipStream_t stream, const Bf16IndexScoreCall& call) {
-    const std::size_t shared = denseMmacLargeDSharedBytes(call.heads, call.head_dim, call.keys);
-    if (shared > currentDevice().shared_memory) {
-        launchTiled(stream, call);
-        return;
-    }
-    switch (call.head_dim) {
-        case 16: launchLargeD<16>(stream, call, shared); return;
-        case 32: launchLargeD<32>(stream, call, shared); return;
-        case 48: launchLargeD<48>(stream, call, shared); return;
-        case 64: launchLargeD<64>(stream, call, shared); return;
-        case 80: launchLargeD<80>(stream, call, shared); return;
-        case 96: launchLargeD<96>(stream, call, shared); return;
-        case 112: launchLargeD<112>(stream, call, shared); return;
-        case 128: launchLargeD<128>(stream, call, shared); return;
-        case 256: launchLargeD<256>(stream, call, shared); return;
-        case 448: launchLargeD<448>(stream, call, shared); return;
-        case 512: launchLargeD<512>(stream, call, shared); return;
-        default:
-            FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "Bf16IndexerFwdLargeD is not instantiated for head dimension %d",
-                         call.head_dim);
-    }
-}
-
-void launchBf16HoistedScore(hipStream_t stream, const Bf16IndexScoreCall& call) {
-    const std::size_t shared = denseMmacV2SharedBytes(call.head_dim, call.keys);
-    switch (call.head_dim) {
-        case 64: launchHoisted<4>(stream, call, shared); return;
-        case 128: launchHoisted<8>(stream, call, shared); return;
-        default:
-            FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "Bf16IndexerFwdHoisted takes head dimension 64 or 128, not %d",
-                         call.head_dim);
-    }
-}
-
-void launchBf16PrefetchScore(hipStream_t stream, const Bf16IndexScoreCall& call) {
-    const std::size_t shared = denseMmacV2SharedBytes(call.head_dim, call.keys);
-    // The kernel reads 64 heads at compile time when the row has exactly that many.
-    switch (2 * call.head_dim + (call.heads == 64 ? 1 : 0)) {
-        case 2 * 64: launchPrefetch<4, false>(stream, call, shared); return;
-        case 2 * 64 + 1: launchPrefetch<4, true>(stream, call, shared); return;
-        case 2 * 128: launchPrefetch<8, false>(stream, call, shared); return;
-        case 2 * 128 + 1: launchPrefetch<8, true>(stream, call, shared); return;
-        default:
-            FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "Bf16IndexerFwdPrefetch takes head dimension 64 or 128, not %d",
-                         call.head_dim);
-    }
-}
-
-void launchBf16ScoreRingScore(hipStream_t stream, const Bf16IndexScoreCall& call) {
-    launchPrefetch<8, true, true>(stream, call, densePrefetchRingSharedBytes(call.head_dim));
-}
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdTransposed, 128, 32);
+FTRAIN_INSTANTIATE_LAUNCH(Bf16IndexerFwdTransposed, 128, 64);
+#undef FTRAIN_INSTANTIATE_LAUNCH_SET_1
+#undef FTRAIN_INSTANTIATE_LAUNCH
 
 }  // namespace dsa
 }  // namespace ftrain

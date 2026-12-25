@@ -1,6 +1,6 @@
 # flash-train SDK 开发规范与契约
 
-本文规定 `library/` 下 C SDK 的结构和各部分的契约，所有开发者和 Agent 共同遵守。IndexerFwd 是范例：Problem、注册、选优和 Plan 在 `library/src/dsa/indexer_fwd.cpp`，各实现在 `library/src/include/flash_train/dsa/indexer_fwd/`。其他算子照此实现。
+本文规定 `library/` 下 C SDK 的结构和各部分的契约，所有开发者和 Agent 共同遵守。IndexerFwd 是范例：Problem、注册、选优和 Plan 在 `library/src/dsa/indexer_fwd.cpp`，各实现的 `.hpp` 在 `library/src/include/flash_train/dsa/indexer_fwd/`，`.cpp` 和 `.hip` 在 `library/src/dsa/indexer_fwd/`。其他算子照此实现。
 
 代码风格、头文件声明和提交约定见仓库根的 [CONTRIBUTING.md](../../CONTRIBUTING.md)；本文只写注释规则。
 
@@ -12,7 +12,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 | --- | --- | --- |
 | Problem | 算法原理的限制和算子契约 | 形状之间、类型之间的关系，memory 非空 |
 | Primitive 的 `isApplicable` | 本实现的限制 | 设备架构、对齐方式、tile 覆盖、结果是否确定 |
-| `findHandSelectedPrims` | 选优 | 按形状决定用哪个实现 |
+| `findHandSelectedPrims` | 选优 | 按数据类型和形状给出候选 |
 | Primitive 的 `execute` | 启动 kernel | 填参数、选模板参数、启动一个或多个 kernel |
 
 ## 2. Problem 契约
@@ -37,8 +37,8 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 ## 4. 选优
 
 1. 每个实现（Generic 除外）按名字注册到 `all_prims`。重名在程序启动时以 `FTRAIN_STATUS_INTERNAL_ERROR` 结束。
-2. `findHandSelectedPrims` 把选优规则手写在里面：按问题的形状给出一个实现，它适用才返回。它不是 findAllApplicable。
-3. 手选的实现不适用时依次兜底：`findAnyPrims` 按名字顺序取第一个适用的实现；仍没有时 `findApplicablePrims` 列出全部适用的实现。
+2. `findHandSelectedPrims` 用 develop 的 `IndexerFwdRegistrationOrderFinder::findCandidates` 给出候选：按 q、k、w 的数据类型选一条链路，BF16 链路再按形状定首选，首选在前。它返回候选里适用的实现，顺序即候选顺序。
+3. 候选里没有适用的实现时，`findApplicablePrims` 列出全部适用的实现。
 4. Plan 的第 0 个固定是 Generic，其后是选出的实现，顺序即偏好顺序。Plan 里没有空指针。
 5. 每个算子有一个 Generic 实现。它不注册，必须支持 Problem 接受的任何问题；Plan 构造时检查这一点，不支持时抛 `FTRAIN_STATUS_UNSUPPORTED`。
 
@@ -46,7 +46,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 
 开关是环境变量，进程内读一次，取值规则见 `library/include/flash_train/env.h`。
 
-- `FTRAIN_FORCE_DETERMINISTIC`：只约束 kernel 里有原子加等不确定操作的实现。打开时这些实现的 `isApplicable` 返回 false；没有这类操作的实现不受影响。一个 Primitive 只要含有不确定的 kernel，整个 Primitive 就算不确定。
+- `FTRAIN_FORCE_DETERMINISTIC`：只约束 kernel 里有原子加等不确定操作的实现。打开时这些实现的 `isApplicable` 返回 false；没有这类操作的实现不受影响。一个 Primitive 里确定和不确定的路径都有时（如 `MixedFp32IndexerFwd`），打开后只有确定的路径适用。
 - `FTRAIN_SKIP_FINDS`：Plan 不做选优，Generic 之后列出全部适用的实现。
 - 新增影响“实现能否被选中”的开关时，逐个实现检查它的 `isApplicable`。
 

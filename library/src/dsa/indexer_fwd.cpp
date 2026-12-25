@@ -16,9 +16,10 @@
 #include "flash_train/restrict.hpp"
 #include "flash_train/dsa/indexer_fwd.hpp"
 #include "flash_train/dsa/indexer_fwd/bf16_indexer_fwd.hpp"
+#include "flash_train/dsa/indexer_fwd/fp16_indexer_fwd.hpp"
+#include "flash_train/dsa/indexer_fwd/fp32_indexer_fwd.hpp"
 #include "flash_train/dsa/indexer_fwd/generic_indexer_fwd.hpp"
 #include "flash_train/dsa/indexer_fwd/mixed_fp32_indexer_fwd.hpp"
-#include "flash_train/dsa/indexer_fwd/typed_indexer_fwd.hpp"
 
 namespace {
 
@@ -167,13 +168,9 @@ std::map<std::string, IndexerFwdPrimMeta> registerAllPrims() {
     registerIndexerFwdPrim<Bf16IndexerFwdHoisted>(result);
     registerIndexerFwdPrim<Bf16IndexerFwdPrefetch>(result);
     registerIndexerFwdPrim<Bf16IndexerFwdScoreRing>(result);
-    registerIndexerFwdPrim<Bf16QkFp32WeightIndexerFwd>(result);
     registerIndexerFwdPrim<Fp32IndexerFwd>(result);
-    registerIndexerFwdPrim<Fp32IndexerFwdTiled>(result);
     registerIndexerFwdPrim<Fp16IndexerFwd>(result);
-    registerIndexerFwdPrim<Fp16IndexerFwdTiled>(result);
     registerIndexerFwdPrim<MixedFp32IndexerFwd>(result);
-    registerIndexerFwdPrim<MixedFp32IndexerFwdTiled>(result);
     return result;
 }
 
@@ -183,54 +180,68 @@ std::map<std::string, IndexerFwdPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, IndexerFwdPrimMeta> all_prims = registerAllPrims();
 
-void findHandSelectedPrims(std::vector<const char*>& names, const IndexerFwdProblem& problem) {
-    const FTrainDataType query   = problem.getQueryDataType();
-    const std::uint32_t heads    = problem.getQueryHeads();
-    const std::uint32_t head_dim = problem.getHeadDim();
-    // Whether a row's scores fit the row kernel's block of shared memory with q, k and w in storage.
-    const auto row_fits = [&](FTrainDataType storage) {
-        return denseTypedScoreLdsBytes(storage, static_cast<int>(problem.getKeyLength())) <=
-               problem.getDevice().shared_memory;
-    };
-    const char* preferred = nullptr;
-    // The row kernel is the faster one wherever a row's scores fit the shared memory; past that the tiled
-    // kernel takes the row.
-    if (query != problem.getKeyDataType() || query != problem.getWeightsDataType()) {
-        if (Bf16QkFp32WeightIndexerFwd::isApplicable(problem)) {
-            // In its shape the transposed kernel is many times faster than widening.
-            preferred = Bf16QkFp32WeightIndexerFwd::name();
-        } else {
-            preferred =
-                row_fits(FTRAIN_DATA_TYPE_FP32) ? MixedFp32IndexerFwd::name() : MixedFp32IndexerFwdTiled::name();
-        }
-    } else if (query == FTRAIN_DATA_TYPE_BF16) {
-        preferred = Bf16IndexerFwd::name();
-        if (head_dim == 128 && (heads == 16 || heads == 32 || heads == 64)) {
-            preferred = (heads == 32 || heads == 64) && problem.getQueryLength() >= 512
-                            ? Bf16IndexerFwdTransposed::name()
-                            : Bf16IndexerFwdMultiQuery::name();
-        } else if (heads > 64 || head_dim > 128 || (heads <= 4 && problem.getQueryLength() >= 4096)) {
-            preferred = Bf16IndexerFwdLargeD::name();
-        } else if (heads <= 64 && heads % 16 == 0 && (head_dim == 64 || head_dim == 128) &&
-                   problem.getKeyLength() >= 256) {
-            preferred = Bf16IndexerFwdPrefetch::name();
-        }
-    } else if (query == FTRAIN_DATA_TYPE_FP16) {
-        preferred = row_fits(FTRAIN_DATA_TYPE_FP16) ? Fp16IndexerFwd::name() : Fp16IndexerFwdTiled::name();
-    } else if (query == FTRAIN_DATA_TYPE_FP32) {
-        preferred = row_fits(FTRAIN_DATA_TYPE_FP32) ? Fp32IndexerFwd::name() : Fp32IndexerFwdTiled::name();
+namespace {
+
+// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// own type, and all FP32 storage, or any mix, computes in FP32.
+FTrainDataType computeType(const IndexerFwdProblem& problem) {
+    const FTrainDataType query = problem.getQueryDataType();
+    if (query == problem.getKeyDataType() && query == problem.getWeightsDataType() &&
+        (query == FTRAIN_DATA_TYPE_BF16 || query == FTRAIN_DATA_TYPE_FP16)) {
+        return query;
     }
-    if (preferred == nullptr) { return; }
-    const auto found = all_prims.find(preferred);
-    if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(preferred); }
+    return FTRAIN_DATA_TYPE_FP32;
 }
 
-void findAnyPrims(std::vector<const char*>& names, const IndexerFwdProblem& problem) {
-    for (const auto& [name, meta] : all_prims) {
-        if (meta.isApplicable(problem)) {
-            names.push_back(name.c_str());
-            return;
-        }
+// develop's IndexerFwdRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain,
+// its preferred implementation first.
+std::vector<std::string> findCandidates(const IndexerFwdProblem& problem) {
+    const FTrainDataType compute = computeType(problem);
+    const char* base             = nullptr;
+    switch (compute) {
+        case FTRAIN_DATA_TYPE_BF16: base = "Bf16IndexerFwd"; break;
+        case FTRAIN_DATA_TYPE_FP16: base = "Fp16IndexerFwd"; break;
+        case FTRAIN_DATA_TYPE_FP32:
+            base = (problem.getKeyDataType() != problem.getQueryDataType() ||
+                    problem.getWeightsDataType() != problem.getQueryDataType())
+                       ? "MixedFp32IndexerFwd"
+                       : "Fp32IndexerFwd";
+            break;
+        default: return {};
+    }
+    if (compute != FTRAIN_DATA_TYPE_BF16) { return {base}; }
+    const auto preferred =
+        (problem.getHeadDim() == 128 &&
+         (problem.getQueryHeads() == 16 || problem.getQueryHeads() == 32 || problem.getQueryHeads() == 64))
+            ? ((problem.getQueryHeads() == 32 || problem.getQueryHeads() == 64) && problem.getQueryLength() >= 512
+                   ? std::string("Transposed")
+                   : std::string("MultiQuery"))
+            : ([&] {
+                  if (problem.getQueryHeads() > 64 || problem.getHeadDim() > 128 ||
+                      (problem.getQueryHeads() <= 4 && problem.getQueryLength() >= 4096)) {
+                      return std::string("LargeD");
+                  }
+                  if (problem.getQueryHeads() <= 64 && problem.getQueryHeads() % 16 == 0 &&
+                      (problem.getHeadDim() == 64 || problem.getHeadDim() == 128) && problem.getKeyLength() >= 256) {
+                      return std::string("Prefetch");
+                  }
+                  return std::string("");
+              }());
+    std::vector<std::string> candidates{std::string(base) + preferred};
+    // Hoisted remains selectable; gfx936 measurements favor Prefetch/MultiQuery/Transposed.
+    for (const char* suffix : {"MultiQuery", "Transposed", "", "LargeD", "Hoisted", "Prefetch", "ScoreRing"}) {
+        if (preferred != suffix) { candidates.emplace_back(std::string(base) + suffix); }
+    }
+    return candidates;
+}
+
+}  // namespace
+
+void findHandSelectedPrims(std::vector<const char*>& names, const IndexerFwdProblem& problem) {
+    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    for (const std::string& candidate : findCandidates(problem)) {
+        const auto found = all_prims.find(candidate);
+        if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }
     }
 }
 
@@ -251,10 +262,7 @@ FTrainDSAIndexerFwdPlanStruct::FTrainDSAIndexerFwdPlanStruct(const FTrainDSAInde
                    "implementation",
                    ftrain::dsa::GenericIndexerFwd::name());
     std::vector<const char*> names;
-    if (!problem.getRestrictions().skip_finds) {
-        ftrain::dsa::findHandSelectedPrims(names, problem);
-        if (names.empty()) { ftrain::dsa::findAnyPrims(names, problem); }
-    }
+    if (!problem.getRestrictions().skip_finds) { ftrain::dsa::findHandSelectedPrims(names, problem); }
     if (names.empty()) { ftrain::dsa::findApplicablePrims(names, problem); }
     primitives.reserve(names.size() + 1);
     primitives.push_back(std::make_unique<ftrain::dsa::GenericIndexerFwd>(problem));

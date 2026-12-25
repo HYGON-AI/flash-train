@@ -15,7 +15,7 @@ extern "C" {
 /**
  * @brief Parameters of one Indexer forward call.
  *
- * Every Tensor is contiguous row-major. q, k and w produce scores.
+ * Every Tensor is contiguous row-major and has a non-null memory. q, k and w produce scores.
  */
 typedef struct {
     /** (B,Sq,Hq,D). */
@@ -41,8 +41,8 @@ typedef struct FTrainDSAIndexerFwdPlanStruct* FTrainDSAIndexerFwdPlan;
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAIndexerFwdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAIndexerFwdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -162,8 +162,8 @@ typedef struct FTrainDSAIndexerFwdThdPlanStruct* FTrainDSAIndexerFwdThdPlan;
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAIndexerFwdThdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAIndexerFwdThdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -278,8 +278,8 @@ typedef struct FTrainDSADenseIndexerScorePlanStruct* FTrainDSADenseIndexerScoreP
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSADenseIndexerScorePlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSADenseIndexerScorePlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -403,8 +403,8 @@ typedef struct FTrainDSADenseIndexerScoreThdPlanStruct* FTrainDSADenseIndexerSco
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSADenseIndexerScoreThdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSADenseIndexerScoreThdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -520,8 +520,8 @@ typedef struct FTrainDSADenseAttnScorePlanStruct* FTrainDSADenseAttnScorePlan;
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSADenseAttnScorePlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSADenseAttnScorePlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -644,8 +644,8 @@ typedef struct FTrainDSADenseAttnScoreThdPlanStruct* FTrainDSADenseAttnScoreThdP
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSADenseAttnScoreThdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSADenseAttnScoreThdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -761,8 +761,8 @@ typedef struct FTrainDSASparseIndexerPredictPlanStruct* FTrainDSASparseIndexerPr
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSASparseIndexerPredictPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSASparseIndexerPredictPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -880,8 +880,8 @@ typedef struct FTrainDSASparseAttnTargetPlanStruct* FTrainDSASparseAttnTargetPla
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSASparseAttnTargetPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSASparseAttnTargetPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -998,8 +998,8 @@ typedef struct FTrainDSASparseAttnFwdPlanStruct* FTrainDSASparseAttnFwdPlan;
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSASparseAttnFwdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSASparseAttnFwdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -1122,8 +1122,8 @@ typedef struct FTrainDSASparseAttnFwdIndexerPlanStruct* FTrainDSASparseAttnFwdIn
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSASparseAttnFwdIndexerPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSASparseAttnFwdIndexerPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -1249,8 +1249,8 @@ typedef struct FTrainDSASparseAttnBwdPlanStruct* FTrainDSASparseAttnBwdPlan;
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSASparseAttnBwdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSASparseAttnBwdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -1379,8 +1379,8 @@ typedef struct FTrainDSAIndexerBwdSparsePlanStruct* FTrainDSAIndexerBwdSparsePla
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAIndexerBwdSparsePlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAIndexerBwdSparsePlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -1511,8 +1511,8 @@ typedef struct FTrainDSAIndexerBwdDensePlanStruct* FTrainDSAIndexerBwdDensePlan;
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAIndexerBwdDensePlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAIndexerBwdDensePlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -1649,8 +1649,8 @@ typedef struct FTrainDSAIndexerBwdDenseThdPlanStruct* FTrainDSAIndexerBwdDenseTh
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAIndexerBwdDenseThdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAIndexerBwdDenseThdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -1766,8 +1766,8 @@ typedef struct FTrainDSAIndexerTopKPlanStruct* FTrainDSAIndexerTopKPlan;
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAIndexerTopKPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAIndexerTopKPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -1892,8 +1892,8 @@ typedef struct FTrainDSAThdCompressorCompactFwdPlanStruct* FTrainDSAThdCompresso
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAThdCompressorCompactFwdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAThdCompressorCompactFwdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -2009,8 +2009,8 @@ typedef struct FTrainDSAThdCompressorCompactBwdPlanStruct* FTrainDSAThdCompresso
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAThdCompressorCompactBwdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAThdCompressorCompactBwdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -2128,8 +2128,8 @@ typedef struct FTrainDSAThdCompressorRankRowPlanStruct* FTrainDSAThdCompressorRa
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAThdCompressorRankRowPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAThdCompressorRankRowPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -2265,8 +2265,8 @@ typedef struct FTrainDSAThdAttentionIndicesPlanStruct* FTrainDSAThdAttentionIndi
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSAThdAttentionIndicesPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSAThdAttentionIndicesPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -2374,8 +2374,8 @@ typedef struct FTrainDSACompactifyPlanStruct* FTrainDSACompactifyPlan;
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSACompactifyPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSACompactifyPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -2495,8 +2495,8 @@ typedef struct FTrainDSACSACompressorFwdPlanStruct* FTrainDSACSACompressorFwdPla
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSACSACompressorFwdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSACSACompressorFwdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.
@@ -2621,8 +2621,8 @@ typedef struct FTrainDSACSACompressorBwdPlanStruct* FTrainDSACSACompressorBwdPla
  * must stay valid until execution completes. It holds the Primitives that
  * support the parameters: the generic implementation comes first, at index 0,
  * and the others follow in their preference order.
- * ftrainDSACSACompressorBwdPlanGetPrimsCount() reports how many there are, which
- * may be none.
+ * ftrainDSACSACompressorBwdPlanGetPrimsCount() reports how many there
+ * are: at least one, since the generic implementation is always there.
  *
  * @param plan Non-null output pointer. On success, receives the created Plan.
  * It is unchanged on failure.

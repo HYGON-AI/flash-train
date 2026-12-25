@@ -20,10 +20,10 @@ namespace ftrain {
 namespace dsa {
 
 // One Indexer forward call's parameters as a support checklist: walking the getters is the whole
-// list of properties an implementation needs to decide whether it supports the call. The tensors,
-// the Device and the Restrictions are referenced, not copied: args, device and restrictions must
-// outlive the Problem. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are
-// inconsistent, and with FTRAIN_STATUS_OVERFLOW when a tensor's byte size does not fit in uint64_t.
+// list of properties an implementation needs to decide whether it supports the call. The tensors
+// are args' own: args must outlive the Problem. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT
+// when args are inconsistent, such as a Tensor whose memory is null, and with FTRAIN_STATUS_OVERFLOW
+// when a tensor's byte size does not fit in uint64_t.
 class IndexerFwdProblem final {
   public:
     explicit IndexerFwdProblem(const FTrainDSAIndexerFwdArgs& args, const Device& device,
@@ -66,8 +66,8 @@ class IndexerFwdProblem final {
     const FTrainTensor& scores_;
     int64_t ratio_{};
     float sm_scale_{};
-    const Device& device_;
-    const Restrictions& restrictions_;
+    Device device_;
+    Restrictions restrictions_;
 };
 
 }  // namespace dsa

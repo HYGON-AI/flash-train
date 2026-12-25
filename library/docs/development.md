@@ -1,0 +1,71 @@
+# flash-train SDK 开发规范与契约
+
+本文规定 `library/` 下 C SDK 的结构和各部分的契约，所有开发者和 Agent 共同遵守。IndexerFwd 是范例：Problem、注册、选优和 Plan 在 `library/src/dsa/indexer_fwd.cpp`，各实现在 `library/src/include/flash_train/dsa/indexer_fwd/`。其他算子照此实现。
+
+代码风格、头文件声明和提交约定见仓库根的 [CONTRIBUTING.md](../../CONTRIBUTING.md)；本文只写注释规则。
+
+## 1. 一个算子的组成
+
+C API 的参数构造出 Problem；每个实现按名字注册；选优从注册表里挑出适用的实现；Plan 持有 Generic 和选出的实现。
+
+| 位置 | 负责什么 | 典型内容 |
+| --- | --- | --- |
+| Problem | 算法原理的限制和算子契约 | 形状之间、类型之间的关系，memory 非空 |
+| Primitive 的 `isApplicable` | 本实现的限制 | 设备架构、对齐方式、tile 覆盖、结果是否确定 |
+| `findHandSelectedPrims` | 选优 | 按形状决定用哪个实现 |
+| Primitive 的 `execute` | 启动 kernel | 填参数、选模板参数、启动一个或多个 kernel |
+
+## 2. Problem 契约
+
+1. 一次调用对应一个 Problem，由 C API 的参数构造。
+2. 构造时把参数检查做完：参数不一致抛 `FTRAIN_STATUS_INVALID_ARGUMENT`，字节大小溢出抛 `FTRAIN_STATUS_OVERFLOW`。Problem 构造成功，参数就是合法的。
+3. Problem 里只写与具体实现无关的约束；实现特有的限制不写在这里。
+4. 实现只通过 getter 读 Problem。getter 的全体就是实现的“支持清单”，实现不回去读 C API 的原始参数。
+5. Problem 携带 Device（架构、每个 block 的共享内存）和 Restrictions（进程级开关）。实现判断是否适用时只用这两样，不自己查 HIP，也不自己读环境变量。
+
+## 3. Primitive 契约
+
+1. `isApplicable(problem)` 只回答“本实现是否支持这个问题域”。返回 true 的实现必须能被 `execute` 正确执行。
+2. `execute(workspace, workspace_bytes, stream)` 只负责启动 kernel。
+   - 可以启动多个 kernel。
+   - 按参数决定启动哪个 kernel、填 kernel 的参数或模板参数，都不算选优。
+   - 选优指在都能胜任的实现之间按偏好挑一个，不在这里做。
+3. `getRequiredWorkspaceBytes()` 是 `execute` 需要的字节数。调用方保证 workspace 至少有这么多字节，非零时指针非空。不保证对齐，需要特殊对齐的实现自己在 workspace 里处理。
+4. `getName()` 在算子内唯一。
+5. `execute` 只入队、不同步。调用方保证 Primitive、张量内存和 workspace 在异步工作完成前有效；同一个 Primitive 的并发 `execute` 由调用方同步。
+
+## 4. 选优
+
+1. 每个实现（Generic 除外）按名字注册到 `all_prims`。重名在程序启动时以 `FTRAIN_STATUS_INTERNAL_ERROR` 结束。
+2. `findHandSelectedPrims` 把选优规则手写在里面：按问题的形状给出一个实现，它适用才返回。它不是 findAllApplicable。
+3. 手选的实现不适用时依次兜底：`findAnyPrims` 按名字顺序取第一个适用的实现；仍没有时 `findApplicablePrims` 列出全部适用的实现。
+4. Plan 的第 0 个固定是 Generic，其后是选出的实现，顺序即偏好顺序。Plan 里没有空指针。
+5. 每个算子有一个 Generic 实现。它不注册，必须支持 Problem 接受的任何问题；Plan 构造时检查这一点，不支持时抛 `FTRAIN_STATUS_UNSUPPORTED`。
+
+## 5. 开关
+
+开关是环境变量，进程内读一次，取值规则见 `library/include/flash_train/env.h`。
+
+- `FTRAIN_FORCE_DETERMINISTIC`：只约束 kernel 里有原子加等不确定操作的实现。打开时这些实现的 `isApplicable` 返回 false；没有这类操作的实现不受影响。一个 Primitive 只要含有不确定的 kernel，整个 Primitive 就算不确定。
+- `FTRAIN_SKIP_FINDS`：Plan 不做选优，Generic 之后列出全部适用的实现。
+- 新增影响“实现能否被选中”的开关时，逐个实现检查它的 `isApplicable`。
+
+## 6. 参数检查
+
+1. 检查写在真正使用参数的地方，不写在只负责传递的地方。
+2. 只把参数原样往下传不算使用；解引用它、读它的内容或属性、拿它参与运算才算。
+3. 同一条约束只在一处检查，下层检查过的上层不再重复。例如 Problem 已保证每个张量的 memory 非空，各实现的 `isApplicable` 就不再判空。
+
+## 7. 注释
+
+- 不给显而易见的逻辑写注释。
+- 不写思考或决策过程。
+- 不写代码已直接呈现的事实，如文件布局。
+- 不解释语法或机制。
+- 被否决的方案不注释、不落盘。
+
+## 8. 代码量
+
+- 控制代码量：代码多了，难以维护和审计。
+- 精简要谨慎。太深的继承、太长的调用流和路径，都会影响可理解性和可维护性；抽象层次越高，越不容易适应新需求或需求变更。
+- 不为了简洁精炼放弃可读性、可理解性和可维护性。

@@ -15,6 +15,8 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 | `findHandSelectedPrims` | 选优 | 按数据类型和形状给出候选 |
 | Primitive 的 `execute` | 启动 kernel | 填参数、选模板参数、启动一个或多个 kernel |
 
+算子之间共用的代码沿用 develop 的文件名：`FTRAIN_DSA_SUPPORTED_DEVICE` 和 `supportsArchitecture` 在 `library/src/include/flash_train/dsa/mmac_device.hpp`；多个算子共用的 wide kernel 在 `library/src/include/flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.{hpp,hip}`，函数在 `ftrain::dsa` 里，用到的算子 include 它。
+
 ## 2. Problem 契约
 
 1. 一次调用对应一个 Problem，由 C API 的参数构造。
@@ -37,7 +39,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 ## 4. 选优
 
 1. 每个实现（Generic 除外）按名字注册到 `all_prims`。重名在程序启动时以 `FTRAIN_STATUS_INTERNAL_ERROR` 结束。
-2. `findHandSelectedPrims` 用 develop 的 `IndexerFwdRegistrationOrderFinder::findCandidates` 给出候选：按 q、k、w 的数据类型选一条链路，BF16 链路再按形状定首选，首选在前。它返回候选里适用的实现，顺序即候选顺序。
+2. `findHandSelectedPrims` 用 develop 对应算子的 finder 给出候选（IndexerFwd 是 `IndexerFwdRegistrationOrderFinder::findCandidates`，DenseIndexerScore 是 `DenseIndexerScoreRegistrationOrderFinder::findCandidates`）：按 q、k、w 的数据类型选一条链路，BF16 链路再按形状定首选，首选在前。它返回候选里适用的实现，顺序即候选顺序。
 3. 候选里没有适用的实现时，`findApplicablePrims` 列出全部适用的实现。
 4. Plan 的第 0 个固定是 Generic，其后是选出的实现，顺序即偏好顺序。Plan 里没有空指针。
 5. 每个算子有一个 Generic 实现。它不注册，必须支持 Problem 接受的任何问题；Plan 构造时检查这一点，不支持时抛 `FTRAIN_STATUS_UNSUPPORTED`。

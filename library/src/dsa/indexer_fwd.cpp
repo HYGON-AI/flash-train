@@ -174,13 +174,9 @@ std::map<std::string, IndexerFwdPrimMeta> registerAllPrims() {
     return result;
 }
 
-}  // namespace
-
 // Every registered implementation of the Indexer forward by name, in name order, registered as the
 // program starts; the generic one is not registered.
 const std::map<std::string, IndexerFwdPrimMeta> all_prims = registerAllPrims();
-
-namespace {
 
 // The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
 // own type, and all FP32 storage, or any mix, computes in FP32.
@@ -235,8 +231,6 @@ std::vector<std::string> findCandidates(const IndexerFwdProblem& problem) {
     return candidates;
 }
 
-}  // namespace
-
 void findHandSelectedPrims(std::vector<const char*>& names, const IndexerFwdProblem& problem) {
     // As develop's engine offered them: each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
@@ -250,6 +244,8 @@ void findApplicablePrims(std::vector<const char*>& names, const IndexerFwdProble
         if (meta.isApplicable(problem)) { names.push_back(name.c_str()); }
     }
 }
+
+}  // namespace
 
 }  // namespace dsa
 }  // namespace ftrain

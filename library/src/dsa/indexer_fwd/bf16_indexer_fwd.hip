@@ -14,7 +14,7 @@
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
 #include "flash_train/dsa/mmac_device.hpp"
-#include "flash_train/dsa/dense_typed_score.hpp"
+#include "flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.hpp"
 #include "flash_train/dsa/indexer_fwd/bf16_indexer_fwd.hpp"
 
 // Multi-query index-score implementation.
@@ -1652,12 +1652,28 @@ static inline void launch_dense_score_mmac_dispatch(hipStream_t stream, const vo
     if constexpr (Implementation::kStaged || Implementation::kLargeD) {
         const auto bytes =
             Implementation::kLargeD ? dense_mmac_shm_largeD_tpl(Hq, D, Sk) : dense_mmac_shm(Hq, D, Sk, false);
-        if (bytes > ftrain::currentDevice().shared_memory) {
-            launchTiledDenseTypedScore(
-                stream,
-                static_cast<DenseTypedScoreMode>(MODE),
-                FTRAIN_DATA_TYPE_BF16,
-                DenseTypedScoreCall{q, k, w, lse, out, denom, B * Sq, Sq, Sk, Hq, D, ratio, scale});
+        if (useWideDenseTypedScore(bytes)) {
+            launchWideDenseTypedScore(stream,
+                                      static_cast<DenseTypedScoreMode>(MODE),
+                                      FTRAIN_DATA_TYPE_BF16,
+                                      q,
+                                      k,
+                                      w,
+                                      lse,
+                                      out,
+                                      denom,
+                                      nullptr,
+                                      nullptr,
+                                      nullptr,
+                                      B * Sq,
+                                      Sq,
+                                      Sk,
+                                      Hq,
+                                      D,
+                                      0,
+                                      ratio,
+                                      scale,
+                                      score_stride);
             return;
         }
     }

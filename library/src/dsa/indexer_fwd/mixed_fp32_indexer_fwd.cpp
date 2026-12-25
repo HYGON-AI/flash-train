@@ -6,7 +6,8 @@
 
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
-#include "flash_train/dsa/dense_typed_score.hpp"
+#include "flash_train/dsa/mmac_device.hpp"
+#include "flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.hpp"
 #include "flash_train/dsa/indexer_fwd/mixed_fp32_indexer_fwd.hpp"
 
 // Device capability and shape applicability belong to host-side configuration.

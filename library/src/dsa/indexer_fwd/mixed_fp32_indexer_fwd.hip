@@ -14,7 +14,7 @@
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
 #include "flash_train/dsa/mmac_device.hpp"
-#include "flash_train/dsa/dense_typed_score.hpp"
+#include "flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.hpp"
 #include "flash_train/dsa/indexer_fwd/mixed_fp32_indexer_fwd.hpp"
 
 #if FTRAIN_DSA_SUPPORTED_DEVICE
@@ -437,11 +437,28 @@ static inline void launch_dense_score_mmac_dtype(hipStream_t stream, const void*
                                                  int Sk, int Hq, int D, int n_seqs, int ratio, float scale,
                                                  int score_stride) {
     constexpr auto storage_type = FTRAIN_DATA_TYPE_FP32;
-    if (denseTypedScoreLdsBytes(storage_type, score_stride) > ftrain::currentDevice().shared_memory) {
-        launchTiledDenseTypedScore(stream,
-                                   static_cast<DenseTypedScoreMode>(MODE),
-                                   storage_type,
-                                   DenseTypedScoreCall{q, k, w, lse, out, denom, rows, Sq, Sk, Hq, D, ratio, scale});
+    if (useWideDenseTypedScore(denseTypedScoreLdsBytes(storage_type, score_stride))) {
+        launchWideDenseTypedScore(stream,
+                                  static_cast<DenseTypedScoreMode>(MODE),
+                                  storage_type,
+                                  q,
+                                  k,
+                                  w,
+                                  lse,
+                                  out,
+                                  denom,
+                                  cu_q,
+                                  cu_kv,
+                                  q_causal_offsets,
+                                  rows,
+                                  Sq,
+                                  Sk,
+                                  Hq,
+                                  D,
+                                  n_seqs,
+                                  ratio,
+                                  scale,
+                                  score_stride);
         return;
     }
     hipLaunchKernelGGL((mixed_fp32_indexer_fwd_kernel<MODE, THD>),

@@ -79,3 +79,7 @@ SDK 没有自己的构建系统，各 `.hip` 由接入方编译。`library/src/d
 
 - aicc：`-mllvm -enable-num-vgprs-768=true -mllvm -max-vgprs=256`；gfx938 再加 `-mllvm -lcr-max-depth=1 -mllvm -exhaustive-register-search=false`。
 - hipcc：`-mllvm -enable-num-vgprs-512=true`。
+
+GDN、GDN2 的 gfx938 设备代码（`library/src/gdn/gfx938/`、`library/src/gdn2/gfx938/`）用到 gfx938 的 mmop2 指令：aicc 默认打开；hipcc 要带 `-Xclang -target-feature -Xclang +mmop2-insts`。host 源里引用这两个目录下的内核头文件，编译时要加 `-I library/src/gdn -I library/src/gdn2`。`library/src/gdn/gfx936/` 是 gfx936 的同名实现，只做过编译检查（aicc `--offload-arch=gfx936`），没有 gfx936 机器可跑。
+
+KDA 的 G2 设备代码 `library/src/kda/g2_kernels.hip`（含 `g2/` 下的内核）是 gfx936 与 gfx938 共用的一份源码。在 gfx938 上它需要编译器提供 gfx938 的原生 MMAC 内建函数（`__builtin_hcu_mmac_*_lit_lts`，DTK 26.10 起有）：更老的 DTK 会把 gfx938 的分支编成 trap，运行时探针 `g2_kernels_usable` 随即让 G2 在该设备上不适用，只剩 Generic。develop 编译该文件时带了 `HIP_ENABLE_WARP_SYNC_BUILTINS` 定义，DTK 26.10 的 aicc 与 hipcc 不带它也能编译。

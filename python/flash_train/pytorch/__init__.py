@@ -5,4 +5,4 @@
 
 import torch
 
-from . import dsa
+from . import dsa, gdn, kda, mhc

@@ -18,8 +18,8 @@
 #include "flash_train/dsa/dense_indexer_score/bf16_dense_indexer_score.hpp"
 #include "flash_train/dsa/dense_indexer_score/fp16_dense_indexer_score.hpp"
 #include "flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.hpp"
-#include "flash_train/dsa/dense_indexer_score/generic_dense_indexer_score.hpp"
 #include "flash_train/dsa/dense_indexer_score/mixed_fp32_dense_indexer_score.hpp"
+#include "flash_train/dsa/dense_indexer_score/generic_dense_indexer_score.hpp"
 
 namespace {
 
@@ -65,12 +65,29 @@ DenseIndexerScoreProblem::DenseIndexerScoreProblem(const FTrainDSADenseIndexerSc
             static_cast<unsigned>(tensors[index]->data_type));
         requireBytesFit(*tensors[index], names[index]);
     }
+
+    FTRAIN_REQUIRE(out_.data_type == FTRAIN_DATA_TYPE_FP32,
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: out must be FP32, got %s",
+                   kDSADenseIndexerScore,
+                   out_);
+    FTRAIN_REQUIRE(denom_.data_type == FTRAIN_DATA_TYPE_FP32,
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: denom must be FP32, got %s",
+                   kDSADenseIndexerScore,
+                   denom_);
+
+    FTRAIN_REQUIRE(ratio_ > 0,
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: ratio must be positive, got %lld",
+                   kDSADenseIndexerScore,
+                   static_cast<long long>(ratio_));
     FTRAIN_REQUIRE(q_.num_dims == 4,
                    FTRAIN_STATUS_INVALID_ARGUMENT,
                    "%s: q must be (B,Sq,Hq,D), got %s",
                    kDSADenseIndexerScore,
                    q_);
-    FTRAIN_REQUIRE(k_.num_dims == 4 && k_.dims[2] == 1,
+    FTRAIN_REQUIRE(k_.num_dims == 4,
                    FTRAIN_STATUS_INVALID_ARGUMENT,
                    "%s: k must be (B,Sk,1,D), got %s",
                    kDSADenseIndexerScore,
@@ -87,46 +104,73 @@ DenseIndexerScoreProblem::DenseIndexerScoreProblem(const FTrainDSADenseIndexerSc
                    "%s: denom must be (B,Sq), got %s",
                    kDSADenseIndexerScore,
                    denom_);
-    FTRAIN_REQUIRE(k_.dims[0] == q_.dims[0] && k_.dims[3] == q_.dims[3],
+    FTRAIN_REQUIRE(static_cast<int64_t>(k_.dims[0]) == static_cast<int64_t>(q_.dims[0]),
                    FTRAIN_STATUS_INVALID_ARGUMENT,
-                   "%s: k %s does not match q %s in batch and head dimension",
+                   "%s: dimension 0 of k must equal dimension 0 of q, got %s and %s",
                    kDSADenseIndexerScore,
                    k_,
                    q_);
-    FTRAIN_REQUIRE(w_.dims[0] == q_.dims[0] && w_.dims[1] == q_.dims[1] && w_.dims[2] == q_.dims[2],
+    FTRAIN_REQUIRE(static_cast<int64_t>(k_.dims[3]) == static_cast<int64_t>(q_.dims[3]),
                    FTRAIN_STATUS_INVALID_ARGUMENT,
-                   "%s: w %s does not match q %s in batch, query length and heads",
+                   "%s: dimension 3 of k must equal dimension 3 of q, got %s and %s",
+                   kDSADenseIndexerScore,
+                   k_,
+                   q_);
+    FTRAIN_REQUIRE(static_cast<int64_t>(w_.dims[0]) == static_cast<int64_t>(q_.dims[0]),
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: dimension 0 of w must equal dimension 0 of q, got %s and %s",
                    kDSADenseIndexerScore,
                    w_,
                    q_);
-    FTRAIN_REQUIRE(out_.dims[0] == q_.dims[0] && out_.dims[1] == q_.dims[1] && out_.dims[2] == k_.dims[1],
+    FTRAIN_REQUIRE(static_cast<int64_t>(w_.dims[1]) == static_cast<int64_t>(q_.dims[1]),
                    FTRAIN_STATUS_INVALID_ARGUMENT,
-                   "%s: out %s does not match q %s and k %s in batch, query length and key length",
+                   "%s: dimension 1 of w must equal dimension 1 of q, got %s and %s",
+                   kDSADenseIndexerScore,
+                   w_,
+                   q_);
+    FTRAIN_REQUIRE(static_cast<int64_t>(w_.dims[2]) == static_cast<int64_t>(q_.dims[2]),
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: dimension 2 of w must equal dimension 2 of q, got %s and %s",
+                   kDSADenseIndexerScore,
+                   w_,
+                   q_);
+    FTRAIN_REQUIRE(static_cast<int64_t>(out_.dims[0]) == static_cast<int64_t>(q_.dims[0]),
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: dimension 0 of out must equal dimension 0 of q, got %s and %s",
                    kDSADenseIndexerScore,
                    out_,
-                   q_,
-                   k_);
-    FTRAIN_REQUIRE(denom_.dims[0] == q_.dims[0] && denom_.dims[1] == q_.dims[1],
+                   q_);
+    FTRAIN_REQUIRE(static_cast<int64_t>(out_.dims[1]) == static_cast<int64_t>(q_.dims[1]),
                    FTRAIN_STATUS_INVALID_ARGUMENT,
-                   "%s: denom %s does not match q %s in batch and query length",
+                   "%s: dimension 1 of out must equal dimension 1 of q, got %s and %s",
+                   kDSADenseIndexerScore,
+                   out_,
+                   q_);
+    FTRAIN_REQUIRE(static_cast<int64_t>(out_.dims[2]) == static_cast<int64_t>(k_.dims[1]),
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: dimension 2 of out must equal dimension 1 of k, got %s and %s",
+                   kDSADenseIndexerScore,
+                   out_,
+                   k_);
+    FTRAIN_REQUIRE(static_cast<int64_t>(denom_.dims[0]) == static_cast<int64_t>(q_.dims[0]),
+                   FTRAIN_STATUS_INVALID_ARGUMENT,
+                   "%s: dimension 0 of denom must equal dimension 0 of q, got %s and %s",
                    kDSADenseIndexerScore,
                    denom_,
                    q_);
-    FTRAIN_REQUIRE(out_.data_type == FTRAIN_DATA_TYPE_FP32,
+    FTRAIN_REQUIRE(static_cast<int64_t>(denom_.dims[1]) == static_cast<int64_t>(q_.dims[1]),
                    FTRAIN_STATUS_INVALID_ARGUMENT,
-                   "%s: out must be FP32, got %s",
+                   "%s: dimension 1 of denom must equal dimension 1 of q, got %s and %s",
                    kDSADenseIndexerScore,
-                   out_);
-    FTRAIN_REQUIRE(denom_.data_type == FTRAIN_DATA_TYPE_FP32,
+                   denom_,
+                   q_);
+
+    FTRAIN_REQUIRE(k_.dims[2] == 1,
                    FTRAIN_STATUS_INVALID_ARGUMENT,
-                   "%s: denom must be FP32, got %s",
+                   "%s: k must have a single KV head, got %s",
                    kDSADenseIndexerScore,
-                   denom_);
-    FTRAIN_REQUIRE(ratio_ >= 1,
-                   FTRAIN_STATUS_INVALID_ARGUMENT,
-                   "%s: ratio must be at least 1, got %lld",
-                   kDSADenseIndexerScore,
-                   static_cast<long long>(ratio_));
+                   k_);
+
     FTRAIN_REQUIRE(std::isfinite(sm_scale_),
                    FTRAIN_STATUS_INVALID_ARGUMENT,
                    "%s: sm_scale must be finite, got %g",
@@ -147,6 +191,17 @@ bool DenseIndexerScoreProblem::hasInt32Indexing() const noexcept {
         }
     }
     return true;
+}
+
+// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// own type, and all FP32 storage, or any mix, computes in FP32.
+FTrainDataType computeType(const DenseIndexerScoreProblem& problem) {
+    const FTrainDataType first = problem.getQueryDataType();
+    if (first == problem.getKeyDataType() && first == problem.getWeightsDataType() &&
+        (first == FTRAIN_DATA_TYPE_BF16 || first == FTRAIN_DATA_TYPE_FP16)) {
+        return first;
+    }
+    return FTRAIN_DATA_TYPE_FP32;
 }
 
 // The Meta of an implementation of the dense indexer score: the entry points a Plan takes it through.
@@ -197,34 +252,22 @@ std::map<std::string, DenseIndexerScorePrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, DenseIndexerScorePrimMeta> all_prims = registerAllPrims();
 
-// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
-// own type, and all FP32 storage, or any mix, computes in FP32.
-FTrainDataType computeType(const DenseIndexerScoreProblem& problem) {
-    const FTrainDataType query = problem.getQueryDataType();
-    if (query == problem.getKeyDataType() && query == problem.getWeightsDataType() &&
-        (query == FTRAIN_DATA_TYPE_BF16 || query == FTRAIN_DATA_TYPE_FP16)) {
-        return query;
-    }
-    return FTRAIN_DATA_TYPE_FP32;
-}
-
-// develop's DenseIndexerScoreRegistrationOrderFinder::findCandidates: the registered names of the call's dtype
-// chain, its preferred implementation first.
+// develop's DenseIndexerScoreRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain,
+// its preferred implementation first.
 std::vector<std::string> findCandidates(const DenseIndexerScoreProblem& problem) {
-    const FTrainDataType compute = computeType(problem);
-    const char* base             = nullptr;
-    switch (compute) {
+    const char* base = nullptr;
+    switch (computeType(problem)) {
         case FTRAIN_DATA_TYPE_BF16: base = "Bf16DenseIndexerScore"; break;
         case FTRAIN_DATA_TYPE_FP16: base = "Fp16DenseIndexerScore"; break;
         case FTRAIN_DATA_TYPE_FP32:
-            base = (problem.getKeyDataType() != problem.getQueryDataType() ||
-                    problem.getWeightsDataType() != problem.getQueryDataType())
+            base = (problem.getQueryDataType() != problem.getKeyDataType() ||
+                    problem.getQueryDataType() != problem.getWeightsDataType())
                        ? "MixedFp32DenseIndexerScore"
                        : "Fp32DenseIndexerScore";
             break;
         default: return {};
     }
-    if (compute != FTRAIN_DATA_TYPE_BF16) { return {base}; }
+    if (computeType(problem) != FTRAIN_DATA_TYPE_BF16) { return {base}; }
     const auto preferred =
         (problem.getHeadDim() == 128 &&
          (problem.getQueryHeads() == 16 || problem.getQueryHeads() == 32 || problem.getQueryHeads() == 64))
@@ -244,7 +287,7 @@ std::vector<std::string> findCandidates(const DenseIndexerScoreProblem& problem)
               }());
     std::vector<std::string> candidates{std::string(base) + preferred};
     for (const char* suffix : {"MultiQuery", "Transposed", "", "LargeD", "Hoisted"}) {
-        if (preferred != suffix) { candidates.emplace_back(std::string(base) + suffix); }
+        if (preferred != suffix) candidates.emplace_back(std::string(base) + suffix);
     }
     return candidates;
 }

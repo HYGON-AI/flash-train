@@ -15,7 +15,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 | `findHandSelectedPrims` | 选优 | 按数据类型和形状给出候选 |
 | Primitive 的 `execute` | 启动 kernel | 填参数、选模板参数、启动一个或多个 kernel |
 
-算子之间共用的代码沿用 develop 的文件名：`FTRAIN_DSA_SUPPORTED_DEVICE` 和 `supportsArchitecture` 在 `library/src/include/flash_train/dsa/mmac_device.hpp`；多个算子共用的 wide kernel 在 `library/src/include/flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.{hpp,hip}`，函数在 `ftrain::dsa` 里，用到的算子 include 它。
+算子之间共用的代码沿用 develop 的文件名：`FTRAIN_DSA_SUPPORTED_DEVICE` 和 `supportsArchitecture` 在 `library/src/include/flash_train/dsa/mmac_device.hpp`；多个算子共用的 wide kernel 在 `library/src/include/flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.{hpp,hip}`，函数在 `ftrain::dsa` 里，用到的算子 include 它。稀疏 indexer 反向（IndexerBwdSparse）四个数据类型的有序实现 OrderedHash、OrderedSorted 共用基类 `IndexerBwdSparseOrderedBase` 和有序 kernel，两者在 `library/src/dsa/indexer_bwd_sparse/bf16_indexer_bwd_sparse.{hpp,cpp,hip}`，FP16、FP32、Mixed 的 `.hip` include 这个头。
 
 ## 2. Problem 契约
 
@@ -23,7 +23,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 2. 构造时把参数检查做完：参数不一致抛 `FTRAIN_STATUS_INVALID_ARGUMENT`，字节大小溢出抛 `FTRAIN_STATUS_OVERFLOW`。Problem 构造成功，参数就是合法的。
 3. Problem 里只写与具体实现无关的约束；实现特有的限制不写在这里。
 4. 实现只通过 getter 读 Problem。getter 的全体就是实现的“支持清单”，实现不回去读 C API 的原始参数。
-5. Problem 携带 Device（架构、每个 block 的共享内存）和 Restrictions（进程级开关）。实现判断是否适用时只用这两样，不自己查 HIP，也不自己读环境变量。
+5. Problem 携带 Device（架构、每个 block 的共享内存、每个 CU 的共享内存、网格第一维的最大 block 数）和 Restrictions（进程级开关）。实现判断是否适用时只用这两样，不自己查 HIP，也不自己读环境变量。
 
 ## 3. Primitive 契约
 
@@ -50,6 +50,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 
 - `FTRAIN_FORCE_DETERMINISTIC`：只约束 kernel 里有原子加等不确定操作的实现。打开时这些实现的 `isApplicable` 返回 false；没有这类操作的实现不受影响。一个 Primitive 里确定和不确定的路径都有时（如 `MixedFp32IndexerFwd`），打开后只有确定的路径适用。
 - `FTRAIN_SKIP_FINDS`：Plan 不做选优，Generic 之后列出全部适用的实现。
+- `FTRAIN_LOW_MEMORY_WORKSPACE`：workspace 规模的偏好。一个 Primitive 里有大小两种 workspace 调度时（如 `Bf16SparseAttnBwd`），打开后选小的那种；没有两种调度的实现不受影响。
 - 新增影响“实现能否被选中”的开关时，逐个实现检查它的 `isApplicable`。
 
 ## 6. 参数检查
@@ -71,3 +72,10 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 - 控制代码量：代码多了，难以维护和审计。
 - 精简要谨慎。太深的继承、太长的调用流和路径，都会影响可理解性和可维护性；抽象层次越高，越不容易适应新需求或需求变更。
 - 不为了简洁精炼放弃可读性、可理解性和可维护性。
+
+## 9. 编译
+
+SDK 没有自己的构建系统，各 `.hip` 由接入方编译。`library/src/dsa/sparse_attn_bwd/bf16_sparse_attn_bwd.hip` 必须带 develop 的寄存器分配选项（develop `src/CMakeLists.txt` 的 `sparse_bwd_regalloc_options`），否则后端在该文件的 inline assembly 上报 `inline assembly requires more registers than available`：
+
+- aicc：`-mllvm -enable-num-vgprs-768=true -mllvm -max-vgprs=256`；gfx938 再加 `-mllvm -lcr-max-depth=1 -mllvm -exhaustive-register-search=false`。
+- hipcc：`-mllvm -enable-num-vgprs-512=true`。

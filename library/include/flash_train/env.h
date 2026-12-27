@@ -35,4 +35,14 @@
  */
 #define FTRAIN_SKIP_FINDS "FTRAIN_SKIP_FINDS"
 
+/**
+ * @brief Asks the implementations that can to take less workspace.
+ *
+ * A switch for memory-tight processes, read once at first use: on when the
+ * value, trimmed of spaces and tabs, is neither empty nor "0". An
+ * implementation with a schedule of a smaller workspace takes it, at its
+ * speed's cost; the others are unchanged.
+ */
+#define FTRAIN_LOW_MEMORY_WORKSPACE "FTRAIN_LOW_MEMORY_WORKSPACE"
+
 #endif

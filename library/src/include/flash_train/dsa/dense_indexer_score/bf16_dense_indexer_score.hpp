@@ -39,7 +39,6 @@ class Bf16DenseIndexerScoreBase : public Primitive {
     static const char* name() noexcept { return Implementation::kName; }
 
     static bool isApplicable(const DenseIndexerScoreProblem& problem);
-
     std::uint64_t getRequiredWorkspaceBytes() const noexcept override;
 
     explicit Bf16DenseIndexerScoreBase(const DenseIndexerScoreProblem& problem);

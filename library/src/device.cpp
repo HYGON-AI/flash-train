@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -19,8 +20,14 @@ Device readDevice(int id) {
     FTRAIN_CHECK_HIP(hipGetDeviceProperties, &properties, id);
     int bytes = 0;
     FTRAIN_CHECK_HIP(hipDeviceGetAttribute, &bytes, hipDeviceAttributeMaxSharedMemoryPerBlock, id);
+    int per_processor = 0;
+    FTRAIN_CHECK_HIP(hipDeviceGetAttribute, &per_processor, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, id);
     const std::string name = properties.gcnArchName;
-    return Device{id, name.substr(0, name.find(':')), static_cast<std::size_t>(bytes)};
+    return Device{id,
+                  name.substr(0, name.find(':')),
+                  static_cast<std::size_t>(bytes),
+                  static_cast<std::size_t>(per_processor),
+                  static_cast<std::uint64_t>(properties.maxGridSize[0])};
 }
 
 // Every HIP device by index.

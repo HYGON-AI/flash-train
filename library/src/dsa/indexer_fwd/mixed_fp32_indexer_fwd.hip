@@ -20,6 +20,7 @@
 #if FTRAIN_DSA_SUPPORTED_DEVICE
 #    include <du_mma.h>
 #endif
+
 #define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
 
 template<typename T>
@@ -396,6 +397,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
                                   const int*, const int*, int, int, int, int, int, int, int, float, int) {}
 
 #endif  // supported gfx archs
+
 namespace ftrain {
 namespace dsa {
 namespace {

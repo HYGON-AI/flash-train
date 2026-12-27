@@ -661,15 +661,14 @@ extern "C" FTrainStatus ftrainDSASparseAttnTargetPlanCreate(FTrainDSASparseAttnT
                        "ftrainDSASparseAttnTargetPlanCreate: args must not be null");
         FTRAIN_LOG(ftrain::log::Level::kInfo,
                    "ftrainDSASparseAttnTargetPlanCreate: q {%s} k {%s} lse {%s} topk_indices {%s} target {%s} "
-                   "softmax_scale %g topk_indices_global %d topk_length {%s}",
+                   "softmax_scale %g topk_indices_global %d",
                    args->q,
                    args->k,
                    args->lse,
                    args->topk_indices,
                    args->target,
                    static_cast<double>(args->softmax_scale),
-                   args->topk_indices_global ? 1 : 0,
-                   args->topk_length != nullptr ? *args->topk_length : FTrainTensor{});
+                   args->topk_indices_global ? 1 : 0);
         *plan = std::make_unique<FTrainDSASparseAttnTargetPlanStruct>(*args).release();
     });
 }

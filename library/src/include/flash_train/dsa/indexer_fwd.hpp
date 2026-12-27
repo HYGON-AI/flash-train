@@ -6,8 +6,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <string>
-#include <string_view>
 #include <vector>
 
 #include "flash_train/device.hpp"
@@ -19,11 +17,12 @@
 namespace ftrain {
 namespace dsa {
 
-// One Indexer forward call's parameters as a support checklist: walking the getters is the whole
-// list of properties an implementation needs to decide whether it supports the call. The tensors
-// are args' own: args must outlive the Problem. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT
-// when args are inconsistent, such as a Tensor whose memory is null, and with FTRAIN_STATUS_OVERFLOW
-// when a tensor's byte size does not fit in uint64_t.
+// One indexer forward call's parameters as a support checklist: walking the getters is the whole list
+// of properties an implementation needs to decide whether it supports the call. A query row's score for
+// a key is the heads' ReLU'd scaled dots, each times its weight, summed, over the row's ratio-causal
+// range, a key past it masked out. The tensors are args' own: args must outlive the Problem. Throws
+// Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are inconsistent, such as a Tensor whose
+// memory is null, and with FTRAIN_STATUS_OVERFLOW when a tensor's byte size does not fit in uint64_t.
 class IndexerFwdProblem final {
   public:
     explicit IndexerFwdProblem(const FTrainDSAIndexerFwdArgs& args, const Device& device,
@@ -55,8 +54,8 @@ class IndexerFwdProblem final {
     // The process's Restrictions, which the selection and the implementations read.
     const Restrictions& getRestrictions() const noexcept { return restrictions_; }
 
-    // Whether a kernel can index every operand with signed 32-bit integers: ratio and each
-    // operand's element count fit an int32_t.
+    // Whether a kernel can index every operand with signed 32-bit integers: ratio and each operand's
+    // element count fit an int32_t.
     bool hasInt32Indexing() const noexcept;
 
   private:
@@ -70,19 +69,22 @@ class IndexerFwdProblem final {
     Restrictions restrictions_;
 };
 
+// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// own type, and all FP32 storage, or any mix, computes in FP32.
+FTrainDataType computeType(const IndexerFwdProblem& problem);
+
 }  // namespace dsa
 }  // namespace ftrain
 
 // Opaque C API handle backs. The structs live in the global namespace to
 // match the C header declarations.
 struct FTrainDSAIndexerFwdPlanStruct final {
-    // Converts args into the Problem of one Indexer forward call, then takes the Primitives that
+    // Converts args into the Problem of one indexer forward call, then takes the Primitives that
     // support it, each configured for that Problem: the generic implementation first, then the
-    // implementations the finds select for it, falling back to every one that supports it, and
-    // never a null one. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are
-    // inconsistent, with FTRAIN_STATUS_UNSUPPORTED when the generic implementation does not
-    // support them, and with FTRAIN_STATUS_INTERNAL_ERROR when HIP does not report the current
-    // device.
+    // implementations the finds select for it, falling back to every one that supports it, and never a
+    // null one. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are inconsistent, with
+    // FTRAIN_STATUS_UNSUPPORTED when the generic implementation does not support them, and with
+    // FTRAIN_STATUS_INTERNAL_ERROR when HIP does not report the current device.
     explicit FTrainDSAIndexerFwdPlanStruct(const FTrainDSAIndexerFwdArgs& args);
 
     const std::vector<std::unique_ptr<ftrain::Primitive>>& getPrimitives() const noexcept { return primitives; }

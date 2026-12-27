@@ -22,7 +22,7 @@ namespace {
 constexpr unsigned kGenericThreads   = 256;
 constexpr uint64_t kGenericMaxBlocks = 65535;
 
-// What the generic kernel reads of one call.
+// What the generic kernels read of one call.
 struct GenericCall final {
     const void* q;
     const void* k;
@@ -94,8 +94,8 @@ void launchForWeights(const GenericCall& call, FTrainDataType type, hipStream_t 
         case FTRAIN_DATA_TYPE_BF16: launch<TQuery, TKey, __hip_bfloat16>(call, stream); return;
         default:
             FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "DSAIndexerFwd: GenericIndexerFwd does not read w in %s",
-                         ftrain::dataTypeToText(type));
+                         "DSAIndexerFwd: GenericIndexerFwd does not read w in data type %u",
+                         static_cast<unsigned>(type));
     }
 }
 
@@ -107,8 +107,8 @@ void launchForKeys(const GenericCall& call, FTrainDataType key_type, FTrainDataT
         case FTRAIN_DATA_TYPE_BF16: launchForWeights<TQuery, __hip_bfloat16>(call, weights_type, stream); return;
         default:
             FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "DSAIndexerFwd: GenericIndexerFwd does not read k in %s",
-                         ftrain::dataTypeToText(key_type));
+                         "DSAIndexerFwd: GenericIndexerFwd does not read k in data type %u",
+                         static_cast<unsigned>(key_type));
     }
 }
 
@@ -120,11 +120,10 @@ void launchGeneric(const GenericCall& call, FTrainDataType query_type, FTrainDat
         case FTRAIN_DATA_TYPE_BF16: launchForKeys<__hip_bfloat16>(call, key_type, weights_type, stream); return;
         default:
             FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "DSAIndexerFwd: GenericIndexerFwd does not read q in %s",
-                         ftrain::dataTypeToText(query_type));
+                         "DSAIndexerFwd: GenericIndexerFwd does not read q in data type %u",
+                         static_cast<unsigned>(query_type));
     }
 }
-
 }  // namespace
 
 bool GenericIndexerFwd::isApplicable(const IndexerFwdProblem& problem) {
@@ -148,7 +147,7 @@ GenericIndexerFwd::GenericIndexerFwd(const IndexerFwdProblem& problem)
 
 void GenericIndexerFwd::execute(void*, uint64_t, hipStream_t stream) const {
     // A launch of no blocks fails.
-    if (rows_ == 0 || key_length_ == 0) { return; }
+    if (rows_ == 0) { return; }
     const GenericCall call{q_, k_, w_, scores_, rows_, query_length_, key_length_, heads_, head_dim_, ratio_, scale_};
     launchGeneric(call, query_type_, key_type_, weights_type_, stream);
 }

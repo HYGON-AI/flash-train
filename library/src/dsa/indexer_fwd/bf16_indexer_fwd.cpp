@@ -1,8 +1,12 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
 
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
@@ -14,7 +18,6 @@
 namespace ftrain {
 namespace dsa {
 namespace {
-
 static inline std::size_t dsa_shared_memory_limit() { return ftrain::currentDevice().shared_memory; }
 
 static inline bool dsa_shared_memory_fits(size_t bytes) { return bytes <= dsa_shared_memory_limit(); }
@@ -138,8 +141,8 @@ constexpr std::uint64_t kHeadDimMultiple = 16;
 }  // namespace
 
 // The support checklist, one IndexerFwdProblem getter group at a time:
-// element types, addresses, and shape. Memory placement and the port-shape
-// relations are constructor-guaranteed.
+// compute and element types, layouts, addresses, and shape. Memory placement
+// and the port-shape relations are constructor-guaranteed.
 template<class Implementation>
 bool Bf16IndexerFwdBase<Implementation>::isApplicable(const IndexerFwdProblem& problem) {
     // A kernel that adds by atomics, in whatever order the warps finish, is not an option under
@@ -148,7 +151,6 @@ bool Bf16IndexerFwdBase<Implementation>::isApplicable(const IndexerFwdProblem& p
         problem.getRestrictions().force_deterministic) {
         return false;
     }
-
     // These kernels stage/cast vectors; element alignment alone is insufficient.
     if (((reinterpret_cast<std::uintptr_t>(problem.getQueryMemory()) |
           reinterpret_cast<std::uintptr_t>(problem.getKeyMemory())) &
@@ -190,6 +192,8 @@ bool Bf16IndexerFwdBase<Implementation>::isApplicable(const IndexerFwdProblem& p
     if (problem.getBatch() == 0 || problem.getQueryHeads() == 0) { return false; }
 
     if (!problem.hasInt32Indexing()) { return false; }
+
+    if (computeType(problem) != FTRAIN_DATA_TYPE_BF16) { return false; }
     if (problem.getQueryDataType() != FTRAIN_DATA_TYPE_BF16 || problem.getKeyDataType() != FTRAIN_DATA_TYPE_BF16 ||
         problem.getWeightsDataType() != FTRAIN_DATA_TYPE_BF16) {
         return false;
@@ -221,6 +225,7 @@ bool Bf16IndexerFwdBase<Implementation>::isApplicable(const IndexerFwdProblem& p
                                                   static_cast<int>(problem.getKeyLength()))) {
         return false;
     }
+
     // The batch is the grid's second dimension, which stops at 65535.
     if ((Implementation::kMultiQuery || Implementation::kTransposed) && problem.getBatch() > 65535) { return false; }
 
@@ -276,6 +281,5 @@ template class Bf16IndexerFwdBase<Bf16IndexerFwdLargeD>;
 template class Bf16IndexerFwdBase<Bf16IndexerFwdHoisted>;
 template class Bf16IndexerFwdBase<Bf16IndexerFwdPrefetch>;
 template class Bf16IndexerFwdBase<Bf16IndexerFwdScoreRing>;
-
 }  // namespace dsa
 }  // namespace ftrain

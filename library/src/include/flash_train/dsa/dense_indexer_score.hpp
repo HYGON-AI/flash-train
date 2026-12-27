@@ -56,8 +56,8 @@ class DenseIndexerScoreProblem final {
     // The process's Restrictions, which the selection and the implementations read.
     const Restrictions& getRestrictions() const noexcept { return restrictions_; }
 
-    // Whether a kernel can index every operand with signed 32-bit integers: ratio and each
-    // operand's element count fit an int32_t.
+    // Whether a kernel can index every operand with signed 32-bit integers: ratio and each operand's
+    // element count fit an int32_t.
     bool hasInt32Indexing() const noexcept;
 
   private:
@@ -72,6 +72,10 @@ class DenseIndexerScoreProblem final {
     Restrictions restrictions_;
 };
 
+// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// own type, and all FP32 storage, or any mix, computes in FP32.
+FTrainDataType computeType(const DenseIndexerScoreProblem& problem);
+
 }  // namespace dsa
 }  // namespace ftrain
 
@@ -80,11 +84,10 @@ class DenseIndexerScoreProblem final {
 struct FTrainDSADenseIndexerScorePlanStruct final {
     // Converts args into the Problem of one dense indexer score call, then takes the Primitives that
     // support it, each configured for that Problem: the generic implementation first, then the
-    // implementations the finds select for it, falling back to every one that supports it, and
-    // never a null one. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are
-    // inconsistent, with FTRAIN_STATUS_UNSUPPORTED when the generic implementation does not
-    // support them, and with FTRAIN_STATUS_INTERNAL_ERROR when HIP does not report the current
-    // device.
+    // implementations the finds select for it, falling back to every one that supports it, and never a
+    // null one. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are inconsistent, with
+    // FTRAIN_STATUS_UNSUPPORTED when the generic implementation does not support them, and with
+    // FTRAIN_STATUS_INTERNAL_ERROR when HIP does not report the current device.
     explicit FTrainDSADenseIndexerScorePlanStruct(const FTrainDSADenseIndexerScoreArgs& args);
 
     const std::vector<std::unique_ptr<ftrain::Primitive>>& getPrimitives() const noexcept { return primitives; }

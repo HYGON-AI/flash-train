@@ -11,8 +11,8 @@
 namespace ftrain {
 namespace dsa {
 
-// The Indexer forward for any problem whose q, k and w it can read: a plain kernel with one wave
-// per score, in 64-bit offsets. A Plan takes it first, before the finds add theirs.
+// The indexer forward for any problem whose q, k and w it can read: a plain kernel with one wave per
+// score, in 64-bit offsets. A Plan takes it first, before the finds add theirs.
 class GenericIndexerFwd final : public Primitive {
   public:
     static const char* name() { return "GenericIndexerFwd"; }

@@ -867,8 +867,6 @@ typedef struct {
     float softmax_scale;
     /** Whether topk_indices index the keys of the whole batch rather than of each batch entry. */
     bool topk_indices_global;
-    /** (B,Sq) in INT32; optional. */
-    const FTrainTensor* topk_length;
 } FTrainDSASparseAttnTargetArgs;
 
 typedef struct FTrainDSASparseAttnTargetPlanStruct* FTrainDSASparseAttnTargetPlan;
@@ -1364,7 +1362,7 @@ typedef struct {
     float sm_scale;
     /** Finite. */
     float loss_coeff;
-    /** BF16; an FP32 device scalar is also accepted and read on the stream. */
+    /** A scalar on the device, in FP32 or BF16; in BF16 only the generic implementation supports the call. */
     FTrainTensor grad_loss;
     /** Whether topk_indices index the keys of the whole batch rather than of each batch entry. */
     bool topk_indices_global;
@@ -1496,7 +1494,7 @@ typedef struct {
     float sm_scale;
     /** Finite. */
     float loss_coeff;
-    /** BF16; an FP32 device scalar is also accepted and read on the stream. */
+    /** A scalar on the device, in FP32 or BF16; in BF16 only the generic implementation supports the call. */
     FTrainTensor grad_loss;
     /** At least 1. */
     int64_t ratio;
@@ -1634,7 +1632,7 @@ typedef struct {
     float sm_scale;
     /** Finite. */
     float loss_coeff;
-    /** BF16; an FP32 device scalar is also accepted and read on the stream. */
+    /** A scalar on the device, in FP32 or BF16; in BF16 only the generic implementation supports the call. */
     FTrainTensor grad_loss;
     /** At least 1. */
     int64_t ratio;

@@ -12,8 +12,8 @@ namespace ftrain {
 namespace dsa {
 
 // The dense indexer score for any problem whose q, k and w it can read: a plain kernel with one wave
-// per score, then one block per row reducing its scores into the denominator, in 64-bit offsets. A
-// Plan takes it first, before the finds add theirs.
+// per score, then one block per row reducing its scores into the denominator, in 64-bit offsets. A Plan
+// takes it first, before the finds add theirs.
 class GenericDenseIndexerScore final : public Primitive {
   public:
     static const char* name() { return "GenericDenseIndexerScore"; }

@@ -134,8 +134,8 @@ void launchForWeights(const GenericCall& call, FTrainDataType type, hipStream_t 
         case FTRAIN_DATA_TYPE_BF16: launch<TQuery, TKey, __hip_bfloat16>(call, stream); return;
         default:
             FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "DSADenseIndexerScore: GenericDenseIndexerScore does not read w in %s",
-                         ftrain::dataTypeToText(type));
+                         "DSADenseIndexerScore: GenericDenseIndexerScore does not read w in data type %u",
+                         static_cast<unsigned>(type));
     }
 }
 
@@ -147,8 +147,8 @@ void launchForKeys(const GenericCall& call, FTrainDataType key_type, FTrainDataT
         case FTRAIN_DATA_TYPE_BF16: launchForWeights<TQuery, __hip_bfloat16>(call, weights_type, stream); return;
         default:
             FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "DSADenseIndexerScore: GenericDenseIndexerScore does not read k in %s",
-                         ftrain::dataTypeToText(key_type));
+                         "DSADenseIndexerScore: GenericDenseIndexerScore does not read k in data type %u",
+                         static_cast<unsigned>(key_type));
     }
 }
 
@@ -160,11 +160,10 @@ void launchGeneric(const GenericCall& call, FTrainDataType query_type, FTrainDat
         case FTRAIN_DATA_TYPE_BF16: launchForKeys<__hip_bfloat16>(call, key_type, weights_type, stream); return;
         default:
             FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
-                         "DSADenseIndexerScore: GenericDenseIndexerScore does not read q in %s",
-                         ftrain::dataTypeToText(query_type));
+                         "DSADenseIndexerScore: GenericDenseIndexerScore does not read q in data type %u",
+                         static_cast<unsigned>(query_type));
     }
 }
-
 }  // namespace
 
 bool GenericDenseIndexerScore::isApplicable(const DenseIndexerScoreProblem& problem) {

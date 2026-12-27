@@ -29,9 +29,11 @@ bool launchBf16IndexerFwd(hipStream_t stream, const void* q, const void* k, cons
 //
 // The chain fixes both the compute type and the ports' storage type, so a
 // BF16 call never reaches the FP32 kernel and vice versa; a mixed call is
-// rejected by both and therefore needs a third implementation.
+// rejected by both and therefore needs a third implementation, exactly as
+// docs/development.md's "add an implementation" section describes.
 //
-// isApplicable checks the implementation limits.
+// isApplicable checks the implementation limits. Problem keys encode every
+// operand property used by selection, including address alignment.
 template<class Implementation>
 class Bf16IndexerFwdBase : public Primitive {
   public:

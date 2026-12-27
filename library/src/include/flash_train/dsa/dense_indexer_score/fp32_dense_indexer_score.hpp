@@ -27,7 +27,6 @@ class Fp32DenseIndexerScore final : public Primitive {
     static const char* name() noexcept { return "Fp32DenseIndexerScore"; }
 
     static bool isApplicable(const DenseIndexerScoreProblem& problem);
-
     std::uint64_t getRequiredWorkspaceBytes() const noexcept override;
 
     explicit Fp32DenseIndexerScore(const DenseIndexerScoreProblem& problem);

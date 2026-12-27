@@ -17,11 +17,12 @@
 #include "flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.hpp"
 #include "flash_train/dsa/indexer_fwd/bf16_indexer_fwd.hpp"
 
-// Multi-query index-score implementation.
-// Four query waves share one 64-key BF16 tile; each wave retains its own Q.
 #if FTRAIN_DSA_SUPPORTED_DEVICE
 #    include <du_mma.h>
 #endif
+
+// Multi-query index-score implementation.
+// Four query waves share one 64-key BF16 tile; each wave retains its own Q.
 namespace hip_dsa_mla64 {
 using bf = __hip_bfloat16;
 #if FTRAIN_DSA_SUPPORTED_DEVICE
@@ -1614,6 +1615,7 @@ static __global__ void __launch_bounds__(DENSE_THREADS)
                                int, int, float, int) {}
 
 #endif  // supported gfx archs
+
 namespace ftrain {
 namespace dsa {
 namespace {

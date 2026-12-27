@@ -22,7 +22,9 @@ bool isSetOn(const char* value) noexcept {
 
 // The process's Restrictions as the environment sets them.
 Restrictions readRestrictions() {
-    return Restrictions{isSetOn(std::getenv(FTRAIN_FORCE_DETERMINISTIC)), isSetOn(std::getenv(FTRAIN_SKIP_FINDS))};
+    return Restrictions{isSetOn(std::getenv(FTRAIN_FORCE_DETERMINISTIC)),
+                        isSetOn(std::getenv(FTRAIN_SKIP_FINDS)),
+                        isSetOn(std::getenv(FTRAIN_LOW_MEMORY_WORKSPACE))};
 }
 
 }  // namespace

@@ -1,8 +1,12 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
 
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
@@ -14,7 +18,6 @@
 namespace ftrain {
 namespace dsa {
 namespace {
-
 static inline std::size_t dsa_shared_memory_limit() { return ftrain::currentDevice().shared_memory; }
 
 static inline bool dsa_shared_memory_fits(size_t bytes) { return bytes <= dsa_shared_memory_limit(); }
@@ -78,13 +81,12 @@ constexpr std::uint64_t kHeadDimMultiple = 16;
 }  // namespace
 
 // The support checklist, one IndexerFwdProblem getter group at a time:
-// element types, addresses, and shape. Memory placement and the port-shape
-// relations are constructor-guaranteed.
+// compute and element types, layouts, addresses, and shape. Memory placement
+// and the port-shape relations are constructor-guaranteed.
 bool Fp16IndexerFwd::isApplicable(const IndexerFwdProblem& problem) {
-    // The kernel adds the waves' partial scores to a row by atomics, in whatever order they arrive: not an
-    // option under FTRAIN_FORCE_DETERMINISTIC.
+    // A kernel that adds by atomics, in whatever order the warps finish, is not an option under
+    // FTRAIN_FORCE_DETERMINISTIC.
     if (problem.getRestrictions().force_deterministic) { return false; }
-
     // dsa_copy_as stages complete vectors, not just individual elements.
     if (((reinterpret_cast<std::uintptr_t>(problem.getQueryMemory()) |
           reinterpret_cast<std::uintptr_t>(problem.getKeyMemory())) &
@@ -96,6 +98,7 @@ bool Fp16IndexerFwd::isApplicable(const IndexerFwdProblem& problem) {
 
     if (!problem.hasInt32Indexing()) { return false; }
 
+    if (computeType(problem) != FTRAIN_DATA_TYPE_FP16) { return false; }
     if (problem.getQueryDataType() != FTRAIN_DATA_TYPE_FP16 || problem.getKeyDataType() != FTRAIN_DATA_TYPE_FP16 ||
         problem.getWeightsDataType() != FTRAIN_DATA_TYPE_FP16) {
         return false;

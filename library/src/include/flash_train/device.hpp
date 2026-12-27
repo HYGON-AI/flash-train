@@ -5,6 +5,7 @@
 #define FTRAIN_DEVICE_HPP_
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace ftrain {
@@ -19,6 +20,12 @@ struct Device final {
 
     // The device's shared memory per block in bytes.
     std::size_t shared_memory = 0;
+
+    // The device's shared memory per multi-processor in bytes.
+    std::size_t shared_memory_per_processor = 0;
+
+    // The most blocks the grid's first dimension takes.
+    std::uint64_t grid_x_limit = 0;
 };
 
 // The calling thread's current device at the time of the call, one object per device read once.

@@ -1,0 +1,151 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
+
+#include "flash_train/device.hpp"
+#include "flash_train/error.hpp"
+#include "flash_train/dsa/mmac_device.hpp"
+#include "flash_train/dsa/sparse_attn_target/fp16_sparse_attn_target.hpp"
+
+// Device capability and shape applicability belong to host-side configuration.
+// Device capability and shape applicability belong to host-side configuration.
+namespace ftrain {
+namespace dsa {
+namespace {
+
+static inline int dsa_shared_memory_limit() { return static_cast<int>(ftrain::currentDevice().shared_memory); }
+
+static inline int sparse_mmac_max_lds() {
+    const int max_lds = dsa_shared_memory_limit();
+    return max_lds;
+}
+
+static inline bool sparse_mmac_shm_fits(int Hq, int D, int topk) {
+    const int max_lds = sparse_mmac_max_lds();
+    const int Hq_pad  = (Hq + 15) & ~15;
+    size_t shm_lds    = (size_t)Hq_pad * (D + 8) * 2 + (16) * (D + 8) * 2 + (size_t)(256) * 8;
+    if (Hq <= 64 && shm_lds + 2048 <= (size_t)max_lds) return true;
+    const int dk = D / 16;
+    size_t shm_g = (size_t)(16) * (D + 8) * 2 + (size_t)(256) * 8;
+    return Hq > 0 && Hq <= 128 && shm_g + 2048 <= (size_t)max_lds &&
+           (dk == 4 || dk == 8 || dk == 16 || dk == 28 || dk == 32 || dk == 36);
+}
+}  // namespace
+
+bool fp16SparseAttnTargetSparseMmacShmFits(int query_heads, int head_dim, int selection_width) {
+    return sparse_mmac_shm_fits(query_heads, head_dim, selection_width);
+}
+}  // namespace dsa
+}  // namespace ftrain
+
+namespace ftrain {
+namespace dsa {
+namespace {
+static inline bool sparse_mmac_supported() { return supportsArchitecture(ftrain::currentDevice().arch); }
+}  // namespace
+
+bool fp16SparseAttnTargetSparseMmacSupported() { return sparse_mmac_supported(); }
+
+namespace {
+
+// The kernel's tile covers at most this many query heads and reads whole
+// 16-element head fragments.
+constexpr std::uint64_t kMaxQueryHeads    = 128;
+constexpr std::uint64_t kHeadDimAlignment = 16;
+
+}  // namespace
+
+bool Fp16SparseAttnTarget::isApplicable(const SparseAttnTargetProblem& problem) {
+    // A kernel that adds by atomics, in whatever order the warps finish, is not an option under
+    // FTRAIN_FORCE_DETERMINISTIC.
+    if (problem.getRestrictions().force_deterministic) { return false; }
+    // dsa_copy_as stages complete vectors, not just individual elements.
+    if (((reinterpret_cast<std::uintptr_t>(problem.getQueryMemory()) |
+          reinterpret_cast<std::uintptr_t>(problem.getKeyMemory())) &
+         15) != 0) {
+        return false;
+    }
+
+    if (problem.getBatch() == 0) { return false; }
+
+    if (!problem.hasInt32Indexing()) { return false; }
+
+    if (computeType(problem) != FTRAIN_DATA_TYPE_FP16) { return false; }
+    if (problem.getQueryDataType() != FTRAIN_DATA_TYPE_FP16 || problem.getKeyDataType() != FTRAIN_DATA_TYPE_FP16) {
+        return false;
+    }
+    if (reinterpret_cast<std::uintptr_t>(problem.getQueryMemory()) % alignof(std::uint16_t) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getKeyMemory()) % alignof(std::uint16_t) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getLseMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getTopkIndicesMemory()) % alignof(std::int32_t) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getTargetMemory()) % alignof(float) != 0) {
+        return false;
+    }
+    if (problem.getBatch() == 0 || problem.getQueryLength() == 0 || problem.getKeyLength() == 0) { return false; }
+    if (problem.getQueryHeads() == 0 || problem.getQueryHeads() > kMaxQueryHeads) { return false; }
+    if (problem.getHeadDim() == 0 || problem.getHeadDim() % kHeadDimAlignment != 0) { return false; }
+    if (!fp16SparseAttnTargetSparseMmacSupported() ||
+        !fp16SparseAttnTargetSparseMmacShmFits(static_cast<int>(problem.getQueryHeads()),
+                                               static_cast<int>(problem.getHeadDim()),
+                                               static_cast<int>(problem.getSelectionWidth()))) {
+        return false;
+    }
+    return true;
+}
+
+std::uint64_t Fp16SparseAttnTarget::getRequiredWorkspaceBytes() const noexcept { return workspace_bytes_; }
+
+Fp16SparseAttnTarget::Fp16SparseAttnTarget(const SparseAttnTargetProblem& problem) {
+    q_                   = problem.getQueryMemory();
+    k_                   = problem.getKeyMemory();
+    lse_                 = static_cast<const float*>(problem.getLseMemory());
+    topk_indices_        = static_cast<const int*>(problem.getTopkIndicesMemory());
+    target_              = static_cast<float*>(problem.getTargetMemory());
+    batch_               = static_cast<int>(problem.getBatch());
+    query_length_        = static_cast<int>(problem.getQueryLength());
+    key_length_          = static_cast<int>(problem.getKeyLength());
+    query_heads_         = static_cast<int>(problem.getQueryHeads());
+    head_dim_            = static_cast<int>(problem.getHeadDim());
+    selection_width_     = static_cast<int>(problem.getSelectionWidth());
+    softmax_scale_       = problem.getSoftmaxScale();
+    topk_indices_global_ = problem.getTopkIndicesGlobal();
+    workspace_bytes_     = 0;
+    row_count_offset_    = workspace_bytes_;
+    workspace_bytes_ += static_cast<std::uint64_t>(batch_) * static_cast<std::uint64_t>(query_length_) * sizeof(int);
+}
+
+void Fp16SparseAttnTarget::execute(void* workspace, uint64_t, hipStream_t stream) const {
+    int* const row_count = reinterpret_cast<int*>(static_cast<unsigned char*>(workspace) + row_count_offset_);
+    fp16SparseAttnTargetZeroWorkspace(
+        stream,
+        row_count,
+        static_cast<std::uint64_t>(batch_) * static_cast<std::uint64_t>(query_length_) * sizeof(int));
+    const bool launched = launchFp16SparseAttnTarget(stream,
+                                                     q_,
+                                                     k_,
+                                                     lse_,
+                                                     topk_indices_,
+                                                     target_,
+                                                     row_count,
+                                                     batch_,
+                                                     query_length_,
+                                                     key_length_,
+                                                     query_heads_,
+                                                     head_dim_,
+                                                     selection_width_,
+                                                     softmax_scale_,
+                                                     topk_indices_global_);
+    if (!launched) {
+        FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
+                     "SparseAttnTarget kernel rejected a shape its applicability check accepted");
+    }
+}
+
+}  // namespace dsa
+}  // namespace ftrain

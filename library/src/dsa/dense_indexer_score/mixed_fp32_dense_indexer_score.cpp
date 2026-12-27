@@ -1,8 +1,12 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
 
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
@@ -29,9 +33,12 @@ void castMixedFp32DenseIndexerScore(const void* source, void* destination, FTrai
         FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR, "unsupported mixed-storage conversion");
     }
 }
+}  // namespace dsa
+}  // namespace ftrain
 
+namespace ftrain {
+namespace dsa {
 namespace {
-
 static inline std::size_t dsa_shared_memory_limit() { return ftrain::currentDevice().shared_memory; }
 
 static inline bool dsa_shared_memory_fits(size_t bytes) { return bytes <= dsa_shared_memory_limit(); }
@@ -86,6 +93,7 @@ bool mixedFp32DenseIndexerScoreLaunchFits(int heads, int width, int keys) {
 bool mixedFp32DenseIndexerScoreDenseMmacSupported() { return dense_mmac_supported(); }
 
 namespace {
+
 // The MMAC score tile covers head dimensions that are multiples of 16 up to
 // the largest Q/K width the fused sparse-attention kernels stage.
 constexpr std::uint64_t kMaxHeadDim       = 576;
@@ -94,10 +102,9 @@ constexpr std::uint64_t kHeadDimAlignment = 16;
 }  // namespace
 
 bool MixedFp32DenseIndexerScore::isApplicable(const DenseIndexerScoreProblem& problem) {
-    // The kernel adds the waves' partial scores to a row by atomics, in whatever order they arrive: not an
-    // option under FTRAIN_FORCE_DETERMINISTIC.
+    // A kernel that adds by atomics, in whatever order the warps finish, is not an option under
+    // FTRAIN_FORCE_DETERMINISTIC.
     if (problem.getRestrictions().force_deterministic) { return false; }
-
     if (problem.getBatch() == 0 || problem.getQueryHeads() == 0) { return false; }
 
     if (!problem.hasInt32Indexing()) { return false; }
@@ -107,6 +114,7 @@ bool MixedFp32DenseIndexerScore::isApplicable(const DenseIndexerScoreProblem& pr
         return false;
     }
 
+    if (computeType(problem) != FTRAIN_DATA_TYPE_FP32) { return false; }
     if ((problem.getQueryDataType() != FTRAIN_DATA_TYPE_FP32 && problem.getQueryDataType() != FTRAIN_DATA_TYPE_FP16 &&
          problem.getQueryDataType() != FTRAIN_DATA_TYPE_BF16) ||
         (problem.getKeyDataType() != FTRAIN_DATA_TYPE_FP32 && problem.getKeyDataType() != FTRAIN_DATA_TYPE_FP16 &&
@@ -140,6 +148,7 @@ bool MixedFp32DenseIndexerScore::isApplicable(const DenseIndexerScoreProblem& pr
                                               static_cast<int>(problem.getKeyLength()))) {
         return false;
     }
+
     // The q and k that stay FP32 go to the kernel's vector reads as they are.
     const std::uintptr_t vectors =
         (problem.getQueryDataType() == FTRAIN_DATA_TYPE_FP32
@@ -148,6 +157,7 @@ bool MixedFp32DenseIndexerScore::isApplicable(const DenseIndexerScoreProblem& pr
         (problem.getKeyDataType() == FTRAIN_DATA_TYPE_FP32 ? reinterpret_cast<std::uintptr_t>(problem.getKeyMemory())
                                                            : 0);
     if (vectors % kDenseScoreVectorBytes != 0) { return false; }
+
     return true;
 }
 
@@ -170,16 +180,15 @@ MixedFp32DenseIndexerScore::MixedFp32DenseIndexerScore(const DenseIndexerScorePr
     // Conversion buffers follow this implementation's FP32 kernel scratch.
     workspace_bytes_ = 0;
     q_type_          = problem.getQueryDataType();
-    q_elements_ = static_cast<std::uint64_t>(problem.getBatch()) * problem.getQueryLength() * problem.getQueryHeads() *
-                  problem.getHeadDim();
+    q_elements_      = problem.getBatch() * problem.getQueryLength() * problem.getQueryHeads() * problem.getHeadDim();
     q_conversion_offset_ = workspace_bytes_;
     if (q_type_ != FTRAIN_DATA_TYPE_FP32) { workspace_bytes_ += q_elements_ * sizeof(float); }
-    k_type_     = problem.getKeyDataType();
-    k_elements_ = static_cast<std::uint64_t>(problem.getBatch()) * problem.getKeyLength() * problem.getHeadDim();
+    k_type_              = problem.getKeyDataType();
+    k_elements_          = problem.getBatch() * problem.getKeyLength() * problem.getHeadDim();
     k_conversion_offset_ = workspace_bytes_;
     if (k_type_ != FTRAIN_DATA_TYPE_FP32) { workspace_bytes_ += k_elements_ * sizeof(float); }
-    w_type_     = problem.getWeightsDataType();
-    w_elements_ = static_cast<std::uint64_t>(problem.getBatch()) * problem.getQueryLength() * problem.getQueryHeads();
+    w_type_              = problem.getWeightsDataType();
+    w_elements_          = problem.getBatch() * problem.getQueryLength() * problem.getQueryHeads();
     w_conversion_offset_ = workspace_bytes_;
     if (w_type_ != FTRAIN_DATA_TYPE_FP32) { workspace_bytes_ += w_elements_ * sizeof(float); }
     // The kernel reads the converted tensors in 16-byte vectors, and the caller's workspace is aligned only

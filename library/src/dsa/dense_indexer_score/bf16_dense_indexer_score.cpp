@@ -1,8 +1,12 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
 
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
@@ -14,7 +18,6 @@
 namespace ftrain {
 namespace dsa {
 namespace {
-
 static inline std::size_t dsa_shared_memory_limit() { return ftrain::currentDevice().shared_memory; }
 
 static inline bool dsa_shared_memory_fits(size_t bytes) { return bytes <= dsa_shared_memory_limit(); }
@@ -146,7 +149,6 @@ bool Bf16DenseIndexerScoreBase<Implementation>::isApplicable(const DenseIndexerS
         problem.getRestrictions().force_deterministic) {
         return false;
     }
-
     // These kernels stage/cast vectors; element alignment alone is insufficient.
     if (((reinterpret_cast<std::uintptr_t>(problem.getQueryMemory()) |
           reinterpret_cast<std::uintptr_t>(problem.getKeyMemory())) &
@@ -181,6 +183,8 @@ bool Bf16DenseIndexerScoreBase<Implementation>::isApplicable(const DenseIndexerS
     if (problem.getBatch() == 0 || problem.getQueryHeads() == 0) { return false; }
 
     if (!problem.hasInt32Indexing()) { return false; }
+
+    if (computeType(problem) != FTRAIN_DATA_TYPE_BF16) { return false; }
     if (problem.getQueryDataType() != FTRAIN_DATA_TYPE_BF16 || problem.getKeyDataType() != FTRAIN_DATA_TYPE_BF16 ||
         problem.getWeightsDataType() != FTRAIN_DATA_TYPE_BF16) {
         return false;
@@ -213,6 +217,7 @@ bool Bf16DenseIndexerScoreBase<Implementation>::isApplicable(const DenseIndexerS
                                                          static_cast<int>(problem.getKeyLength()))) {
         return false;
     }
+
     // The batch is the grid's second dimension, which stops at 65535.
     if ((Implementation::kMultiQuery || Implementation::kTransposed) && problem.getBatch() > 65535) { return false; }
 
@@ -268,6 +273,5 @@ template class Bf16DenseIndexerScoreBase<Bf16DenseIndexerScoreTransposed>;
 template class Bf16DenseIndexerScoreBase<Bf16DenseIndexerScore>;
 template class Bf16DenseIndexerScoreBase<Bf16DenseIndexerScoreLargeD>;
 template class Bf16DenseIndexerScoreBase<Bf16DenseIndexerScoreHoisted>;
-
 }  // namespace dsa
 }  // namespace ftrain

@@ -45,4 +45,11 @@
  */
 #define FTRAIN_LOW_MEMORY_WORKSPACE "FTRAIN_LOW_MEMORY_WORKSPACE"
 
+/**
+ * @brief KDA: switch enabling the G2 kernels' tuning knobs (KDA_G2_*, G2_*_STOP, inherited from
+ * the hip_kda research tree). Unset, every knob takes its default whatever the environment holds.
+ * Read once, at first use.
+ */
+#define FTRAIN_KDA_DEV "FTRAIN_KDA_DEV"
+
 #endif

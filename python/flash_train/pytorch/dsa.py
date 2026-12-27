@@ -293,7 +293,12 @@ def sparse_attn_score_recompute_wrapper(
 
     if sm_scale is None:
         sm_scale = softmax_scale
-    q, k, lse, topk_idxs, topk_length = _contiguous_inputs(q, k, lse, topk_idxs, topk_length)
+    if topk_length is not None:
+        if topk_length.shape != topk_idxs.shape[:-1]:
+            raise ValueError("topk_length must match the top-k row dimensions")
+        positions = torch.arange(topk_idxs.shape[-1], device=topk_idxs.device)
+        topk_idxs = topk_idxs.masked_fill(positions >= topk_length.to(device=topk_idxs.device).unsqueeze(-1), -1)
+    q, k, lse, topk_idxs = _contiguous_inputs(q, k, lse, topk_idxs)
     target = _sparse_attn_target(
         q=q,
         k=k,
@@ -301,7 +306,6 @@ def sparse_attn_score_recompute_wrapper(
         topk_idxs=topk_idxs,
         softmax_scale=sm_scale,
         topk_indices_global=topk_indices_global,
-        topk_length=topk_length,
     )
     return {"target": target}
 

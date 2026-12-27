@@ -751,16 +751,11 @@ at::Tensor sparseIndexerPredict(const at::Tensor& q, const at::Tensor& k, const 
 }
 
 at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::Tensor& lse,
-                            const at::Tensor& topk_idxs, double softmax_scale, bool topk_indices_global,
-                            const std::optional<at::Tensor>& topk_length) {
+                            const at::Tensor& topk_idxs, double softmax_scale, bool topk_indices_global) {
     FTRAIN_TORCH_REQUIRE(q.is_cuda(), "sparse_attn_target: q must be a tensor on a cuda device");
     FTRAIN_TORCH_REQUIRE(k.is_cuda(), "sparse_attn_target: k must be a tensor on a cuda device");
     FTRAIN_TORCH_REQUIRE(lse.is_cuda(), "sparse_attn_target: lse must be a tensor on a cuda device");
     FTRAIN_TORCH_REQUIRE(topk_idxs.is_cuda(), "sparse_attn_target: topk_idxs must be a tensor on a cuda device");
-    if (topk_length) {
-        FTRAIN_TORCH_REQUIRE(topk_length->is_cuda(),
-                             "sparse_attn_target: topk_length must be a tensor on a cuda device");
-    }
 
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -768,16 +763,13 @@ at::Tensor sparseAttnTarget(const at::Tensor& q, const at::Tensor& k, const at::
 
     at::Tensor target = emptyOnCurrentDevice({q.size(0), q.size(1), topk_idxs.size(2)}, at::kFloat);
 
-    const std::optional<FTrainTensor> lengths =
-        topk_length ? std::optional(asFTrainTensor(*topk_length)) : std::nullopt;
     const FTrainDSASparseAttnTargetArgs args{asFTrainTensor(q),
                                              asFTrainTensor(k),
                                              asFTrainTensor(lse),
                                              asFTrainTensor(topk_idxs),
                                              asFTrainTensor(target),
                                              static_cast<float>(softmax_scale),
-                                             topk_indices_global,
-                                             lengths ? &*lengths : nullptr};
+                                             topk_indices_global};
 
     SparseAttnTargetPlan plan(args);
 
@@ -1465,11 +1457,10 @@ void bindDSA(py::module_& module) {
             "the indices are row ids of the flattened batch, not ids within the batch entry.");
     dsa.def("sparse_attn_target", &sparseAttnTarget, py::arg("q"), py::arg("k"), py::arg("lse"),
             py::arg("topk_idxs"), py::arg("softmax_scale") = 1.0, py::arg("topk_indices_global") = false,
-            py::arg("topk_length") = py::none(),
             "The attention's distribution over the selected keys, recomputed from the forward's lse.\n\n"
             "q is [B,Sq,Hq,D] and k is [B,Sk,D], both FP32, FP16 or BF16; lse is the FP32 [B,Sq,Hq] log-sum-exp of "
-            "the forward attention and topk_idxs the int32 [B,Sq,K] selection; and topk_length the int32 [B,Sq] count "
-            "of entries each row consumes, every entry of the row when omitted. softmax_scale, 1.0 by default, is the "
+            "the forward attention and topk_idxs the int32 [B,Sq,K] selection, -1 for an unused slot. softmax_scale, "
+            "1.0 by default, is the "
             "forward's. Returns the FP32 target [B,Sq,K]: for each query the sum over heads of exp(softmax_scale * "
             "dot(q, k) - lse) over each selected entry, normalized over the query's selected entries. "
             "topk_indices_global, False by default, is True when the indices are row ids of the flattened batch.");

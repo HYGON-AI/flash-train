@@ -36,6 +36,12 @@ DECAY_LOWER_BOUND = -5.0
 SAVE_H_MAX_HEADS = 64
 
 
+def _align16(x):
+    if x is not None and x.numel() > 0 and (x.data_ptr() & 15):
+        return x.clone(memory_format=torch.contiguous_format)
+    return x
+
+
 def _thd(x, name):
     if x.dim() == 4:
         if x.shape[0] != 1:
@@ -117,6 +123,9 @@ class _KdaFunction(torch.autograd.Function):
         # its backward recomputes the recurrence.
         square128 = q.shape[-1] == 128 and v.shape[-1] == 128
         save_h, keep = save_h and square128, keep and square128
+        q, k, v, g = _align16(q), _align16(k), _align16(v), _align16(g)
+        beta, a_log, dt_bias = _align16(beta), _align16(a_log), _align16(dt_bias)
+        cu_seqlens, initial_state = _align16(cu_seqlens), _align16(initial_state)
         o, q_rstd, k_rstd, aqk, akk, qn, kn, h, state, final_state, _ws = _kda_forward(
             q,
             k,
@@ -168,9 +177,10 @@ class _KdaFunction(torch.autograd.Function):
         want_dh0 = ctx.needs_input_grad[13]
         if d_o is None:
             d_o = torch.zeros_like(v)
-        dht = d_ht.float().contiguous() if d_ht is not None else None
+        d_o = _align16(d_o.contiguous())
+        dht = _align16(d_ht.float().contiguous()) if d_ht is not None else None
         dq, dk, dv, dg, dbeta, da_log, ddt_bias, dh0, *_cp = _kda_backward(
-            d_o.contiguous(),
+            d_o,
             q,
             k,
             v,
@@ -237,13 +247,13 @@ def kimi_delta_attention(
     """KDA forward (differentiable) on the current stream; returns o [T, H, V] (bf16), or
     (o, final_state) with ``output_final_state``.
 
-    ``initial_state``: fp32 [N, H, 128, 128] (key-major, FLA's [N, H, K, V]; N = 1 without
+    ``initial_state``: fp32 [N, H, K, V] (key-major, FLA's [N, H, K, V]; N = 1 without
     cu_seqlens), each sequence's start state instead of zero. ``final_state`` (same layout) is
     each sequence's state after its last token. Both are differentiable: the backward takes the
     final state's gradient (dht) and returns the initial state's (dh0).
 
-    q, k, v: bf16 [T, H, 128]; beta: post-activation [T, H] (computed in fp32);
-    g: bf16 raw gate with ``A_log`` (fp32-able [H]) / ``dt_bias`` ([H, 128] or [H*128]),
+    q, k: bf16 [T, H, K]; v: bf16 [T, H, V]; beta: post-activation [T, H] (computed in fp32);
+    g: bf16 raw gate with ``A_log`` (fp32-able [H]) / ``dt_bias`` ([H, K] or [H*K]),
     else the per-token log decay (fp32). ``cu_seqlens``: int32 [N + 1] on the device.
     ``check_decay`` (precomputed-g contract only) verifies g >= -5, the range the chunk
     algorithm requires (one device reduction and a host read per call).
@@ -252,8 +262,8 @@ def kimi_delta_attention(
     (512 B per token and head) at <= 64 heads, hand the full state over inside a reentrant
     activation-checkpoint recompute; True: always save h, the backward runs no recurrence;
     False: the minimal set (FLA's default memory), the backward recomputes the recurrence.
-    Raises RuntimeError (FTRAIN_STATUS_UNSUPPORTED) for configurations no flash-train
-    implementation supports: the G2 kernels run on gfx936 / gfx938 with K = V = 128.
+    G2 fast kernels run on gfx936 / gfx938 with K = V = 128; other head dimensions or dtypes fall
+    back to the generic implementation.
     """
     q, k, v, g = (_thd(t, n) for t, n in ((q, "q"), (k, "k"), (v, "v"), (g, "g")))
     beta_in = _thd(beta.unsqueeze(-1), "beta").squeeze(-1) if beta.dim() == 3 else beta.contiguous()
@@ -464,6 +474,13 @@ class _KdaCpFunction(torch.autograd.Function):
         H, K, V = q.shape[1], q.shape[2], v.shape[2]
         if K != V:
             raise NotImplementedError("chunk_kda: cp_context needs K == V")
+        # The saved h and state hold [K, V] = [128, 128] states: a call of another shape saves neither, and
+        # its backward recomputes the recurrence.
+        square128 = K == 128 and V == 128
+        save_h, keep = save_h and square128, keep and square128
+        q, k, v, g = _align16(q), _align16(k), _align16(v), _align16(g)
+        beta, a_log, dt_bias = _align16(beta), _align16(a_log), _align16(dt_bias)
+        cu_seqlens = _align16(cu_seqlens)
         args = (q, k, v, g, beta, a_log, dt_bias, cu_seqlens)
         base = dict(scale=scale, lower_bound=lower_bound, gate_in_kernel=gate, l2norm_qk=l2norm)
         # Phase 1: the preprocessing (which phases 2 and 3 reuse) plus a state-only recurrence --
@@ -567,8 +584,9 @@ class _KdaCpFunction(torch.autograd.Function):
         ) = ctx.saved_tensors
         if d_o is None:
             d_o = torch.zeros_like(v)
+        d_o = _align16(d_o.contiguous())
         args = (
-            d_o.contiguous(),
+            d_o,
             q,
             k,
             v,

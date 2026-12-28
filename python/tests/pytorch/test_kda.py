@@ -826,3 +826,175 @@ def test_chunk_kda_cp_context_arguments():
     )()
     o, ht = kda_layer.chunk_kda(*args, cp_context=context, use_qk_l2norm_in_kernel=False)
     assert o.shape == (1, 64, 2, 128) and ht is None
+
+
+def test_kda_unaligned_slices_stay_on_fast_path(monkeypatch):
+    # Contiguous slices with non-16B-aligned base pointers (such as headwise CP2 A_log[2:4],
+    # 8B offset) must be cloned to 16B alignment rather than silently falling back from G2 to Generic.
+    t, h = 128, 2
+    q, k, v, g, beta, a_log, dt_bias = _kda_inputs(t, h, gate=True, seed=63)
+    cu_aligned = torch.tensor([0, 64, 128], dtype=torch.int32, device=DEVICE)
+    d_o = _rand(v.shape, BF16, 64)
+
+    # Build contiguous views whose data_ptr() % 16 != 0 (same values as the aligned tensors).
+    a_log_buf = torch.cat([torch.zeros(2, device=DEVICE, dtype=F32), a_log])
+    a_log_unaligned = a_log_buf[2:4]
+    assert a_log_unaligned.is_contiguous() and (a_log_unaligned.data_ptr() & 15) == 8
+
+    beta_buf = torch.cat([torch.zeros((1, h), device=DEVICE, dtype=F32), beta], dim=0)
+    beta_unaligned = beta_buf[1:]
+    assert beta_unaligned.is_contiguous() and (beta_unaligned.data_ptr() & 15) == 8
+
+    cu_buf = torch.cat([torch.tensor([99], dtype=torch.int32, device=DEVICE), cu_aligned])
+    cu_unaligned = cu_buf[1:]
+    assert cu_unaligned.is_contiguous() and (cu_unaligned.data_ptr() & 15) == 4
+
+    workspaces = []
+    real_fwd = kda_layer._kda_forward
+
+    def spy_fwd(*args, **kwargs):
+        out = real_fwd(*args, **kwargs)
+        workspaces.append(out[10])
+        return out
+
+    monkeypatch.setattr(kda_layer, "_kda_forward", spy_fwd)
+
+    leaves_a = tuple(x.detach().requires_grad_(True) for x in (q, k, v, g, beta, a_log, dt_bias))
+    o_a = kda_layer.kimi_delta_attention(
+        *leaves_a[:5], A_log=leaves_a[5], dt_bias=leaves_a[6], cu_seqlens=cu_aligned, lower_bound=-5.0
+    )
+    o_a.backward(d_o)
+
+    leaves_u = (
+        q.detach().requires_grad_(True),
+        k.detach().requires_grad_(True),
+        v.detach().requires_grad_(True),
+        g.detach().requires_grad_(True),
+        beta_unaligned.detach().requires_grad_(True),
+        a_log_unaligned.detach().requires_grad_(True),
+        dt_bias.detach().requires_grad_(True),
+    )
+    o_u = kda_layer.kimi_delta_attention(
+        *leaves_u[:5], A_log=leaves_u[5], dt_bias=leaves_u[6], cu_seqlens=cu_unaligned, lower_bound=-5.0
+    )
+    o_u.backward(d_o)
+
+    assert torch.equal(o_a, o_u)
+    for la, lu in zip(leaves_a, leaves_u):
+        assert torch.equal(la.grad, lu.grad)
+    # G2 allocates a non-empty workspace whereas Generic allocates none (None): both must select the same path.
+    assert len(workspaces) == 2
+    assert (workspaces[0] is not None) == (workspaces[1] is not None)
+    if workspaces[0] is not None:
+        assert workspaces[0].numel() == workspaces[1].numel()
+
+
+@pytest.mark.parametrize(("k_dim", "v_dim"), [(32, 32), (64, 64), (32, 64)], ids=["32x32", "64x64", "32x64"])
+def test_chunk_kda_small_head_dims(k_dim, v_dim):
+    # Small head dimensions (such as Megatron-LM head_dim=32 tests) run end-to-end via chunk_kda
+    # including gate_in_kernel, l2norm, packed empty sequences, and state_v_first.
+    t, h = 96, 2
+    q, k, v, g, beta, a_log, dt_bias = _kda_inputs(t, h, k=k_dim, v=v_dim, gate=True, seed=65 + k_dim + v_dim)
+    cu = torch.tensor([0, 0, 32, 32, 96], dtype=torch.int32, device=DEVICE)
+    h0 = _rand((4, h, k_dim, v_dim), F32, 70) * 0.1
+
+    leaves = tuple(x.detach().requires_grad_(True) for x in (q, k, v, g, beta, a_log, dt_bias, h0))
+    o, ht = kda_layer.chunk_kda(
+        leaves[0].unsqueeze(0),
+        leaves[1].unsqueeze(0),
+        leaves[2].unsqueeze(0),
+        leaves[3].unsqueeze(0),
+        leaves[4].unsqueeze(0),
+        initial_state=leaves[7].transpose(-1, -2),
+        output_final_state=True,
+        state_v_first=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+        cu_seqlens=cu,
+        A_log=leaves[5],
+        dt_bias=leaves[6].reshape(-1),
+    )
+    assert o.shape == (1, t, h, v_dim) and o.dtype == BF16
+    assert ht.shape == (4, h, v_dim, k_dim) and ht.dtype == F32
+    d_o = _rand(o.shape, BF16, 71)
+    d_ht = _rand(ht.shape, F32, 72) * 0.1
+    torch.autograd.backward((o, ht), (d_o, d_ht))
+    assert all(leaf.grad is not None and leaf.grad.shape == leaf.shape for leaf in leaves)
+
+    ref_leaves = tuple(
+        x.detach().to(torch.float64).requires_grad_(True) for x in (q, k, v, g, beta, a_log, dt_bias, h0)
+    )
+    ref_o, ref_ht = kda_layer.kda_reference(
+        *ref_leaves[:5],
+        cu_seqlens=cu,
+        A_log=ref_leaves[5],
+        dt_bias=ref_leaves[6],
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+        dtype=torch.float64,
+        initial_state=ref_leaves[7],
+        output_final_state=True,
+    )
+    torch.autograd.backward((ref_o, ref_ht), (d_o[0].to(torch.float64), d_ht.transpose(-1, -2).to(torch.float64)))
+    assert torch.allclose(o[0].float(), ref_o.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(ht.transpose(-1, -2), ref_ht.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(leaves[7].grad, ref_leaves[7].grad.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("policy", [None, True], ids=["auto", "disable_recompute=True"])
+def test_cp_saved_set_skipped_off_square128(monkeypatch, policy):
+    # _KdaCpFunction must disable save_h / keep_state for K, V != 128 just like _KdaFunction,
+    # otherwise the C++ SDK rejects h / state on small head_dim CP calls.
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", lambda out, inp, group=None: out.copy_(inp.unsqueeze(0)))
+
+    seen = []
+    real_fwd = kda_layer._kda_forward
+
+    def spy_fwd(*args, **kwargs):
+        if kwargs.get("cp_phase") == 3:
+            seen.append((kwargs.get("keep_state", False), kwargs.get("save_h", False)))
+        return real_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(kda_layer, "_kda_forward", spy_fwd)
+
+    q, k, v, g, beta, a_log, dt_bias = _kda_inputs(64, 2, k=32, v=32, gate=True, seed=75)
+    leaves = tuple(x.detach().requires_grad_(True) for x in (q, k, v, g, beta, a_log, dt_bias))
+    cp = type(
+        "Cp",
+        (),
+        {
+            "group": object(),
+            "cu_seqlens": torch.tensor([0, 64], dtype=torch.int32, device=DEVICE),
+            "cu_seqlens_cpu": None,
+            "layout": "contiguous",
+            "is_first_rank": True,
+            "is_last_rank": True,
+            "pre_num_ranks": 0,
+            "post_num_ranks": 0,
+        },
+    )()
+    o, ht = kda_layer.chunk_kda(
+        leaves[0].unsqueeze(0),
+        leaves[1].unsqueeze(0),
+        leaves[2].unsqueeze(0),
+        leaves[3].unsqueeze(0),
+        leaves[4].unsqueeze(0),
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+        disable_recompute=policy,
+        cp_context=cp,
+        A_log=leaves[5],
+        dt_bias=leaves[6].reshape(-1),
+    )
+    assert o.shape == (1, 64, 2, 32) and ht is None
+    o.float().sum().backward()
+    assert all(leaf.grad is not None and leaf.grad.shape == leaf.shape for leaf in leaves)
+    assert seen == [(False, False)]

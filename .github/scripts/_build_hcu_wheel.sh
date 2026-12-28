@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-# Build entry point for local development, CI tests and nightly publication.
+# Build entry point for local development, CI tests and nightly publication: the C SDK into build/, the torch
+# binding's wheel out of python/ with build-python/ as its build directory.
 set -eo pipefail
 usage() {
   cat <<'HELP'
 Usage: bash .github/scripts/_build_hcu_wheel.sh [--out-dir DIR] [--build-tests] [--check-only] [--help]
+Builds library/ (the C SDK) into build/ and the wheel of python/ (the torch binding) into DIR.
+With --build-tests the SDK's tests are built too, into build/bin/flash_train_test_*.
 Requires Python >=3.10, importable HCU Torch, DTK and an executable aicc.
-Environment: PYTHON (default python), DTK_ROOT (default /opt/dtk),
-             FTRAIN_AICC (optional aicc executable path for validation).
+Environment: PYTHON (default python), DTK_ROOT (default /opt/dtk), MAX_JOBS (build parallelism),
+             FTRAIN_AICC (optional aicc executable path), FTRAIN_HCU_ARCHS (optional ';'-separated HCU
+             architectures of the SDK's sources, gfx938 by default), FTRAIN_HIP_COMPILER (optional HIP
+             compiler for the wheel's configure).
 The environment must already be installed. This script does not install DTK/Torch/AICC.
 HELP
 }
@@ -79,56 +84,55 @@ print(f"Torch: {torch.__version__}; HIP: {torch.version.hip}")
 print(f"AICC: {compiler}\n{result.stdout.strip()}")
 print("Environment checks passed (GPU availability is checked by tests, not packaging).")
 PY
-# Select the HIP compiler before the first CMake configure.
+# The HIP compiler of the wheel's configure: Torch's LoadHIP.cmake re-enables HIP with
+# ${HIP_CLANG_PATH}/dcc, and a CMAKE_HIP_COMPILER that differs from it makes CMake discard
+# the cache, so both get the same compiler unless one is given.
 if [[ -n "${FTRAIN_HIP_COMPILER:-}" ]]; then
   hip_compiler="$FTRAIN_HIP_COMPILER"
   if [ ! -x "$hip_compiler" ]; then
     echo "ERROR: DTK HIP compiler is missing or not executable: $hip_compiler" >&2
     exit 1
   fi
-  printf 'HIP compiler: %s\n' "$hip_compiler"
-  "$hip_compiler" --version
 fi
 if [ "$check_only" -eq 1 ]; then exit 0; fi
 # Interpret relative output paths from the repository root, not the caller's cwd.
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_dir"
-if [ ! -f pyproject.toml ]; then
-  echo "ERROR: Project configuration not found: ${repo_dir}/pyproject.toml" >&2
+if [ ! -f python/pyproject.toml ]; then
+  echo "ERROR: Project configuration not found: ${repo_dir}/python/pyproject.toml" >&2
   exit 1
 fi
-# Clear CMake state when switching Torch versions or test options.
-rm -rf -- build-wheel
+# Clear CMake state when switching Torch versions, test options or architectures.
+rm -rf -- build build-python
 mkdir -p "$out_dir"
 staging_dir=$(mktemp -d)
 trap 'rm -rf -- "$staging_dir"' EXIT
-pybind11_dir=$("$python_bin" -m pybind11 --cmakedir)
-torch_dir=$("$python_bin" -c 'import torch; from pathlib import Path; print(Path(torch.__file__).parent / "share/cmake/Torch")')
+aicc_exe="${FTRAIN_AICC:-$(command -v aicc || echo "$DTK_ROOT/bin/aicc")}"
 arch_args=()
-if [[ -n "${FTRAIN_HYGON_HIP_ARCHS:-}" ]]; then
-  arch_args+=(--config-settings="cmake.define.FTRAIN_HYGON_HIP_ARCHS=$FTRAIN_HYGON_HIP_ARCHS")
+if [[ -n "${FTRAIN_HCU_ARCHS:-}" ]]; then
+  arch_args+=("-DFTRAIN_HCU_ARCHS=$FTRAIN_HCU_ARCHS")
 fi
-# Torch's LoadHIP.cmake finds its dcc through HIP_CLANG_PATH, but aicc finds
-# clang++ through the same variable, so it is scoped to the configure here
-# (FTRAIN_HIP_CLANG_PATH comes from common.sh next to the dcc wrapper).
+# The SDK: aicc compiles its HIP sources as CMake's HIP compiler, with no Torch in the configure.
+printf 'SDK architectures: %s\n' "${FTRAIN_HCU_ARCHS:-gfx938}"
+cmake -S library -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_COMPILER="$aicc_exe" -DFTRAIN_BUILD_TESTS="$build_tests" "${arch_args[@]}"
+cmake --build build --parallel "${MAX_JOBS:-$(nproc)}"
+# The wheel: Torch's CMake finds its dcc through HIP_CLANG_PATH, but aicc finds clang++
+# through the same variable, so it is scoped to the configure here: the wrapper drops it.
 configure_env=()
-if [[ -n "${FTRAIN_HIP_CLANG_PATH:-}" ]]; then
-  configure_env+=("HIP_CLANG_PATH=$FTRAIN_HIP_CLANG_PATH")
-fi
 if [[ -z "${FTRAIN_HIP_COMPILER:-}" ]]; then
-  aicc_exe="${FTRAIN_AICC:-$(command -v aicc || echo "$DTK_ROOT/bin/aicc")}"
   printf '#!/bin/sh\nexec env -u HIP_CLANG_PATH "%s" "$@"\n' "$aicc_exe" > "$staging_dir/dcc"
   chmod +x "$staging_dir/dcc"
   ln -sf "$staging_dir/dcc" "$staging_dir/clang++"
   hip_compiler="$staging_dir/dcc"
   configure_env=("HIP_CLANG_PATH=$staging_dir")
-  printf 'HIP compiler: %s\n' "$hip_compiler"
+  printf 'Wheel HIP compiler: %s\n' "$hip_compiler"
   "$hip_compiler" --version
 fi
-env "${configure_env[@]}" "$python_bin" -m pip wheel . --no-deps --no-build-isolation --wheel-dir "$staging_dir" \
-  "${arch_args[@]}" \
+pybind11_dir=$("$python_bin" -m pybind11 --cmakedir)
+torch_dir=$("$python_bin" -c 'import torch; from pathlib import Path; print(Path(torch.__file__).parent / "share/cmake/Torch")')
+env "${configure_env[@]}" "$python_bin" -m pip wheel python/ --no-deps --no-build-isolation --wheel-dir "$staging_dir" \
   --config-settings="cmake.define.CMAKE_HIP_COMPILER=$hip_compiler" \
-  --config-settings="cmake.define.FTRAIN_BUILD_TESTS=$build_tests" \
   --config-settings="cmake.define.pybind11_DIR=$pybind11_dir" \
   --config-settings="cmake.define.Torch_DIR=$torch_dir" \
   --config-settings="cmake.define.amd_comgr_DIR=$DTK_ROOT/dcc/comgr/lib64/cmake/amd_comgr"
@@ -140,3 +144,6 @@ if [ "${#wheels[@]}" -ne 1 ]; then
 fi
 cp -- "${wheels[0]}" "$out_dir/"
 echo "Wheel output: ${out_dir}/$(basename "${wheels[0]}")"
+if [ "$build_tests" = ON ]; then
+  echo "C++ tests: $(ls build/bin/flash_train_test_* | wc -l) executables under build/bin"
+fi

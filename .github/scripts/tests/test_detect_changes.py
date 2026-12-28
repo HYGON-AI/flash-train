@@ -20,7 +20,7 @@ class DetectChangesTests(unittest.TestCase):
         self.assertFalse(
             DETECT.has_code_changes([
                 "README.md",
-                "docs/getting-started.md",
+                "library/docs/development.md",
                 "mkdocs.yml",
                 "LICENSE.txt",
                 ".github/ISSUE_TEMPLATE/bug.yml",

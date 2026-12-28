@@ -5,8 +5,7 @@ on:
     branches:
       - develop
     paths:
-      - benchmarks/results/**
-      - docs/**
+      - library/docs/**
       - mkdocs.yml
       - README.md
       - .github/workflows/docs-site.yml
@@ -36,16 +35,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install site dependencies
-        run: python3 -m pip install mkdocs-material jieba matplotlib
-
-      # report/curve render into docs/benchmarks so the pages and their
-      # charts become part of the mkdocs site; a new op extends the two
-      # lines with its own result glob.
-      - name: Render benchmark pages
-        run: |
-          cd benchmarks
-          python3 -m ftrain_bench report --in 'results/gemm-*.json' --out ../docs/benchmarks
-          python3 -m ftrain_bench curve --in 'results/gemm-*.json' --out ../docs/benchmarks
+        run: python3 -m pip install mkdocs-material jieba
 
       - name: Build site
         run: mkdocs build --site-dir site

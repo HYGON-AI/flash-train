@@ -12,19 +12,20 @@ export PIP_DEFAULT_TIMEOUT=600 PIP_RETRIES=10 PIP_RESUME_RETRIES=10
 export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VER}/+simple/"
 export PIP_TRUSTED_HOST
 PIP_TRUSTED_HOST=$("$PYTHON" -c 'import os,urllib.parse; print(urllib.parse.urlparse(os.environ["PYPI_URL"]).hostname)')
-# Give Torch's LoadHIP.cmake explicit targets on the CPU-only runner.
-# Match FTRAIN_HYGON_HIP_ARCHS in the project's CMakeLists.txt.
+# Give Torch's LoadHIP.cmake explicit targets on the CPU-only runner; the SDK builds its own sources for
+# FTRAIN_HCU_ARCHS (library/CMakeLists.txt).
 case "$DTK_VER" in
   2610)
     export AICC_MAJOR_VERSION=2.0.0
     export PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH:-gfx936;gfx938}"
+    export FTRAIN_HCU_ARCHS="${FTRAIN_HCU_ARCHS:-gfx936;gfx938}"
     ;;
   2704)
     # The installer selects the AICC version for DTK 27.04.
     export AICC_MAJOR_VERSION=''
-    # Include gfx946 alongside the existing targets for Torch and flash-train.
-    export FTRAIN_HYGON_HIP_ARCHS="${FTRAIN_HYGON_HIP_ARCHS:-${PYTORCH_ROCM_ARCH:-gfx936;gfx938;gfx946}}"
-    export PYTORCH_ROCM_ARCH="$FTRAIN_HYGON_HIP_ARCHS"
+    # gfx946 alongside the existing targets for Torch.
+    export PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH:-gfx936;gfx938;gfx946}"
+    export FTRAIN_HCU_ARCHS="${FTRAIN_HCU_ARCHS:-gfx936;gfx938}"
     ;;
   *) echo "Unsupported DTK: $DTK_VER" >&2; exit 1 ;;
 esac

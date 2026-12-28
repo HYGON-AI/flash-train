@@ -75,7 +75,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 
 ## 9. 编译
 
-SDK 的根是 `library/CMakeLists.txt`，构建目录放在项目根：`cmake -S library -B build && cmake --build build`。它默认找 DTK 的 aicc 作 HIP 编译器、aillvm 的 `clang++` 作 C++ 编译器（`CMAKE_HIP_COMPILER`、`CMAKE_CXX_COMPILER` 可另行指定）；`FTRAIN_HCU_ARCHS`（默认 `gfx938`）是 `gfx936/`、`gfx938/` 目录之外的源码的架构，这两个目录下的内核各编自己的架构。选项：`FTRAIN_BUILD_SHARED_LIBS`（默认 ON）、`FTRAIN_INSTALL`（顶层默认 ON）、`FTRAIN_BUILD_TESTS`（默认 OFF）。
+SDK 的根是 `library/CMakeLists.txt`，构建目录放在项目根：`cmake -S library -B build && cmake --build build`。它默认找 DTK 的 aicc 作 HIP 编译器、aillvm 的 `clang++` 作 C++ 编译器（`CMAKE_HIP_COMPILER`、`CMAKE_CXX_COMPILER` 可另行指定）；`FTRAIN_HCU_ARCHS`（默认 `gfx936;gfx938;gfx946`，DTK 26.10 没有 gfx946 的设备库，在其上要指定 `gfx936;gfx938`）是 `gfx936/`、`gfx938/` 目录之外的源码的架构，这两个目录下的内核各编自己的架构。选项：`FTRAIN_BUILD_SHARED_LIBS`（默认 ON）、`FTRAIN_INSTALL`（顶层默认 ON）、`FTRAIN_BUILD_TESTS`（默认 OFF）。
 
 顶层构建时构建目录本身就是一个 CMake 包：接入方 `find_package(flash_train CONFIG)`，以构建目录（`build/`）或 `cmake --install` 的前缀作 `CMAKE_PREFIX_PATH`，链接 `flash_train::flash_train`。对外头文件只有 `library/include/flash_train/` 下的 `.h`；`library/src/include/` 是 SDK 内部的，不安装，接入方不得引用。
 

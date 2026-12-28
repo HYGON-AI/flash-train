@@ -13,7 +13,7 @@ Flash Train（`flash-train`）是 HCU 上的训练算子库：`library/` 是 C S
 | mHC（Sinkhorn、流聚合、残差更新与投影归一化，前向+反向） | DeepSeek V4-Flash | 可用 | ×8.96（mHC 训练组合，BF16 激活 / FP32 权重，4096 token × 4 路 × 4096 隐藏维） | gfx936 |
 | GDN / GDN2（门控 delta 规则，前向+反向） | — | 可用 | — | gfx938 |
 
-DSA 和 mHC 的数字来自同形状的前向、反向组合与 PyTorch 组合对比。源码默认按 gfx938 编译，`FTRAIN_HCU_ARCHS` 可指定其他架构；表中只列出已完成正确性验证与性能调优的卡型。
+DSA 和 mHC 的数字来自同形状的前向、反向组合与 PyTorch 组合对比。源码默认按 gfx936、gfx938、gfx946 编译，`--arch` 或 `FTRAIN_HCU_ARCHS` 可指定其他架构（DTK 26.10 没有 gfx946 的设备库，构建时要指定 `--arch gfx936,gfx938`）；表中只列出已完成正确性验证与性能调优的卡型。
 
 HIP 内核和汇编随本仓库构建进 `libflash_train.so`，不依赖独立 `.co` 文件、外部算子包或 Torch。
 
@@ -34,11 +34,11 @@ PYTHONPATH=python python -m benchmark.pytorch run --op kda          # 计时并�
 
 ```bash
 python3 -m pip install "scikit-build-core>=1.0" "cmake>=3.29" ninja pybind11
-PYTHON=python3 bash build_wheel.sh
+PYTHON=python3 bash build_wheel.sh                    # DTK 26.10：加 --arch gfx936,gfx938
 python3 -m pip install --no-deps --force-reinstall dist/flash_train-*.whl
 ```
 
-`build_wheel.sh` 先把 SDK 编到项目根的 `build/`，再从 `python/` 打 wheel 到 `dist/`；编译入口是 `.github/scripts/_build_hcu_wheel.sh`，`--check-only` 检查环境，`--out-dir DIR` 指定产物目录，`--build-tests` 同时编译 SDK 的测试。CI 矩阵为 DTK 26.10（Torch 2.11.0、2.13.0，跑 SDK 与 Python 测试）和 DTK 27.04（Torch 2.13.0，只构建），Python 3.12，定义在 `.github/workflows/ci.yml`：PR 和手动触发执行测试，develop 推送构建并发布 NIGHTLY。
+`build_wheel.sh` 先把 SDK 编到项目根的 `build/`，再从 `python/` 打 wheel 到 `dist/`；编译入口是 `.github/scripts/_build_hcu_wheel.sh`：`--arch LIST` 指定 SDK 的架构，`--out-dir DIR` 指定产物目录，`--build-tests` 同时编译 SDK 的测试，`--check-only` 只检查环境，`--help` 列出全部选项和环境变量。CI 矩阵为 DTK 26.10（Torch 2.11.0、2.13.0，跑 SDK 与 Python 测试）和 DTK 27.04（Torch 2.13.0，只构建），Python 3.12，定义在 `.github/workflows/ci.yml`：PR 和手动触发执行测试，develop 推送构建并发布 NIGHTLY。
 
 计算 Kimi Delta Attention 和 mHC 的 Sinkhorn：
 

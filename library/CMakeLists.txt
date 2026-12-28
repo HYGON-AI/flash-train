@@ -27,9 +27,10 @@ if(NOT CMAKE_CXX_COMPILER)
 endif()
 get_filename_component(FTRAIN_DTK_ROOT "${FTRAIN_DTK_BIN}" DIRECTORY)
 
-# The architecture the sources outside a gfx936/ or gfx938/ directory build for.
+# The architectures the sources outside a gfx936/ or gfx938/ directory build for. gfx946 needs a DTK with
+# its device library, which 26.10 lacks: FTRAIN_HCU_ARCHS names gfx936;gfx938 there.
 set(FTRAIN_HCU_ARCHS
-    "gfx938"
+    "gfx936;gfx938;gfx946"
     CACHE STRING "Hygon architectures the sources outside a gfx936/ or gfx938/ directory build for")
 set(CMAKE_HIP_ARCHITECTURES "${FTRAIN_HCU_ARCHS}")
 

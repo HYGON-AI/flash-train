@@ -35,7 +35,7 @@ ctest --test-dir build-python
 PYTHON=python3 bash build_wheel.sh --build-tests
 ```
 
-SDK 的默认 HIP 编译器是 DTK 的 aicc，`FTRAIN_HCU_ARCHS` 指定架构；其他安装位置的 SDK 用 `FTRAIN_ROOT`、`CMAKE_PREFIX_PATH` 或 `flash_train_DIR` 指给绑定层。基准工具在 `python/benchmark/pytorch`，测试与基准的约定见[开发指南](library/docs/development.md)第 10 节。
+SDK 的默认 HIP 编译器是 DTK 的 aicc；架构用 `FTRAIN_HCU_ARCHS` 指定，默认 `gfx936;gfx938;gfx946`（DTK 26.10 没有 gfx946 的设备库，要指定 `gfx936;gfx938`）。其他安装位置的 SDK 用 `FTRAIN_ROOT`、`CMAKE_PREFIX_PATH` 或 `flash_train_DIR` 指给绑定层。基准工具在 `python/benchmark/pytorch`，测试与基准的约定见[开发指南](library/docs/development.md)第 10 节。
 
 ### 分支与 PR 流程
 

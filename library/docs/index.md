@@ -11,11 +11,11 @@ Flash Train 是 HCU 上的训练算子库，分两层：
 
 ```bash
 python3 -m pip install "scikit-build-core>=1.0" "cmake>=3.29" ninja pybind11
-PYTHON=python3 bash build_wheel.sh
+PYTHON=python3 bash build_wheel.sh                    # DTK 26.10：加 --arch gfx936,gfx938
 python3 -m pip install --no-deps --force-reinstall dist/flash_train-*.whl
 ```
 
-`build_wheel.sh` 先把 SDK 编到项目根的 `build/`，再从 `python/` 打 wheel 到 `dist/`。`DTK_ROOT`、`FTRAIN_AICC` 指定工具链位置，`FTRAIN_HCU_ARCHS` 指定架构（分号分隔，默认 `gfx938`），`--check-only` 只检查环境。
+`build_wheel.sh` 先把 SDK 编到项目根的 `build/`，再从 `python/` 打 wheel 到 `dist/`。`DTK_ROOT`、`FTRAIN_AICC` 指定工具链位置；`--arch LIST`（或环境变量 `FTRAIN_HCU_ARCHS`）指定架构，默认 `gfx936;gfx938;gfx946`，DTK 26.10 没有 gfx946 的设备库，要指定 `--arch gfx936,gfx938`；`--check-only` 只检查环境，`--help` 列出全部选项和环境变量。
 
 ## 算子
 

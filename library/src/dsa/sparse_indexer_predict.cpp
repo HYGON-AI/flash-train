@@ -85,7 +85,7 @@ SparseIndexerPredictProblem::SparseIndexerPredictProblem(const FTrainDSASparseIn
                    q_);
     FTRAIN_REQUIRE(k_.num_dims == 3,
                    FTRAIN_STATUS_INVALID_ARGUMENT,
-                   "%s: k must be (B,Sk,1,D), got %s",
+                   "%s: k must be (B,Sk,D), got %s",
                    kDSASparseIndexerPredict,
                    k_);
     FTRAIN_REQUIRE(w_.num_dims == 3,

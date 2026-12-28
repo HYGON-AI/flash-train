@@ -738,7 +738,7 @@ FTRAIN_API FTrainStatus ftrainDSADenseAttnScoreThdPlanExecutePrim(FTrainDSADense
 typedef struct {
     /** (B,Sq,Hq,D). */
     FTrainTensor q;
-    /** (B,Sk,1,D). */
+    /** (B,Sk,D). */
     FTrainTensor k;
     /** (B,Sq,Hq). */
     FTrainTensor w;
@@ -855,7 +855,7 @@ FTRAIN_API FTrainStatus ftrainDSASparseIndexerPredictPlanExecutePrim(FTrainDSASp
 typedef struct {
     /** (B,Sq,Hq,D). */
     FTrainTensor q;
-    /** (B,Sk,1,D). */
+    /** (B,Sk,D). */
     FTrainTensor k;
     /** (B,Sq,Hq) in FP32. */
     FTrainTensor lse;

@@ -98,7 +98,7 @@ SparseAttnTargetProblem::SparseAttnTargetProblem(const FTrainDSASparseAttnTarget
                    kDSASparseAttnTarget,
                    q_);
     FTRAIN_REQUIRE(
-        k_.num_dims == 3, FTRAIN_STATUS_INVALID_ARGUMENT, "%s: k must be (B,Sk,1,D), got %s", kDSASparseAttnTarget, k_);
+        k_.num_dims == 3, FTRAIN_STATUS_INVALID_ARGUMENT, "%s: k must be (B,Sk,D), got %s", kDSASparseAttnTarget, k_);
     FTRAIN_REQUIRE(lse_.num_dims == 3,
                    FTRAIN_STATUS_INVALID_ARGUMENT,
                    "%s: lse must be (B,Sq,Hq), got %s",

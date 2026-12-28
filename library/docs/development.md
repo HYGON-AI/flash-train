@@ -2,7 +2,7 @@
 
 本文规定 `library/` 下 C SDK 的结构和各部分的契约，所有开发者和 Agent 共同遵守。IndexerFwd 是范例：Problem、注册、选优和 Plan 在 `library/src/dsa/indexer_fwd.cpp`，各实现的 `.hpp` 在 `library/src/include/flash_train/dsa/indexer_fwd/`，`.cpp` 和 `.hip` 在 `library/src/dsa/indexer_fwd/`。其他算子照此实现。
 
-代码风格、头文件声明和提交约定见仓库根的 [CONTRIBUTING.md](../../CONTRIBUTING.md)；本文只写注释规则。
+代码风格、头文件声明和提交约定见仓库根的 [CONTRIBUTING.md](https://github.com/HYGON-AI/flash-train/blob/develop/CONTRIBUTING.md)；本文只写注释规则。
 
 ## 1. 一个算子的组成
 

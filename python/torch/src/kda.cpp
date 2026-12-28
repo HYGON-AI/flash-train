@@ -17,8 +17,6 @@
 #include <flash_train/common.h>
 #include <flash_train/plan/kda.h>
 
-#include "flash_train/device.hpp"
-
 #include "flash_train_torch/flash_train_torch.hpp"
 
 using namespace ftrain_torch;
@@ -47,7 +45,7 @@ FTrainTensor asFTrainTensor(const at::Tensor& tensor, const char* name) {
     FTRAIN_TORCH_REQUIRE(
         isFloat(tensor) || tensor.scalar_type() == at::kInt, "kda: unsupported dtype %s", tensor.scalar_type());
     FTrainTensor result{};
-    result.memory    = tensor.data_ptr();
+    result.memory    = tensor.data_ptr() != nullptr ? tensor.data_ptr() : emptyTensorStandIn();
     result.num_dims  = static_cast<uint8_t>(tensor.dim());
     result.data_type = asFTrainDataType(tensor.scalar_type());
     for (int64_t index = 0; index < tensor.dim(); ++index) {

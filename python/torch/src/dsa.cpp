@@ -83,7 +83,7 @@ FTrainTensor asFTrainTensor(const at::Tensor& tensor) {
                          FTRAIN_TENSOR_MAX_DIMS,
                          tensor.sizes());
     FTrainTensor result{};
-    result.memory    = tensor.data_ptr();
+    result.memory    = tensor.data_ptr() != nullptr ? tensor.data_ptr() : emptyTensorStandIn();
     result.num_dims  = static_cast<uint8_t>(tensor.dim());
     result.data_type = asFTrainDataType(tensor.scalar_type());
     for (int64_t index = 0; index < tensor.dim(); ++index) {

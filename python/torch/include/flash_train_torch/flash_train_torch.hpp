@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -39,6 +40,31 @@ class DeviceGuard final {
     int previous_ = 0;
     int current_  = 0;
 };
+
+// The current device's gcnArchName up to its first ':', such as "gfx938": the name the SDK's support rules
+// go by.
+inline std::string currentDeviceArch() {
+    int device = 0;
+    hipDeviceProp_t properties{};
+    if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess) {
+        FTRAIN_TORCH_THROW("Cannot read the HIP device");
+    }
+    const std::string name = properties.gcnArchName;
+    return name.substr(0, name.find(':'));
+}
+
+// A torch tensor without elements has a null data pointer while the SDK requires every tensor's memory to be
+// non-null: such tensors get this never-read allocation instead.
+inline void* emptyTensorStandIn() {
+    static const hipDeviceptr_t memory = [] {
+        hipDeviceptr_t allocated = nullptr;
+        if (hipMalloc(&allocated, 256) != hipSuccess) {
+            FTRAIN_TORCH_THROW("Cannot allocate the stand-in memory of the empty tensors");
+        }
+        return allocated;
+    }();
+    return memory;
+}
 
 template<typename Handle, typename Args, auto Create, auto Destroy>
 class Plan final {

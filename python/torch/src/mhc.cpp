@@ -16,8 +16,6 @@
 #include <flash_train/common.h>
 #include <flash_train/plan/mhc.h>
 
-#include "flash_train/device.hpp"
-
 #include "flash_train_torch/flash_train_torch.hpp"
 
 using namespace ftrain_torch;
@@ -55,7 +53,7 @@ FTrainTensor asFTrainTensor(const at::Tensor& tensor) {
                          FTRAIN_TENSOR_MAX_DIMS,
                          tensor.sizes());
     FTrainTensor result{};
-    result.memory    = tensor.data_ptr();
+    result.memory    = tensor.data_ptr() != nullptr ? tensor.data_ptr() : emptyTensorStandIn();
     result.num_dims  = static_cast<uint8_t>(tensor.dim());
     result.data_type = asFTrainDataType(tensor.scalar_type());
     for (int64_t index = 0; index < tensor.dim(); ++index) {
@@ -73,9 +71,8 @@ bool isFloat(const at::Tensor& tensor) {
     return type == at::kFloat || type == at::kHalf || type == at::kBFloat16;
 }
 
-// Whether the current device, which the DeviceGuard set to the call's, is of the architecture named: the
-// SDK reads the device once, its name up to the first ':'.
-bool isArch(const at::Device& device, const char* arch) { return ftrain::currentDevice().arch == arch; }
+// Whether the current device, which the DeviceGuard set to the call's, is of the architecture named.
+bool isArch(const at::Device& device, const char* arch) { return currentDeviceArch() == arch; }
 
 at::Tensor hAggregateFwd(const at::Tensor& x, const at::Tensor& h_pre, const std::optional<at::Tensor>& out) {
     FTRAIN_TORCH_REQUIRE(x.is_cuda(), "h_aggregate_fwd: x must be a tensor on a cuda device");

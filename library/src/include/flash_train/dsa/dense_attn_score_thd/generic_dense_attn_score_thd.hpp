@@ -1,0 +1,56 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef FTRAIN_DSA_DENSE_ATTN_SCORE_THD_GENERIC_DENSE_ATTN_SCORE_THD_HPP_
+#define FTRAIN_DSA_DENSE_ATTN_SCORE_THD_GENERIC_DENSE_ATTN_SCORE_THD_HPP_
+
+#include <cstdint>
+
+#include "flash_train/dsa/dense_attn_score_thd.hpp"
+
+namespace ftrain {
+namespace dsa {
+
+// The THD dense attention score for any problem whose q and k it can read: a plain kernel with one wave
+// per score, then one block per row summing its scores, in 64-bit offsets. A Plan takes it first,
+// before the finds add theirs.
+class GenericDenseAttnScoreThd final : public Primitive {
+  public:
+    static const char* name() { return "GenericDenseAttnScoreThd"; }
+
+    // Whether q and k are each in FP32, FP16 or BF16.
+    static bool isApplicable(const DenseAttnScoreThdProblem& problem);
+
+    explicit GenericDenseAttnScoreThd(const DenseAttnScoreThdProblem& problem);
+
+    uint64_t getRequiredWorkspaceBytes() const override { return 0; }
+
+    void execute(void*, uint64_t, hipStream_t stream) const override;
+
+    const char* getName() const noexcept override { return name(); }
+
+  private:
+    const void* q_;
+    const void* k_;
+    const int* cu_seqlens_q_;
+    const int* cu_seqlens_kv_;
+    const int* q_causal_offsets_;
+    const float* lse_;
+    float* out_;
+    float* denom_;
+    uint64_t total_k_;
+    uint64_t score_stride_;
+    uint64_t sequences_;
+    uint64_t heads_;
+    uint64_t head_dim_;
+    uint64_t ratio_;
+    float scale_;
+    FTrainDataType query_type_;
+    FTrainDataType key_type_;
+    uint64_t rows_;
+};
+
+}  // namespace dsa
+}  // namespace ftrain
+
+#endif

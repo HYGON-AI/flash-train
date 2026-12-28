@@ -1,0 +1,193 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
+
+#include "flash_train/device.hpp"
+#include "flash_train/error.hpp"
+#include "flash_train/dsa/mmac_device.hpp"
+#include "flash_train/dsa/indexer_bwd_sparse/fp32_indexer_bwd_sparse.hpp"
+
+// Device capability and shape applicability belong to host-side configuration.
+namespace ftrain {
+namespace dsa {
+namespace {
+static inline std::size_t dsa_shared_memory_limit() { return ftrain::currentDevice().shared_memory; }
+
+static inline bool dsa_shared_memory_fits(size_t bytes) { return bytes <= dsa_shared_memory_limit(); }
+
+static inline bool dense_mmac_supported() { return supportsArchitecture(ftrain::currentDevice().arch); }
+}  // namespace
+
+bool fp32IndexerBwdSparseLaunchFits(int heads, int width, int columns, int queries) {
+    if (columns <= 0 || columns > 2048) return false;
+    (void)heads;
+    (void)queries;
+    const std::size_t bytes = (16ULL * (width + 10) + 5 * 1024) * 4 + static_cast<std::size_t>(columns) * 8 + 256 * 4;
+    return dsa_shared_memory_fits(bytes);
+}
+
+bool fp32IndexerBwdSparseDenseMmacSupported() { return dense_mmac_supported(); }
+
+namespace {
+
+// Resolve fixed launch symbols only while configuring the selected primitive.
+Fp32IndexerBwdSparseLaunch bindFp32IndexerBwdSparse(int width) {
+    switch (width) {
+        case 16: return &launchFp32IndexerBwdSparse<16>;
+        case 32: return &launchFp32IndexerBwdSparse<32>;
+        case 48: return &launchFp32IndexerBwdSparse<48>;
+        case 64: return &launchFp32IndexerBwdSparse<64>;
+        case 80: return &launchFp32IndexerBwdSparse<80>;
+        case 96: return &launchFp32IndexerBwdSparse<96>;
+        case 112: return &launchFp32IndexerBwdSparse<112>;
+        case 128: return &launchFp32IndexerBwdSparse<128>;
+        default: FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR, "configured indexer width is not instantiated");
+    }
+}
+
+// One completion counter guards the dk cast.
+constexpr std::uint64_t kCounterCount = 1;
+
+}  // namespace
+
+bool Fp32IndexerBwdSparse::isApplicable(const IndexerBwdSparseProblem& problem) {
+    // A kernel that adds by atomics, in whatever order the warps finish, is not an option under
+    // FTRAIN_FORCE_DETERMINISTIC.
+    if (problem.getRestrictions().force_deterministic) { return false; }
+    return validateOperands(problem);
+}
+
+bool Fp32IndexerBwdSparse::validateOperands(const IndexerBwdSparseProblem& problem, bool ordered_storage) {
+    // dsa_copy_as stages complete vectors, not just individual elements.
+    if (((reinterpret_cast<std::uintptr_t>(problem.getIndexQMemory()) |
+          reinterpret_cast<std::uintptr_t>(problem.getIndexKMemory()) |
+          reinterpret_cast<std::uintptr_t>(problem.getDkMemory())) &
+         15) != 0) {
+        return false;
+    }
+
+    if (problem.getBatch() == 0) { return false; }
+
+    if (!problem.hasInt32Indexing()) { return false; }
+
+    if (computeType(problem) != FTRAIN_DATA_TYPE_FP32) { return false; }
+    if (problem.getIndexQDataType() != FTRAIN_DATA_TYPE_FP32 || problem.getWeightsDataType() != FTRAIN_DATA_TYPE_FP32 ||
+        problem.getIndexKDataType() != FTRAIN_DATA_TYPE_FP32 || problem.getDqDataType() != FTRAIN_DATA_TYPE_FP32 ||
+        problem.getDwDataType() != FTRAIN_DATA_TYPE_FP32 || problem.getDkDataType() != FTRAIN_DATA_TYPE_FP32 ||
+        problem.getGradLossDataType() != FTRAIN_DATA_TYPE_FP32) {
+        return false;
+    }
+    if (reinterpret_cast<std::uintptr_t>(problem.getIndexQMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getWeightsMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getIndexKMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getAttnScoreMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getGradAttnScoreMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getIndexScoreMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getTopkIndicesMemory()) % alignof(std::int32_t) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getDqMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getDwMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getDkMemory()) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(problem.getGradLossMemory()) % alignof(float) != 0) {
+        return false;
+    }
+    if (!ordered_storage) { return false; }
+    if (!problem.isInPlace()) { return false; }
+    if (problem.getKeyLength() == 0 || problem.getQueryLength() == 0) { return false; }
+    if (problem.getHeadDim() == 0 || problem.getHeadDim() > 128 || problem.getHeadDim() % 16 != 0) { return false; }
+    if (problem.getHeads() == 0 || problem.getHeads() > 64) { return false; }
+    if (!fp32IndexerBwdSparseDenseMmacSupported()) { return false; }
+    const int columns           = static_cast<int>(problem.getSelectionWidth());
+    const int validated_columns = ordered_storage ? std::min(columns, 2048) : columns;
+    if (!fp32IndexerBwdSparseLaunchFits(static_cast<int>(problem.getHeads()),
+                                        static_cast<int>(problem.getHeadDim()),
+                                        validated_columns,
+                                        static_cast<int>(problem.getQueryLength()))) {
+        return false;
+    }
+    return true;
+}
+
+std::uint64_t Fp32IndexerBwdSparse::getRequiredWorkspaceBytes() const noexcept { return workspace_bytes_; }
+
+Fp32IndexerBwdSparse::Fp32IndexerBwdSparse(const IndexerBwdSparseProblem& problem) {
+    index_q_      = problem.getIndexQMemory();
+    weights_      = problem.getWeightsMemory();
+    index_k_      = problem.getIndexKMemory();
+    index_score_  = problem.getIndexScoreMemory();
+    topk_indices_ = static_cast<const int*>(problem.getTopkIndicesMemory());
+    // The kernel reads the target and writes its gradient through one buffer,
+    // which the Problem guarantees to be the same address.
+    score_gradient_      = static_cast<float*>(problem.getGradAttnScoreMemory());
+    dq_                  = problem.getDqMemory();
+    dw_                  = problem.getDwMemory();
+    dk_                  = problem.getDkMemory();
+    batch_               = static_cast<int>(problem.getBatch());
+    query_length_        = static_cast<int>(problem.getQueryLength());
+    key_length_          = static_cast<int>(problem.getKeyLength());
+    heads_               = static_cast<int>(problem.getHeads());
+    head_dim_            = static_cast<int>(problem.getHeadDim());
+    launch_              = bindFp32IndexerBwdSparse(head_dim_);
+    selection_width_     = static_cast<int>(problem.getSelectionWidth());
+    sm_scale_            = problem.getSmScale();
+    loss_coeff_          = problem.getLossCoeff();
+    grad_loss_           = 0.0F;
+    topk_indices_global_ = problem.getTopkIndicesGlobal();
+
+    workspace_bytes_  = 0;
+    dk_float_offset_  = workspace_bytes_;
+    workspace_bytes_ += static_cast<std::uint64_t>(problem.getBatch()) * static_cast<std::uint64_t>(key_length_) *
+                        static_cast<std::uint64_t>(head_dim_) * sizeof(float);
+    done_count_offset_  = workspace_bytes_;
+    workspace_bytes_   += kCounterCount * sizeof(int);
+}
+
+void Fp32IndexerBwdSparse::execute(void* workspace, uint64_t, hipStream_t stream) const {
+    float* const dk_float = reinterpret_cast<float*>(static_cast<unsigned char*>(workspace) + dk_float_offset_);
+    int* const done_count = reinterpret_cast<int*>(static_cast<unsigned char*>(workspace) + done_count_offset_);
+    const std::uint64_t dk_float_bytes = static_cast<std::uint64_t>(batch_) * static_cast<std::uint64_t>(key_length_) *
+                                         static_cast<std::uint64_t>(head_dim_) * sizeof(float);
+    // The float accumulator and completion counter are adjacent in this layout.
+    // Small resets share one kernel; large buffers retain the existing HIP memset path.
+    if (workspace_bytes_ <= 1048576 + kCounterCount * sizeof(int)) {
+        fp32IndexerBwdSparseZeroWorkspace(stream, dk_float, workspace_bytes_);
+    } else {
+        fp32IndexerBwdSparseZeroWorkspace(stream, dk_float, dk_float_bytes);
+        fp32IndexerBwdSparseZeroWorkspace(stream, done_count, kCounterCount * sizeof(int));
+    }
+
+    const bool launched = launch_(stream,
+                                  index_q_,
+                                  weights_,
+                                  index_k_,
+                                  score_gradient_,
+                                  static_cast<const float*>(index_score_),
+                                  topk_indices_,
+                                  dq_,
+                                  dw_,
+                                  dk_,
+                                  dk_float,
+                                  done_count,
+                                  batch_,
+                                  query_length_,
+                                  key_length_,
+                                  heads_,
+                                  head_dim_,
+                                  selection_width_,
+                                  sm_scale_,
+                                  loss_coeff_,
+                                  grad_loss_,
+                                  topk_indices_global_);
+    if (!launched) {
+        FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR,
+                     "IndexerBwdSparse kernel rejected a shape its applicability check accepted");
+    }
+}
+
+}  // namespace dsa
+}  // namespace ftrain

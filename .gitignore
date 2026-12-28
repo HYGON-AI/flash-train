@@ -1,13 +1,14 @@
 build/
 build-wheel/
 .cache/
+.ruff_cache/
 CMakeFiles/
 local/
 build-local
 __pycache__/
 *.pyc
 dist/
-docs/benchmarks/*.png
+results/
 build-*/
 build-wheel/
 output/

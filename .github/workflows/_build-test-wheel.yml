@@ -147,12 +147,12 @@ jobs:
         path: output/
         if-no-files-found: error
         retention-days: 7
-    - name: Archive C++ test binaries
+    - name: Archive C++ tests
       if: ${{ inputs.run_tests && inputs.cpp_tests }}
       run: |
-        test -x build-wheel/bin/ftrain_test
-        # Some tests launch helper executables built next to ftrain_test.
-        tar -C build-wheel -czf "${RUNNER_TEMP}/cpp-tests.tar.gz" bin
+        # The SDK's test executables and the library they load.
+        ls build/bin/flash_train_test_* >/dev/null
+        tar -C build -czf "${RUNNER_TEMP}/cpp-tests.tar.gz" bin lib
     - name: Upload C++ test binaries
       if: ${{ inputs.run_tests && inputs.cpp_tests }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -226,11 +226,11 @@ jobs:
       with:
         name: cpp-tests-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
         path: ${{ runner.temp }}
-    - name: Restore C++ test binaries
+    - name: Restore C++ tests
       if: ${{ inputs.cpp_tests }}
       run: |
-        mkdir -p build-wheel
-        tar -C build-wheel -xzf "${RUNNER_TEMP}/cpp-tests.tar.gz"
+        mkdir -p build
+        tar -C build -xzf "${RUNNER_TEMP}/cpp-tests.tar.gz"
     - name: Install compiler and dependencies
       run: bash .github/scripts/setup-env.sh
     - name: Test installed wheel

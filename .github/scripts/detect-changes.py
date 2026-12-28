@@ -13,7 +13,7 @@ def is_docs_only(path: str) -> bool:
     lower = path.strip().lower()
     if not lower:
         return True
-    if lower.endswith(".md") or lower.startswith("docs/"):
+    if lower.endswith(".md") or lower.startswith("library/docs/"):
         return True
     if lower == "mkdocs.yml" or lower == "license" or lower.startswith("license."):
         return True

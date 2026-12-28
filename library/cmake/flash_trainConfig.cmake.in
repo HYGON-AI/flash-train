@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+# The library runs on HIP: the DTK it was built with, or the one the caller's environment names.
+find_dependency(hip CONFIG HINTS "@FTRAIN_DTK_ROOT@")
+
+include("${CMAKE_CURRENT_LIST_DIR}/flash_trainTargets.cmake")
+
+check_required_components(flash_train)

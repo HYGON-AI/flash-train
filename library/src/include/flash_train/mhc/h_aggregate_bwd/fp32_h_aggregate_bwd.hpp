@@ -17,7 +17,7 @@ bool launchFp32HAggregateBwd(hipStream_t stream, const void* grad_aggregated, co
                              void* grad_x, float* grad_h_pre, int batch_stride, int num_streams, int channels,
                              float* partials);
 
-// One dtype chain of the HAggregateBwd family: the ported aggregation
+// One dtype chain of the HAggregateBwd family: the aggregation
 // backward. Large vectorized shapes store FP32 tile partials in workspace.
 template<class Implementation>
 class Fp32HAggregateBwdBase : public Primitive {

@@ -31,7 +31,7 @@ bool launchMixedFp32ProjRmsComputeHBwd(hipStream_t stream, const void* grad_h_pr
                                        int reduction, float eps, float compute_h_eps, bool ordered,
                                        FTrainDataType x_type, FTrainDataType weight_type);
 
-// One dtype chain of the ProjRmsComputeHBwd family: the ported backward, whose
+// One dtype chain of the ProjRmsComputeHBwd family: the backward, whose
 // gradient preparation needs a caller-owned float scratch the kernel sizes
 // from the problem, so the Primitive reserves it here.
 template<class Implementation>

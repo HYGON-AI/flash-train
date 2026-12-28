@@ -49,7 +49,7 @@ struct GenericRowMeta final {
     uint64_t seqlen_kv;
 };
 
-// The sequence owning row, by a binary search over cu_seqlens_q as develop's kernels do; a row outside
+// The sequence owning row, by a binary search over cu_seqlens_q; a row outside
 // every segment reads as no work.
 __device__ __forceinline__ GenericRowMeta genericRowMeta(const int* __restrict__ cu_seqlens_q,
                                                          const int* __restrict__ cu_seqlens_kv, uint64_t sequences,

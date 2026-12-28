@@ -24,7 +24,7 @@ bool launchBf16ProjRmsComputeHBwd(hipStream_t stream, const void* grad_h_pre, co
                                   int outputs, int num_streams, int reduction, float eps, float compute_h_eps,
                                   bool ordered, bool fp32_projection);
 
-// One dtype chain of the ProjRmsComputeHBwd family: the ported backward, whose
+// One dtype chain of the ProjRmsComputeHBwd family: the backward, whose
 // gradient preparation needs a caller-owned float scratch the kernel sizes
 // from the problem, so the Primitive reserves it here.
 template<class Implementation>

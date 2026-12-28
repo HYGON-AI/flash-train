@@ -20,7 +20,7 @@ bool launchMixedFp32HAggregateBwd(hipStream_t stream, const void* grad_aggregate
                                   void* grad_x, void* grad_h_pre, int batch_stride, int num_streams, int channels,
                                   FTrainDataType h_type, float* partials);
 
-// One dtype chain of the HAggregateBwd family: the ported aggregation
+// One dtype chain of the HAggregateBwd family: the aggregation
 // backward. Large BF16 tiles use FP32 partials in plan-owned workspace.
 template<class Implementation>
 class MixedFp32HAggregateBwdBase : public Primitive {

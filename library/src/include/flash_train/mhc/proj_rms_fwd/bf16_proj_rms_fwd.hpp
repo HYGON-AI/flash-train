@@ -17,7 +17,7 @@ template<class Implementation>
 bool launchBf16ProjRmsFwd(hipStream_t stream, const void* x, const void* weight, void* proj, void* r, int rows,
                           int outputs, int reduction, float eps, void* workspace);
 
-// One dtype chain of the ProjRmsFwd family: the ported fused projection plus
+// One dtype chain of the ProjRmsFwd family: the fused projection plus
 // RMS factor, with caller-owned scratch for split-K.
 template<class Implementation>
 class Bf16ProjRmsFwdBase : public Primitive {

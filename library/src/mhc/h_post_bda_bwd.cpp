@@ -274,7 +274,7 @@ bool HPostBdaBwdProblem::hasInt32Indexing() const noexcept {
     return true;
 }
 
-// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// The compute type derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
 // own type, and all FP32 storage, or any mix, computes in FP32.
 FTrainDataType computeType(const HPostBdaBwdProblem& problem) {
     const FTrainDataType first = problem.getGradOutputDataType();
@@ -314,7 +314,7 @@ void registerHPostBdaBwdPrim(std::map<std::string, HPostBdaBwdPrimMeta>& result)
                    TImpl::name());
 }
 
-// Every implementation of the H-post BDA backward, in develop's registration order.
+// Every implementation of the H-post BDA backward, by name.
 std::map<std::string, HPostBdaBwdPrimMeta> registerAllPrims() {
     std::map<std::string, HPostBdaBwdPrimMeta> result;
     registerHPostBdaBwdPrim<Bf16HPostBdaBwd>(result);
@@ -498,8 +498,7 @@ std::map<std::string, HPostBdaBwdPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, HPostBdaBwdPrimMeta> all_prims = registerAllPrims();
 
-// develop's HPostBdaBwdRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain, its
-// preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const HPostBdaBwdProblem& problem) {
     const char* base = nullptr;
     switch (computeType(problem)) {
@@ -534,7 +533,7 @@ std::vector<std::string> findCandidates(const HPostBdaBwdProblem& problem) {
     for (const char* suffix : {"Coalesced1", "Coalesced4", "", "Tiled1", "Tiled4", "Vectorized1", "Vectorized4"}) {
         if (preferred != suffix) candidates.emplace_back(std::string(base) + suffix);
     }
-    // Preserve the established algorithm order, resolving its former internal schedule here.
+    // The same order, each of Cached and Tiled at the capacity the call's window takes.
     const auto algorithms = candidates;
     candidates.clear();
     const auto append = [&](const std::string& name) {
@@ -611,7 +610,7 @@ std::vector<std::string> findCandidates(const HPostBdaBwdProblem& problem) {
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const HPostBdaBwdProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

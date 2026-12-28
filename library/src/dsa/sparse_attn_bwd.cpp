@@ -282,7 +282,7 @@ bool SparseAttnBwdProblem::prefersGlmOrderedBackward() const noexcept {
     return device_.arch == "gfx938";
 }
 
-// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// The compute type derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
 // own type, and all FP32 storage, or any mix, computes in FP32.
 FTrainDataType computeType(const SparseAttnBwdProblem& problem) {
     const FTrainDataType first = problem.getQueryDataType();
@@ -321,7 +321,7 @@ void registerSparseAttnBwdPrim(std::map<std::string, SparseAttnBwdPrimMeta>& res
                    TImpl::name());
 }
 
-// Every implementation of the sparse attention backward, in develop's registration order.
+// Every implementation of the sparse attention backward, by name.
 std::map<std::string, SparseAttnBwdPrimMeta> registerAllPrims() {
     std::map<std::string, SparseAttnBwdPrimMeta> result;
     registerSparseAttnBwdPrim<Bf16SparseAttnBwd>(result);
@@ -354,8 +354,7 @@ std::map<std::string, SparseAttnBwdPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, SparseAttnBwdPrimMeta> all_prims = registerAllPrims();
 
-// develop's SparseAttnBwdRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain, its
-// preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const SparseAttnBwdProblem& problem) {
     const char* base = nullptr;
     switch (computeType(problem)) {
@@ -417,8 +416,8 @@ std::vector<std::string> findCandidates(const SparseAttnBwdProblem& problem) {
         }
         return (problem.getHeadDim() == 512 || problem.getHeadDim() == 576) ? std::string("Packed") : std::string("");
     }();
-    // Refine the previously selected implementation into its old internal
-    // schedule. Preserve the measured ordering among the original records.
+    // The preferred implementation refined into the schedule the call's shape takes: the cached and
+    // the packed schedules split by tokens, keys and heads.
     std::string schedule = preferred;
     if (preferred == "Cached" && !glm_flash_tp && !glm_flash_h8) {
         const bool split  = D == 512 && (K >= 256 || (T >= 256 && K >= 128 && (H == 64 || H == 128)));
@@ -482,7 +481,7 @@ std::vector<std::string> findCandidates(const SparseAttnBwdProblem& problem) {
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const SparseAttnBwdProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

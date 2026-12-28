@@ -68,7 +68,7 @@ __device__ __forceinline__ float genericGradLoss(const void* memory, FTrainDataT
 }
 // The head's columns a lane accumulates for its wave; the narrowest wavefront's 32 lanes make 512 the limit.
 constexpr unsigned kGenericHeadPerLane = 16;
-// The threads that sum a query row's terms, as develop's kernels do: each its share of the row's entries, their
+// The threads that sum a query row's terms: each its share of the row's entries, their
 // shares added in ascending order.
 constexpr unsigned kGenericSumThreads = 128;
 // The key rows a wave of the keys kernel gathers, so the rows a block of the narrowest wavefronts takes.
@@ -137,7 +137,7 @@ __global__ __launch_bounds__(kGenericThreads) void genericIndexerBwdSparseQueryK
             float weight_gradient = 0.0f;
             for (uint64_t owned = 0; owned < kGenericHeadPerLane; ++owned) { own[owned] = 0.0f; }
             for (uint64_t pos = 0; pos < call.selection_width; ++pos) {
-                // An entry naming no key of the range stages a zero key, as develop's kernels do: nothing to add.
+                // An entry naming no key of the range stages a zero key: nothing to add.
                 if (static_cast<uint64_t>(entries[pos]) >= keys) { continue; }
                 const float share = gradient[pos];
                 const TKey* key   = key_base + static_cast<uint64_t>(entries[pos]) * call.head_dim;

@@ -12,8 +12,8 @@ namespace ftrain {
 namespace dsa {
 
 // The THD compressor's compact forward for any problem the constructor takes: a plain kernel with one
-// block to a compact row, which finds the row's source as develop's kernel does without its prefix,
-// walking the sequences, and copies the row in 16-bit words. A Plan takes it first, before the finds
+// block to a compact row, which finds the row's source without its prefix, walking the sequences, and
+// copies the row in 16-bit words. A Plan takes it first, before the finds
 // add theirs.
 class GenericThdCompressorCompactFwd final : public Primitive {
   public:

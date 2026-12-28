@@ -18,7 +18,7 @@ template<class Implementation, int SIZE, int ITERATIONS>
 bool launchFp32SinkhornFwd(hipStream_t stream, const void* logits, void* output, float* m_init, int batch, int size,
                            int num_iterations, float eps);
 
-// One dtype chain of the SinkhornFwd family: the ported Sinkhorn-Knopp
+// One dtype chain of the SinkhornFwd family: the Sinkhorn-Knopp
 // projection, whose single launch also produces the FP32 backward state.
 template<class Implementation>
 class Fp32SinkhornFwdBase : public Primitive {

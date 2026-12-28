@@ -247,7 +247,7 @@ bool SparseAttnFwdIndexerProblem::hasInt32Indexing() const noexcept {
     return true;
 }
 
-// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// The compute type derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
 // own type, and all FP32 storage, or any mix, computes in FP32.
 FTrainDataType computeType(const SparseAttnFwdIndexerProblem& problem) {
     const FTrainDataType first = problem.getQueryDataType();
@@ -288,7 +288,7 @@ void registerSparseAttnFwdIndexerPrim(std::map<std::string, SparseAttnFwdIndexer
                    TImpl::name());
 }
 
-// Every implementation of the sparse attention forward with indexer outputs, in develop's registration order.
+// Every implementation of the sparse attention forward with indexer outputs, by name.
 std::map<std::string, SparseAttnFwdIndexerPrimMeta> registerAllPrims() {
     std::map<std::string, SparseAttnFwdIndexerPrimMeta> result;
     registerSparseAttnFwdIndexerPrim<Bf16SparseAttnFwdIndexer>(result);
@@ -310,8 +310,7 @@ std::map<std::string, SparseAttnFwdIndexerPrimMeta> registerAllPrims() {
 // registered as the program starts; the generic one is not registered.
 const std::map<std::string, SparseAttnFwdIndexerPrimMeta> all_prims = registerAllPrims();
 
-// develop's SparseAttnFwdIndexerRegistrationOrderFinder::findCandidates: the registered names of the call's dtype
-// chain, its preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const SparseAttnFwdIndexerProblem& problem) {
     const char* base = nullptr;
     switch (computeType(problem)) {
@@ -412,7 +411,7 @@ std::vector<std::string> findCandidates(const SparseAttnFwdIndexerProblem& probl
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const SparseAttnFwdIndexerProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

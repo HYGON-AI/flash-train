@@ -20,8 +20,8 @@ namespace dsa {
 // One THD compressor compact backward call's parameters as a support checklist: walking the getters is
 // the whole list of properties an implementation needs to decide whether it supports the call. Each of
 // the halo rows and the local rows takes the gradient of the compact row holding its token, zeros where
-// no compact row does. The scalars are the C API's values, which develop read as host tensors. The
-// tensors are args' own: args must outlive the Problem. Throws Exception with
+// no compact row does. The scalars are the C API's values. The tensors are args' own: args must
+// outlive the Problem. Throws Exception with
 // FTRAIN_STATUS_INVALID_ARGUMENT when args are inconsistent, such as a Tensor whose memory is null, and
 // with FTRAIN_STATUS_OVERFLOW when a tensor's byte size does not fit in uint64_t.
 class ThdCompressorCompactBwdProblem final {

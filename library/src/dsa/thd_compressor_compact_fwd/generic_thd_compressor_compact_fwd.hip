@@ -92,9 +92,9 @@ __device__ __forceinline__ void genericCopyRow(std::uint16_t* output, const std:
     }
 }
 
-// One block takes a compact row: its first thread finds the row's source as develop's kernel without the prefix
-// does, walking the sequences from the first the rank's rows reach, and the first row's thread writes the prefixes
-// for every sequence; then every thread copies the row, or clears it.
+// One block takes a compact row: its first thread finds the row's source, walking the sequences from the first the
+// rank's rows reach, and the first row's thread writes the prefixes for every sequence; then every thread copies
+// the row, or clears it.
 __global__ __launch_bounds__(kGenericThreads) void genericCompactFwdKernel(GenericCall call) {
     const int64_t rows = static_cast<int64_t>(call.capacity) * call.ratio;
     __shared__ int64_t source_shared;

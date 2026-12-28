@@ -26,8 +26,8 @@ namespace dsa {
 // selected keys come first, each with its physical row written, and the window follows them. A row
 // outside every sequence holds index 0 alone in the ordinary modes and -1 everywhere in indexer-loss
 // mode; a padding row, which cu_unpadded marks in padding_mask, keeps its list like any other. The
-// scalars are the C API's values, which develop read as host tensors; the C API derives indexer-loss
-// mode from physical_rows and the sequence-major row count from the compressed layout, and selects keys
+// scalars are the C API's values; the C API derives indexer-loss mode from physical_rows and the
+// sequence-major row count from the compressed layout, and selects keys
 // in sequence order, masks no padding row and writes no window indices. The tensors are args' own: args
 // must outlive the Problem. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are
 // inconsistent, such as a Tensor whose memory is null, and with FTRAIN_STATUS_OVERFLOW when a tensor's

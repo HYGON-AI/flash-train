@@ -25,7 +25,7 @@ bool launchFp32SparseAttnFwd(hipStream_t stream, const void* q, const void* kv, 
                              int heads, int head_dim, int value_dim, int kv_tokens, int selection_width,
                              float softmax_scale);
 
-// One dtype chain of the SparseAttnFwd family: the ported fused MMAC sparse
+// One dtype chain of the SparseAttnFwd family: the fused MMAC sparse
 // attention forward, no workspace.
 class Fp32SparseAttnFwd final : public Primitive {
   public:

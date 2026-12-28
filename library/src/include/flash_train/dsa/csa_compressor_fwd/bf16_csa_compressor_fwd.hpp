@@ -21,7 +21,7 @@ bool launchBf16CSACompressorFwd(hipStream_t stream, const void* kv, const void* 
                                 const int* cu_seqlens, const int* cu_seqlens_comp, void* compressed, int total_comp,
                                 int num_sequences, int ratio, int head_dim, int coff, int total_tokens);
 
-// The CSACompressorFwd Primitive: the ported fused gated-pooling forward, no
+// The CSACompressorFwd Primitive: the fused gated-pooling forward, no
 // workspace and no dtype chain.
 template<class Implementation>
 class Bf16CSACompressorFwdBase : public Primitive {

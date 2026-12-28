@@ -18,7 +18,7 @@ template<class Implementation, FTrainDataType X_TYPE>
 bool launchMixedFp32HAggregateFwd(hipStream_t stream, const void* x, const void* h_pre, void* aggregated,
                                   int batch_stride, int num_streams, int channels, FTrainDataType h_type);
 
-// One dtype chain of the HAggregateFwd family: the ported weighted
+// One dtype chain of the HAggregateFwd family: the weighted
 // aggregation, no workspace.
 template<class Implementation>
 class MixedFp32HAggregateFwdBase : public Primitive {

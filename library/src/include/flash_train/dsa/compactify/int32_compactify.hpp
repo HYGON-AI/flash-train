@@ -16,7 +16,7 @@ template<class Implementation>
 void launchInt32Compactify(hipStream_t stream, const int* indices, int* output, int* topk_length, int num_rows,
                            int selection_width);
 
-// The Compactify Primitive: the ported row-wise pack, no workspace and no
+// The Compactify Primitive: the row-wise pack, no workspace and no
 // dtype chain.
 template<class Implementation>
 class Int32CompactifyBase : public Primitive {

@@ -207,7 +207,7 @@ void registerIndexerTopKPrim(std::map<std::string, IndexerTopKPrimMeta>& result)
                    TImpl::name());
 }
 
-// Every implementation of the Indexer top-K, in develop's registration order.
+// Every implementation of the Indexer top-K, by name.
 std::map<std::string, IndexerTopKPrimMeta> registerAllPrims() {
     std::map<std::string, IndexerTopKPrimMeta> result;
     registerIndexerTopKPrim<Fp32IndexerTopKStreaming>(result);
@@ -236,8 +236,7 @@ std::map<std::string, IndexerTopKPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, IndexerTopKPrimMeta> all_prims = registerAllPrims();
 
-// develop's IndexerTopKRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain, its
-// preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const IndexerTopKProblem& problem) {
     if (problem.getNumColumns() > 16384) { return {"IndexerTopKStreaming"}; }
     const char* base = "IndexerTopK";
@@ -260,7 +259,7 @@ std::vector<std::string> findCandidates(const IndexerTopKProblem& problem) {
     for (const char* suffix : {"OrderedUInt", "GroupedAll", "GroupedRadix", "", "WideRadix", "Radix1024"}) {
         if (preferred != suffix) candidates.emplace_back(std::string(base) + suffix);
     }
-    // Preserve the established algorithm order, resolving its former internal schedule here.
+    // The same order, each of Cached and Tiled at the capacity the call's window takes.
     const auto algorithms = candidates;
     candidates.clear();
     const auto append = [&](const std::string& name) {
@@ -303,7 +302,7 @@ std::vector<std::string> findCandidates(const IndexerTopKProblem& problem) {
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const IndexerTopKProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

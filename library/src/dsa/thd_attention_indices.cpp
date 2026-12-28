@@ -450,7 +450,7 @@ void registerThdAttentionIndicesPrim(std::map<std::string, ThdAttentionIndicesPr
                    TImpl::name());
 }
 
-// Every implementation of the THD attention indices, in develop's registration order.
+// Every implementation of the THD attention indices, by name.
 std::map<std::string, ThdAttentionIndicesPrimMeta> registerAllPrims() {
     std::map<std::string, ThdAttentionIndicesPrimMeta> result;
     registerThdAttentionIndicesPrim<Int32ThdAttentionIndices>(result);
@@ -462,14 +462,13 @@ std::map<std::string, ThdAttentionIndicesPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, ThdAttentionIndicesPrimMeta> all_prims = registerAllPrims();
 
-// develop's ThdAttentionIndicesRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain,
-// its preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const ThdAttentionIndicesProblem& problem) {
     return {problem.getInt64Prefix() ? "Int64ThdAttentionIndices" : "Int32ThdAttentionIndices"};
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const ThdAttentionIndicesProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

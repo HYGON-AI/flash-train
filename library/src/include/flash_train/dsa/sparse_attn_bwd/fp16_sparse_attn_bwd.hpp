@@ -28,7 +28,7 @@ bool launchFp16SparseAttnBwd(hipStream_t stream, const void* q, const void* kv, 
                              int heads, int head_dim, int backward_width, int kv_tokens, int selection_width,
                              float softmax_scale);
 
-// One dtype chain of the SparseAttnBwd family: the ported fused MMAC sparse
+// One dtype chain of the SparseAttnBwd family: the fused MMAC sparse
 // attention backward.
 //
 // The kernel accumulates dkv in FP32 and lets the last arriving blocks cast

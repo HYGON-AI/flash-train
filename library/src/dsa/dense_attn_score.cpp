@@ -195,7 +195,7 @@ bool DenseAttnScoreProblem::hasInt32Indexing() const noexcept {
     return true;
 }
 
-// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// The compute type derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
 // own type, and all FP32 storage, or any mix, computes in FP32.
 FTrainDataType computeType(const DenseAttnScoreProblem& problem) {
     const FTrainDataType first = problem.getQueryDataType();
@@ -234,7 +234,7 @@ void registerDenseAttnScorePrim(std::map<std::string, DenseAttnScorePrimMeta>& r
                    TImpl::name());
 }
 
-// Every implementation of the dense attention score, in develop's registration order.
+// Every implementation of the dense attention score, by name.
 std::map<std::string, DenseAttnScorePrimMeta> registerAllPrims() {
     std::map<std::string, DenseAttnScorePrimMeta> result;
     registerDenseAttnScorePrim<Bf16DenseAttnScoreRingTeacher>(result);
@@ -253,8 +253,7 @@ std::map<std::string, DenseAttnScorePrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, DenseAttnScorePrimMeta> all_prims = registerAllPrims();
 
-// develop's DenseAttnScoreRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain, its
-// preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const DenseAttnScoreProblem& problem) {
     const char* base = nullptr;
     switch (computeType(problem)) {
@@ -298,7 +297,7 @@ std::vector<std::string> findCandidates(const DenseAttnScoreProblem& problem) {
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const DenseAttnScoreProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

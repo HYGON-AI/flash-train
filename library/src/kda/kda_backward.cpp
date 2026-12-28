@@ -45,7 +45,7 @@ void registerKdaBackwardPrim(std::map<std::string, KdaBackwardPrimMeta>& result)
                    TImpl::name());
 }
 
-// Every implementation of the KDA backward, in develop's registration order.
+// Every implementation of the KDA backward, by name.
 std::map<std::string, KdaBackwardPrimMeta> registerAllPrims() {
     std::map<std::string, KdaBackwardPrimMeta> result;
     registerKdaBackwardPrim<G2KdaBackward>(result);
@@ -57,7 +57,7 @@ std::map<std::string, KdaBackwardPrimMeta> registerAllPrims() {
 const std::map<std::string, KdaBackwardPrimMeta> all_prims = registerAllPrims();
 
 void findHandSelectedPrims(std::vector<const char*>& names, const KdaBackwardProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : KdaRegistrationOrderFinder::findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

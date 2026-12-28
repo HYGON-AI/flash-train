@@ -38,7 +38,7 @@ struct GenericCall final {
 // The entries a block keeps in shared memory while it sorts them.
 constexpr uint64_t kGenericSortEntries = 4096;
 
-// A value's rank, an unsigned integer that orders floats as develop's kernels order them: the negatives below the
+// A value's rank, an unsigned integer that orders floats: the negatives below the
 // positives, and a NaN above all.
 __device__ __forceinline__ uint32_t genericTopKRank(float value) {
     const uint32_t bits = __float_as_uint(value);
@@ -112,7 +112,7 @@ __global__ __launch_bounds__(kGenericThreads) void genericTopKKernel(GenericCall
         int32_t* columns   = call.out_indices + row * call.top_k;
         float* values      = call.out_values == nullptr ? nullptr : call.out_values + row * call.top_k;
         const bool ordered = values != nullptr;
-        // A row holds its request's length less the tokens after its task, as develop's kernels count it.
+        // A row holds its request's length less the tokens after its task.
         const uint64_t request = row / call.next_n;
         int64_t length         = request < call.num_sequences
                                      ? static_cast<int64_t>(call.seq_lens[request]) - static_cast<int64_t>(call.next_n) +

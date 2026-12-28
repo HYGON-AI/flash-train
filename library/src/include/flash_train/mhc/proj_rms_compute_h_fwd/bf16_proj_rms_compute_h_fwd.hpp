@@ -20,7 +20,7 @@ bool launchBf16ProjRmsComputeHFwd(hipStream_t stream, const void* x, const void*
                                   int num_streams, int reduction, float eps, float compute_h_eps, void* workspace,
                                   bool fp32_projection);
 
-// One dtype chain of the ProjRmsComputeHFwd family: the ported single launch
+// One dtype chain of the ProjRmsComputeHFwd family: the single launch
 // that produces the projection, the RMS factor, and the activation split.
 template<class Implementation>
 class Bf16ProjRmsComputeHFwdBase : public Primitive {

@@ -264,7 +264,7 @@ void registerThdCompressorCompactBwdPrim(std::map<std::string, ThdCompressorComp
                    TImpl::name());
 }
 
-// Every implementation of the THD compressor compact backward, in develop's registration order.
+// Every implementation of the THD compressor compact backward, by name.
 std::map<std::string, ThdCompressorCompactBwdPrimMeta> registerAllPrims() {
     std::map<std::string, ThdCompressorCompactBwdPrimMeta> result;
     registerThdCompressorCompactBwdPrim<Bf16ThdCompressorCompactBwd>(result);
@@ -277,8 +277,7 @@ std::map<std::string, ThdCompressorCompactBwdPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, ThdCompressorCompactBwdPrimMeta> all_prims = registerAllPrims();
 
-// develop's ThdCompressorCompactBwdRegistrationOrderFinder::findCandidates: the registered names of the call's dtype
-// chain, its preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const ThdCompressorCompactBwdProblem& problem) {
     switch (problem.getGradCompactDataType()) {
         case FTRAIN_DATA_TYPE_BF16: return {"Bf16ThdCompressorCompactBwd"};
@@ -289,7 +288,7 @@ std::vector<std::string> findCandidates(const ThdCompressorCompactBwdProblem& pr
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const ThdCompressorCompactBwdProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

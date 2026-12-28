@@ -17,7 +17,7 @@ bool launchFp32ProjRmsBwd(hipStream_t stream, const void* grad_proj, const void*
                           const void* weight, const void* r, void* grad_x, void* grad_weight, int rows, int outputs,
                           int reduction, float eps);
 
-// One dtype chain of the ProjRmsBwd family: the ported backward that produces
+// One dtype chain of the ProjRmsBwd family: the backward that produces
 // both the input and the weight gradient in one launch, no workspace.
 template<class Implementation>
 class Fp32ProjRmsBwdBase : public Primitive {

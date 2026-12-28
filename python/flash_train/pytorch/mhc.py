@@ -270,7 +270,7 @@ def fused_proj_rms_compute_h(
 
 
 def is_hip_available() -> bool:
-    """Return True: the mHC operators are served by the ported HCU kernels."""
+    """Return True: the mHC operators are served by the HCU kernels."""
     return True
 
 

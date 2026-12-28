@@ -22,8 +22,8 @@ namespace dsa {
 // the top_k greatest columns among those its request holds, which are the request's seq_lens entry less
 // the tokens after the row's task within next_n and no more than the row's columns, go to out_indices,
 // -1 past what the row holds; with order_values they come by score, the greatest first, and out_values
-// holds their scores, -infinity past the selection. A non-finite score ranks as develop's kernels rank
-// it, a NaN above every other score; an implementation that selects one may list it or leave -1 and
+// holds their scores, -infinity past the selection. A non-finite score ranks above every finite score,
+// a NaN above every other score; an implementation that selects one may list it or leave -1 and
 // -infinity in its slot. Whether the selection must be stable is the Restrictions'. The tensors are
 // args' own: args must outlive the Problem. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when
 // args are inconsistent, such as a Tensor whose memory is null, and with FTRAIN_STATUS_OVERFLOW when a

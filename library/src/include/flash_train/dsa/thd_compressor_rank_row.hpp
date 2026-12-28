@@ -21,8 +21,8 @@ namespace dsa {
 // whole list of properties an implementation needs to decide whether it supports the call. Every
 // compressed row of every sequence, as cu_seqlens_comp counts them, gets the local row of it in the
 // rank that holds its group's last token, -1 for a row no rank holds. The scalars are the C API's
-// values, which develop read as host tensors. The tensors are args' own: args must outlive the Problem.
-// Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are inconsistent, such as a Tensor
+// values. The tensors are args' own: args must outlive the Problem. Throws Exception with
+// FTRAIN_STATUS_INVALID_ARGUMENT when args are inconsistent, such as a Tensor
 // whose memory is null, and with FTRAIN_STATUS_OVERFLOW when a tensor's byte size does not fit in
 // uint64_t.
 class ThdCompressorRankRowProblem final {

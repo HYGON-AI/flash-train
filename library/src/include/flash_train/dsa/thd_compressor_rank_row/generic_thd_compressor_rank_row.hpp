@@ -12,8 +12,8 @@ namespace ftrain {
 namespace dsa {
 
 // The THD compressor rank map for any problem the constructor takes: a plain kernel with one thread to
-// a compressed row, which finds the row's sequence and its group as develop's kernel does, in a binary
-// search and a division. A Plan takes it first, before the finds add theirs.
+// a compressed row, which finds the row's sequence and its group in a binary search and a division. A
+// Plan takes it first, before the finds add theirs.
 class GenericThdCompressorRankRow final : public Primitive {
   public:
     static const char* name() { return "GenericThdCompressorRankRow"; }

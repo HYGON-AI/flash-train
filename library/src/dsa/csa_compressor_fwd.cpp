@@ -218,7 +218,7 @@ bool CSACompressorFwdProblem::hasInt32Indexing() const noexcept {
     return true;
 }
 
-// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
+// The compute type derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
 // own type, and all FP32 storage, or any mix, computes in FP32.
 FTrainDataType computeType(const CSACompressorFwdProblem& problem) {
     const FTrainDataType first = problem.getKvDataType();
@@ -257,7 +257,7 @@ void registerCSACompressorFwdPrim(std::map<std::string, CSACompressorFwdPrimMeta
                    TImpl::name());
 }
 
-// Every implementation of the CSA compressor forward, in develop's registration order.
+// Every implementation of the CSA compressor forward, by name.
 std::map<std::string, CSACompressorFwdPrimMeta> registerAllPrims() {
     std::map<std::string, CSACompressorFwdPrimMeta> result;
     registerCSACompressorFwdPrim<Bf16CSACompressorFwd>(result);
@@ -283,8 +283,7 @@ std::map<std::string, CSACompressorFwdPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, CSACompressorFwdPrimMeta> all_prims = registerAllPrims();
 
-// develop's CSACompressorFwdRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain,
-// its preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const CSACompressorFwdProblem& problem) {
     if (computeType(problem) != FTRAIN_DATA_TYPE_BF16 || problem.getKvDataType() != FTRAIN_DATA_TYPE_BF16 ||
         problem.getScoreDataType() != FTRAIN_DATA_TYPE_BF16) {
@@ -306,7 +305,7 @@ std::vector<std::string> findCandidates(const CSACompressorFwdProblem& problem) 
     for (const char* suffix : {"", "Cached", "Tiled", "R128", "R128WindowMajor"}) {
         if (preferred != suffix) candidates.emplace_back(std::string(base) + suffix);
     }
-    // Preserve the established algorithm order, resolving its former internal schedule here.
+    // The same order, each of Cached and Tiled at the capacity the call's window takes.
     const auto algorithms = candidates;
     candidates.clear();
     const auto append = [&](const std::string& name) {
@@ -347,7 +346,7 @@ std::vector<std::string> findCandidates(const CSACompressorFwdProblem& problem) 
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const CSACompressorFwdProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

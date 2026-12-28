@@ -81,7 +81,7 @@ __global__ __launch_bounds__(kGenericThreads) void genericDenseIndexerScoreKerne
 }
 
 // Blocks of kGenericThreads take rows in strides of the grid: a block finds its row's scores' maximum
-// and their exponential sum past it, as develop's kernels do.
+// and their exponential sum past it.
 __global__ __launch_bounds__(kGenericThreads) void genericDenseIndexerScoreDenominatorKernel(GenericCall call) {
     __shared__ float reduction[kGenericThreads];
     for (uint64_t row = blockIdx.x; row < call.rows; row += gridDim.x) {

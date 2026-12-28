@@ -61,7 +61,7 @@ __device__ __forceinline__ uint64_t genericSegment(const int* prefix, uint64_t s
 }
 
 // One compressed block's window: whether it is whole, its first token, and its place in its segment. A block past
-// those the compressed prefix counts is padding: as develop's kernels do, it takes the first segment's first window.
+// those the compressed prefix counts is padding: it takes the first segment's first window.
 struct GenericWindow final {
     bool valid      = false;
     int64_t first   = 0;

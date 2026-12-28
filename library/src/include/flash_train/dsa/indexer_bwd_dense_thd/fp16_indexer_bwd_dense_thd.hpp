@@ -34,7 +34,7 @@ bool launchFp16IndexerBwdDenseThd(hipStream_t stream, const void* index_q, const
                                   int head_dim, int num_sequences, int ratio, float sm_scale, float loss_coeff,
                                   float grad_loss);
 
-// One dtype chain of the IndexerBwdDenseThd family: the ported packed-batch
+// One dtype chain of the IndexerBwdDenseThd family: the packed-batch
 // dense indexer backward with its FP32 dk accumulator and completion counter.
 class Fp16IndexerBwdDenseThd final : public Primitive {
   public:

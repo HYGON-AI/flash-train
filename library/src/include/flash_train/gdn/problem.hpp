@@ -19,7 +19,7 @@
 namespace ftrain {
 namespace gdn {
 
-// The four operations over one Problem, develop's GdnProblem<Kind>: its constructor's checks as the SDK's
+// The four operations over one Problem, GdnProblem<Kind>: its constructor's checks as the SDK's
 // requirements. The ports are the C header's fields in order; an optional state port the call leaves out is a
 // Tensor without memory.
 enum class Kind : std::uint8_t { kGdnForward, kGdnBackward, kGdn2Forward, kGdn2Backward };

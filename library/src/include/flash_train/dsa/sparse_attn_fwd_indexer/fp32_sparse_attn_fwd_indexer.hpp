@@ -28,7 +28,7 @@ bool launchFp32SparseAttnFwdIndexer(hipStream_t stream, const void* q, const voi
                                     int head_dim, int value_dim, int kv_tokens, int selection_width,
                                     float softmax_scale);
 
-// One dtype chain of the SparseAttnFwdIndexer family: the ported fused MMAC
+// One dtype chain of the SparseAttnFwdIndexer family: the fused MMAC
 // sparse attention forward with the indexer statistics, no workspace.
 class Fp32SparseAttnFwdIndexer final : public Primitive {
   public:

@@ -31,7 +31,7 @@ bool launchFp32IndexerBwdDense(hipStream_t stream, const void* index_q, const vo
                                int batch, int query_length, int key_length, int heads, int head_dim, int ratio,
                                float sm_scale, float loss_coeff, float grad_loss);
 
-// One dtype chain of the IndexerBwdDense family: the ported dense indexer
+// One dtype chain of the IndexerBwdDense family: the dense indexer
 // backward with its FP32 dk accumulator and completion counter.
 class Fp32IndexerBwdDense final : public Primitive {
   public:

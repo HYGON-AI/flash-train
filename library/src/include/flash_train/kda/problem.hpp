@@ -19,7 +19,7 @@
 namespace ftrain {
 namespace kda {
 
-// Kimi Delta Attention parameters shared by the forward and backward: develop's KdaAttributes, the C header's
+// Kimi Delta Attention parameters shared by the forward and backward: KdaAttributes, the C header's
 // attributes behind their getters.
 class KdaAttributes final {
   public:
@@ -180,7 +180,7 @@ inline void requireQkn(const char* kName, const FTrainTensor& qn, const FTrainTe
     requireShape(kName, kn, qd, 3, "kn");
 }
 
-// The attributes of either call: develop's API checks, and the phases the operations define.
+// The attributes of either call: their validity checks, and the phases the operations define.
 inline void requireAttributes(const char* kName, const KdaAttributes& attributes, bool backward) {
     const float scale = attributes.getScale();
     FTRAIN_REQUIRE(scale > 0.0F && scale == scale && scale <= 3.0e38F,
@@ -267,7 +267,7 @@ inline KdaShape validateCommon(const char* kName, const FTrainTensor* ports, std
 
 }  // namespace detail
 
-// One KDA forward call's ports in packed THD layout, structurally validated by the constructor: develop's
+// One KDA forward call's ports in packed THD layout, structurally validated by the constructor:
 // KdaForwardProblem. q, k, g, qn and kn are [T, H, K], v and o [T, H, V], beta [T, H], a_log [H],
 // dt_bias H * K elements, cu_seqlens [N + 1], q_rstd and k_rstd [T, H], aqk and akk [T, H, 64], h
 // kdaSavedHElements and state kdaStateElements elements, and initial_state and final_state [N, H, K, V]
@@ -419,7 +419,7 @@ class KdaForwardProblem final {
     }
 };
 
-// One KDA backward call's ports, develop's KdaBackwardProblem: the forward's inputs and saved tensors and
+// One KDA backward call's ports, KdaBackwardProblem: the forward's inputs and saved tensors and
 // the gradients, d_o, dq, dk and dv in the dtype of q (of qn when the forward saved it), dg in g's, the
 // states in FP32. q and k may be left out when the forward saved qn and kn. dq, dk and dg also serve as
 // scratch and must not alias any input, which no constructor can see.

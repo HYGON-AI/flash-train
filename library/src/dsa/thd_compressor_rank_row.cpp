@@ -224,7 +224,7 @@ void registerThdCompressorRankRowPrim(std::map<std::string, ThdCompressorRankRow
                    TImpl::name());
 }
 
-// Every implementation of the THD compressor rank-row, in develop's registration order.
+// Every implementation of the THD compressor rank-row, by name.
 std::map<std::string, ThdCompressorRankRowPrimMeta> registerAllPrims() {
     std::map<std::string, ThdCompressorRankRowPrimMeta> result;
     registerThdCompressorRankRowPrim<Int32ThdCompressorRankRow>(result);
@@ -235,12 +235,11 @@ std::map<std::string, ThdCompressorRankRowPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, ThdCompressorRankRowPrimMeta> all_prims = registerAllPrims();
 
-// develop's ThdCompressorRankRowRegistrationOrderFinder::findCandidates: the registered names of the call's dtype
-// chain, its preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const ThdCompressorRankRowProblem&) { return {"Int32ThdCompressorRankRow"}; }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const ThdCompressorRankRowProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

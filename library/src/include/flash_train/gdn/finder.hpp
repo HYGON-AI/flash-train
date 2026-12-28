@@ -12,7 +12,7 @@
 namespace ftrain {
 namespace gdn {
 
-// develop's GdnRegistrationOrderFinder: the candidates of a call, its preferred implementation first.
+// The candidates of a call, the preferred implementation first.
 template<Kind K>
 struct GdnRegistrationOrderFinder {
     static const char* getName() { return "GdnCandidateOrder"; }

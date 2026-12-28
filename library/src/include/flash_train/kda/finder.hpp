@@ -12,8 +12,8 @@
 namespace ftrain {
 namespace kda {
 
-// develop's KdaRegistrationOrderFinder: the KDA families' selection policy, no preference beyond the
-// registration order, so a call has no candidates and takes every applicable implementation in name order.
+// The KDA families' selection policy, no preference beyond the registration order, so a call has no
+// candidates and takes every applicable implementation in name order.
 struct KdaRegistrationOrderFinder final {
     static const char* getName() { return "KdaRegistrationOrder"; }
 

@@ -88,8 +88,8 @@ __device__ __forceinline__ void genericCopyRow(std::uint16_t* output, const std:
 }
 
 // One block takes a destination row, the halo's first and the local rows behind them: its first thread finds the
-// compact row whose token the destination holds, as develop's kernel does without its parallel prefix, counting the
-// groups of the sequences before it; then every thread copies the row, or clears it.
+// compact row whose token the destination holds, counting the groups of the sequences before it; then every thread
+// copies the row, or clears it.
 __global__ __launch_bounds__(kGenericThreads) void genericCompactBwdKernel(GenericCall call) {
     const int64_t rows = static_cast<int64_t>(call.local_rows) + call.halo_rows;
     __shared__ int source_shared;

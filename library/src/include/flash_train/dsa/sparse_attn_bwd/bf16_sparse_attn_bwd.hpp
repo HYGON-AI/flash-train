@@ -88,7 +88,7 @@ bool launchBf16SparseAttnBwd(hipStream_t stream, const void* q, const void* kv, 
                              float* dkv_float, float* dsink, void* dkv, int* counters, void* packed, int T, int H,
                              int D, int V, int S, int K, float scale);
 
-// One dtype chain of the SparseAttnBwd family: the ported fused MMAC sparse
+// One dtype chain of the SparseAttnBwd family: the fused MMAC sparse
 // attention backward.
 //
 // The kernel accumulates dkv in FP32 and lets the last arriving blocks cast

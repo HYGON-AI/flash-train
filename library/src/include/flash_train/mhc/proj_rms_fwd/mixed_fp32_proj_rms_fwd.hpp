@@ -22,7 +22,7 @@ bool launchMixedFp32ProjRmsFwd(hipStream_t stream, const void* x, const void* we
                                int outputs, int reduction, float eps, void* workspace, FTrainDataType x_type,
                                FTrainDataType weight_type);
 
-// One dtype chain of the ProjRmsFwd family: the ported fused projection plus
+// One dtype chain of the ProjRmsFwd family: the fused projection plus
 // RMS factor, with caller-owned scratch for split-K.
 template<class Implementation>
 class MixedFp32ProjRmsFwdBase : public Primitive {

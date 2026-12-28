@@ -24,7 +24,7 @@ bool launchFp32IndexerTopK(hipStream_t stream, const float* input_values, const 
 void launchOrderedIndexerTopKBshd(hipStream_t stream, const float* input, const int* seq_lens, int* indices,
                                   float* values, int rows, int cols, int k, int batches, int next_n);
 
-// The IndexerTopK Primitive: the ported resource-bounded parallel top-K
+// The IndexerTopK Primitive: the resource-bounded parallel top-K
 // kernel, no workspace. Each fixed sort strategy has its own registered record.
 template<class Implementation>
 class Fp32IndexerTopKBase : public Primitive {

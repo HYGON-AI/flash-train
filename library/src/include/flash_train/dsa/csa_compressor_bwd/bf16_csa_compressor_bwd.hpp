@@ -34,7 +34,7 @@ bool launchBf16CSACompressorBwd(hipStream_t stream, const void* kv, const void* 
                                 void* grad_kv, void* grad_score, float* grad_ape, int total_comp, int num_sequences,
                                 int ratio, int head_dim, int coff, int total_tokens);
 
-// The CSACompressorBwd Primitive: the ported fused gated-pooling backward.
+// The CSACompressorBwd Primitive: the fused gated-pooling backward.
 //
 // The kernel accumulates its outputs with atomics, so the launch owns them:
 // executeImpl clears the key, score, and position-table gradients on the

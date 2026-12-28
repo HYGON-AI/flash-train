@@ -46,7 +46,7 @@ void registerGdn2ForwardPrim(std::map<std::string, Gdn2ForwardPrimMeta>& result)
                    TImpl::name());
 }
 
-// Every implementation of the GDN2 forward, in develop's registration order.
+// Every implementation of the GDN2 forward, by name.
 std::map<std::string, Gdn2ForwardPrimMeta> registerAllPrims() {
     std::map<std::string, Gdn2ForwardPrimMeta> result;
     registerGdn2ForwardPrim<gdn2::Gdn2ChunkForwardBf16>(result);
@@ -59,7 +59,7 @@ std::map<std::string, Gdn2ForwardPrimMeta> registerAllPrims() {
 const std::map<std::string, Gdn2ForwardPrimMeta> all_prims = registerAllPrims();
 
 void findHandSelectedPrims(std::vector<const char*>& names, const Gdn2ForwardProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : GdnRegistrationOrderFinder<Kind::kGdn2Forward>::findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

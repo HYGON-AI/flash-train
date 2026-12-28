@@ -70,8 +70,7 @@ class HAggregateBwdProblem final {
     Restrictions restrictions_;
 };
 
-// develop's torch layer always passed this compute type, whatever the operands' dtypes: the
-// Primitives' applicability checks read it.
+// The compute type is FP32 whatever the operands' dtypes: the Primitives' applicability checks read it.
 FTrainDataType computeType(const HAggregateBwdProblem& problem);
 
 }  // namespace mhc

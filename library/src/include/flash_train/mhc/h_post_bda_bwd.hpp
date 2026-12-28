@@ -19,8 +19,8 @@ namespace mhc {
 
 class HPostBdaBwdProblem;
 
-// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
-// own type, and all FP32 storage, or any mix, computes in FP32.
+// The compute type derived from the tensors' dtypes: uniform BF16 or FP16 storage is its own type, and all
+// FP32 storage, or any mix, computes in FP32.
 FTrainDataType computeType(const HPostBdaBwdProblem& problem);
 // One H-post BDA backward call's parameters as a support checklist: walking the getters is the whole
 // list of properties an implementation needs to decide whether it supports the call. The gradients of

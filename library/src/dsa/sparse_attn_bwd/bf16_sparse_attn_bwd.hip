@@ -15832,7 +15832,7 @@ void launchBf16SparseAttnBwdOrdered(hipStream_t stream, const void* q_ptr, const
 }  // namespace dsa
 }  // namespace ftrain
 
-// H8/D512 ordinary backward stages ported from the DSA HIP operator.
+// H8/D512 ordinary backward stages.
 
 namespace hip_dsa_h8_key {
 

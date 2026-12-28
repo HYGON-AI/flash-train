@@ -23,7 +23,7 @@ bool launchFp16HPostBdaBwd(hipStream_t stream, const void* grad_output, const vo
                            void* grad_h_res, void* grad_h_post, void* grad_bias, int batch_stride, int num_streams,
                            int channels, bool has_bias, float* bias_partials, bool stored_bias);
 
-// One dtype chain of the HPostBdaBwd family: the ported backward, whose single
+// One dtype chain of the HPostBdaBwd family: the backward, whose single
 // main launch writes all four operand gradients and whose optional second
 // launch reduces the bias gradient.
 template<class Implementation>

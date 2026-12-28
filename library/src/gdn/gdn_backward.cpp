@@ -46,7 +46,7 @@ void registerGdnBackwardPrim(std::map<std::string, GdnBackwardPrimMeta>& result)
                    TImpl::name());
 }
 
-// Every implementation of the GDN backward, in develop's registration order.
+// Every implementation of the GDN backward, by name.
 std::map<std::string, GdnBackwardPrimMeta> registerAllPrims() {
     std::map<std::string, GdnBackwardPrimMeta> result;
     registerGdnBackwardPrim<GdnChunkBackwardBf16>(result);
@@ -59,7 +59,7 @@ std::map<std::string, GdnBackwardPrimMeta> registerAllPrims() {
 const std::map<std::string, GdnBackwardPrimMeta> all_prims = registerAllPrims();
 
 void findHandSelectedPrims(std::vector<const char*>& names, const GdnBackwardProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : GdnRegistrationOrderFinder<Kind::kGdnBackward>::findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

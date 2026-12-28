@@ -12,8 +12,8 @@ namespace ftrain {
 namespace dsa {
 
 // The THD attention indices for any problem the constructor takes: a plain kernel with one thread to a
-// row, which finds the row's sequence in a binary search and lists the row's window and compressed keys
-// as develop's kernel does, a wave to a row. A Plan takes it first, before the finds add theirs.
+// row, which finds the row's sequence in a binary search and lists the row's window and compressed
+// keys, a wave to a row. A Plan takes it first, before the finds add theirs.
 class GenericThdAttentionIndices final : public Primitive {
   public:
     static const char* name() { return "GenericThdAttentionIndices"; }

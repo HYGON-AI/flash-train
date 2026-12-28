@@ -18,7 +18,7 @@ bool launchFp32DenseAttnScore(hipStream_t stream, const void* q, const void* k, 
                               float* denom, int batch, int query_length, int key_length, int query_heads, int kv_heads,
                               int head_dim, int ratio, float softmax_scale);
 
-// One dtype chain of the DenseAttnScore family: the ported MMAC dense
+// One dtype chain of the DenseAttnScore family: the MMAC dense
 // attention-score kernel, no workspace.
 class Fp32DenseAttnScore final : public Primitive {
   public:

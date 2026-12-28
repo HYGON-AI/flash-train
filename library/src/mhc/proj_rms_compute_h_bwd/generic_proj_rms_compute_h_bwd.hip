@@ -62,7 +62,7 @@ struct GenericCall final {
     float compute_h_eps;
 };
 
-// The gradient of a column's pre-activation h, off the saved activation: develop's dh.
+// The gradient of a column's pre-activation h, off the saved activation.
 __device__ float computeHDh(const GenericCall& call, std::uint64_t row, std::uint64_t column) {
     if (column < call.streams) {
         const float sig = loadElement(call.h_pre, row * call.streams + column, call.h_pre_type) - call.compute_h_eps;

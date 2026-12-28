@@ -20,7 +20,7 @@ bool launchFp16DenseAttnScoreThd(hipStream_t stream, const void* q, const void* 
                                  int query_heads, int kv_heads, int head_dim, int num_sequences, int ratio,
                                  float softmax_scale);
 
-// One dtype chain of the DenseAttnScoreThd family: the ported packed-batch
+// One dtype chain of the DenseAttnScoreThd family: the packed-batch
 // MMAC dense attention-score kernel, no workspace.
 class Fp16DenseAttnScoreThd final : public Primitive {
   public:

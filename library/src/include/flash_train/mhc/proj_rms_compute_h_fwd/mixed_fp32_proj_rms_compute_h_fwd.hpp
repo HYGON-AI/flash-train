@@ -27,7 +27,7 @@ bool launchMixedFp32ProjRmsComputeHFwd(hipStream_t stream, const void* x, const 
                                        int num_streams, int reduction, float eps, float compute_h_eps, void* workspace,
                                        FTrainDataType x_type, FTrainDataType weight_type);
 
-// One dtype chain of the ProjRmsComputeHFwd family: the ported single launch
+// One dtype chain of the ProjRmsComputeHFwd family: the single launch
 // that produces the projection, the RMS factor, and the activation split.
 template<class Implementation>
 class MixedFp32ProjRmsComputeHFwdBase : public Primitive {

@@ -20,7 +20,7 @@ bool launchBf16HPostBdaFwd(hipStream_t stream, const void* h_res, const void* re
                            const void* x, const float* bias, void* output, int batch_rows, int num_streams,
                            int channels, bool has_bias);
 
-// One dtype chain of the HPostBdaFwd family: the ported residual-mixing and
+// One dtype chain of the HPostBdaFwd family: the residual-mixing and
 // expansion forward, no workspace.
 template<class Implementation>
 class Bf16HPostBdaFwdBase : public Primitive {

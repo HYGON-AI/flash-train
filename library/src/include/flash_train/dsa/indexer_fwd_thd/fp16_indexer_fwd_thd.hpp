@@ -19,7 +19,7 @@ bool launchFp16IndexerFwdThd(hipStream_t stream, const void* q, const void* k, c
                              int total_q, int total_k, int max_seqlen_kv, int query_heads, int kv_heads, int head_dim,
                              int num_sequences, int ratio, float sm_scale);
 
-// One dtype chain of the IndexerFwdThd family: the ported packed-batch MMAC
+// One dtype chain of the IndexerFwdThd family: the packed-batch MMAC
 // indexer forward, no workspace.
 class Fp16IndexerFwdThd final : public Primitive {
   public:

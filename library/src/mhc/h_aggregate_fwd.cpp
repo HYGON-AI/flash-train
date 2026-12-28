@@ -126,7 +126,7 @@ bool HAggregateFwdProblem::hasInt32Indexing() const noexcept {
     return true;
 }
 
-// develop's torch layer always passed this compute type, whatever the operands' dtypes.
+// The torch layer always passes this compute type, whatever the operands' dtypes.
 FTrainDataType computeType(const HAggregateFwdProblem&) { return FTRAIN_DATA_TYPE_FP32; }
 
 // The Meta of an implementation of the H-aggregate forward: the entry points a Plan takes it through.
@@ -158,7 +158,7 @@ void registerHAggregateFwdPrim(std::map<std::string, HAggregateFwdPrimMeta>& res
                    TImpl::name());
 }
 
-// Every implementation of the H-aggregate forward, in develop's registration order.
+// Every implementation of the H-aggregate forward, by name.
 std::map<std::string, HAggregateFwdPrimMeta> registerAllPrims() {
     std::map<std::string, HAggregateFwdPrimMeta> result;
     registerHAggregateFwdPrim<MixedFp32HAggregateFwd>(result);
@@ -172,8 +172,7 @@ std::map<std::string, HAggregateFwdPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, HAggregateFwdPrimMeta> all_prims = registerAllPrims();
 
-// develop's HAggregateFwdRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain, its
-// preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const HAggregateFwdProblem& problem) {
     const char* base = nullptr;
     switch (computeType(problem)) {
@@ -191,7 +190,7 @@ std::vector<std::string> findCandidates(const HAggregateFwdProblem& problem) {
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const HAggregateFwdProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

@@ -16,7 +16,7 @@ template<class Implementation>
 bool launchFp32HAggregateFwd(hipStream_t stream, const void* x, const float* h_pre, void* aggregated, int batch_stride,
                              int num_streams, int channels);
 
-// One dtype chain of the HAggregateFwd family: the ported weighted
+// One dtype chain of the HAggregateFwd family: the weighted
 // aggregation, no workspace.
 template<class Implementation>
 class Fp32HAggregateFwdBase : public Primitive {

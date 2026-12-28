@@ -66,7 +66,7 @@ __device__ __forceinline__ uint64_t genericSegment(const int* prefix, uint64_t s
 }
 
 // One compressed block's window: whether it is whole, its first token, and its place in its segment. A block past
-// those the compressed prefix counts is padding: as develop's kernels do, it takes the first segment's first window.
+// those the compressed prefix counts is padding: it takes the first segment's first window.
 struct GenericWindow final {
     bool valid      = false;
     int64_t first   = 0;
@@ -146,7 +146,7 @@ __global__ __launch_bounds__(kGenericThreads) void genericCSACompressorBwdKernel
     const int64_t live = genericLive(call);
     for (uint64_t group = blockIdx.x; group < call.groups; group += gridDim.x) {
         // A block past those the prefix counts is padding: its window pools the first one in the forward, but its
-        // incoming gradient is ignored, as it is in develop's kernels.
+        // incoming gradient is ignored.
         const uint64_t block       = group * kGenericBlocksPerGroup + block_lane;
         const GenericWindow window = block < static_cast<uint64_t>(live) ? genericWindow(call, block) : GenericWindow{};
         for (uint64_t column  = wave * columns_per_wave + column_lane; column < call.head_dim;

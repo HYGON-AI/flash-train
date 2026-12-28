@@ -175,7 +175,7 @@ void registerCompactifyPrim(std::map<std::string, CompactifyPrimMeta>& result) {
                    TImpl::name());
 }
 
-// Every implementation of the compactify, in develop's registration order.
+// Every implementation of the compactify, by name.
 std::map<std::string, CompactifyPrimMeta> registerAllPrims() {
     std::map<std::string, CompactifyPrimMeta> result;
     registerCompactifyPrim<Int32Compactify>(result);
@@ -187,8 +187,7 @@ std::map<std::string, CompactifyPrimMeta> registerAllPrims() {
 // program starts; the generic one is not registered.
 const std::map<std::string, CompactifyPrimMeta> all_prims = registerAllPrims();
 
-// develop's CompactifyRegistrationOrderFinder::findCandidates: the registered names of the call's dtype chain, its
-// preferred implementation first.
+// The candidates of a call: the registered names of its dtype chain, the preferred implementation first.
 std::vector<std::string> findCandidates(const CompactifyProblem& problem) {
     const char* base = "Compactify";
     const auto preferred =
@@ -203,7 +202,7 @@ std::vector<std::string> findCandidates(const CompactifyProblem& problem) {
 }
 
 void findHandSelectedPrims(std::vector<const char*>& names, const CompactifyProblem& problem) {
-    // As develop's engine offered them: each applicable candidate, in the finder's order.
+    // Each applicable candidate, in the finder's order.
     for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }

@@ -125,8 +125,8 @@ class IndexerBwdDenseThdProblem final {
     Restrictions restrictions_;
 };
 
-// The compute type develop's torch layer derived from the tensors' dtypes: uniform BF16 or FP16 storage is its
-// own type, and all FP32 storage, or any mix, computes in FP32.
+// The compute type derived from the tensors' dtypes: uniform BF16 or FP16 storage is its own type, and all
+// FP32 storage, or any mix, computes in FP32.
 FTrainDataType computeType(const IndexerBwdDenseThdProblem& problem);
 
 }  // namespace dsa

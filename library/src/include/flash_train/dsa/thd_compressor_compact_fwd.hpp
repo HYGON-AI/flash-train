@@ -23,8 +23,8 @@ namespace dsa {
 // copied into the compact rows, group by group of ratio tokens, each from the local rows or the halo
 // rows before them and zeros where neither holds it; group_ids and positions tell each group's place in
 // its sequence, and the three prefixes count the local and the global groups of every sequence. The
-// scalars are the C API's values, which develop read as host tensors. The tensors are args' own: args
-// must outlive the Problem. Throws Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are
+// scalars are the C API's values. The tensors are args' own: args must outlive the Problem. Throws
+// Exception with FTRAIN_STATUS_INVALID_ARGUMENT when args are
 // inconsistent, such as a Tensor whose memory is null, and with FTRAIN_STATUS_OVERFLOW when a tensor's
 // byte size does not fit in uint64_t.
 class ThdCompressorCompactFwdProblem final {

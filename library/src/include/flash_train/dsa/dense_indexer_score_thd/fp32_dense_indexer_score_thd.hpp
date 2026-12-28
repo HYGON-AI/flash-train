@@ -20,7 +20,7 @@ bool launchFp32DenseIndexerScoreThd(hipStream_t stream, const void* q, const voi
                                     int query_heads, int kv_heads, int head_dim, int num_sequences, int ratio,
                                     float sm_scale);
 
-// One dtype chain of the DenseIndexerScoreThd family: the ported packed-batch
+// One dtype chain of the DenseIndexerScoreThd family: the packed-batch
 // MMAC dense indexer-score kernel, no workspace.
 class Fp32DenseIndexerScoreThd final : public Primitive {
   public:

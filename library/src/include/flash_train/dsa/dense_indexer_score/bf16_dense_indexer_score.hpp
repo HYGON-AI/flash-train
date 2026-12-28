@@ -24,7 +24,7 @@ bool launchBf16DenseIndexerScore(hipStream_t stream, const void* q, const void* 
                                  float* denom, int batch, int query_length, int key_length, int query_heads,
                                  int kv_heads, int head_dim, int ratio, float sm_scale);
 
-// One dtype chain of the DenseIndexerScore family: the ported MMAC dense
+// One dtype chain of the DenseIndexerScore family: the MMAC dense
 // indexer-score kernel, no workspace.
 template<class Implementation>
 class Bf16DenseIndexerScoreBase : public Primitive {

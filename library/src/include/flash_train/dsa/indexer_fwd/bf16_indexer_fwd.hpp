@@ -24,13 +24,13 @@ bool launchBf16IndexerFwd(hipStream_t stream, const void* q, const void* k, cons
                           int query_length, int key_length, int query_heads, int kv_heads, int head_dim, int ratio,
                           float sm_scale);
 
-// One dtype chain of the IndexerFwd family: the ported MMAC indexer-forward
+// One dtype chain of the IndexerFwd family: the MMAC indexer-forward
 // kernel launched for ports of one storage type, no workspace.
 //
 // The chain fixes both the compute type and the ports' storage type, so a
 // BF16 call never reaches the FP32 kernel and vice versa; a mixed call is
 // rejected by both and therefore needs a third implementation, exactly as
-// docs/development.md's "add an implementation" section describes.
+// library/docs/development.md's "选优" section describes.
 //
 // isApplicable checks the implementation limits. Problem keys encode every
 // operand property used by selection, including address alignment.

@@ -1,6 +1,6 @@
 ---
 name: build-hcu-wheel
-description: Build the flash-train HCU wheel with the repository build_wheel.sh entry point, including optional C++ test binaries and diagnosing missing build prerequisites.
+description: Build the flash-train HCU wheel with the repository build_wheel.sh entry point, including optional SDK test binaries and diagnosing missing build prerequisites.
 ---
 
 # Build flash-train on HCU
@@ -14,17 +14,17 @@ python3 -m pip install "scikit-build-core>=1.0" "cmake>=3.29" ninja pybind11
 PYTHON=python3 bash build_wheel.sh
 ```
 
-For C++ test binaries or custom environments:
+For SDK test binaries or custom environments:
 
 ```bash
 PYTHON=python3 DTK_ROOT=/opt/dtk bash build_wheel.sh --out-dir dist --build-tests
 ```
 
-`PYTHON` (default python), `DTK_ROOT` (default /opt/dtk), and optional `FTRAIN_AICC` select the environment. Use `--check-only` to validate without compiling. Paths are relative to the repository root. Select the Torch version in the environment before building; the script does not install or replace Torch/DTK/AICC. A missing prerequisite stops the build. Check the reported interpreter and package versions before repairing the environment.
+`PYTHON` (default python), `DTK_ROOT` (default /opt/dtk), and optional `FTRAIN_AICC` select the environment; `FTRAIN_HCU_ARCHS` (semicolon-separated, gfx938 by default) selects the architectures of the SDK's sources and `MAX_JOBS` the build parallelism. Use `--check-only` to validate without compiling. Paths are relative to the repository root. Select the Torch version in the environment before building; the script does not install or replace Torch/DTK/AICC. A missing prerequisite stops the build. Check the reported interpreter and package versions before repairing the environment.
 
-The script removes the fixed build-wheel CMake cache to avoid mixing Torch versions, explicitly enables/disables C++ tests, and builds in a temporary staging directory before copying the wheel to the output directory. Use a fresh output directory for each build and do not run concurrent builds in one checkout.
+The script builds in two steps from the repository root: the C SDK (`library/`) into `build/` with aicc as CMake's HIP compiler, then the wheel of the torch binding (`python/`) with `build-python/` as its build directory, in a temporary staging directory before copying the wheel to the output directory. It clears both build directories first so Torch versions, test options and architectures never mix. Do not run concurrent builds in one checkout.
 
-The default artifact is dist/flash_train-*.whl. With --build-tests, the C++ executable is build-wheel/bin/ftrain_test. Source the same DTK env.sh before running tests. GPU availability is required for tests, not wheel compilation.
+The default artifact is dist/flash_train-*.whl. With --build-tests, the SDK's test executables are build/bin/flash_train_test_*, run one at a time on the devices. Source the same DTK env.sh before running tests. GPU availability is required for tests, not wheel compilation.
 
 CI is defined in .github/workflows/ci.yml. It repairs the wheel version and archives the artifact. PR and manual runs test the repaired artifacts. As in BoltOPs, develop pushes build without tests and publish those artifacts; do not rebuild in the publish job. PRs and manual runs do not publish.
 

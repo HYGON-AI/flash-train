@@ -15,7 +15,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 | `findHandSelectedPrims` | 选优 | 按数据类型和形状给出候选 |
 | Primitive 的 `execute` | 启动 kernel | 填参数、选模板参数、启动一个或多个 kernel |
 
-算子之间共用的代码沿用 develop 的文件名：`FTRAIN_DSA_SUPPORTED_DEVICE` 和 `supportsArchitecture` 在 `library/src/include/flash_train/dsa/mmac_device.hpp`；多个算子共用的 wide kernel 在 `library/src/include/flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.{hpp,hip}`，函数在 `ftrain::dsa` 里，用到的算子 include 它。稀疏 indexer 反向（IndexerBwdSparse）四个数据类型的有序实现 OrderedHash、OrderedSorted 共用基类 `IndexerBwdSparseOrderedBase` 和有序 kernel，两者在 `library/src/dsa/indexer_bwd_sparse/bf16_indexer_bwd_sparse.{hpp,cpp,hip}`，FP16、FP32、Mixed 的 `.hip` include 这个头。
+算子之间共用的代码：`FTRAIN_DSA_SUPPORTED_DEVICE` 和 `supportsArchitecture` 在 `library/src/include/flash_train/dsa/mmac_device.hpp`；多个算子共用的 wide kernel 在 `library/src/include/flash_train/dsa/dense_indexer_score/fp32_dense_indexer_score.{hpp,hip}`，函数在 `ftrain::dsa` 里，用到的算子 include 它。稀疏 indexer 反向（IndexerBwdSparse）四个数据类型的有序实现 OrderedHash、OrderedSorted 共用基类 `IndexerBwdSparseOrderedBase` 和有序 kernel，两者在 `library/src/dsa/indexer_bwd_sparse/bf16_indexer_bwd_sparse.{hpp,cpp,hip}`，FP16、FP32、Mixed 的 `.hip` include 这个头。
 
 ## 2. Problem 契约
 
@@ -39,7 +39,7 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 ## 4. 选优
 
 1. 每个实现（Generic 除外）按名字注册到 `all_prims`。重名在程序启动时以 `FTRAIN_STATUS_INTERNAL_ERROR` 结束。
-2. `findHandSelectedPrims` 用 develop 对应算子的 finder 给出候选（IndexerFwd 是 `IndexerFwdRegistrationOrderFinder::findCandidates`，DenseIndexerScore 是 `DenseIndexerScoreRegistrationOrderFinder::findCandidates`）：按 q、k、w 的数据类型选一条链路，BF16 链路再按形状定首选，首选在前。它返回候选里适用的实现，顺序即候选顺序。
+2. `findHandSelectedPrims` 用算子的 finder 给出候选（如 IndexerFwd 的 `IndexerFwdRegistrationOrderFinder::findCandidates`）：按 q、k、w 的数据类型选一条链路，BF16 链路再按形状定首选，首选在前。它返回候选里适用的实现，顺序即候选顺序。
 3. 候选里没有适用的实现时，`findApplicablePrims` 列出全部适用的实现。
 4. Plan 的第 0 个固定是 Generic，其后是选出的实现，顺序即偏好顺序。Plan 里没有空指针。
 5. 每个算子有一个 Generic 实现。它不注册，必须支持 Problem 接受的任何问题；Plan 构造时检查这一点，不支持时抛 `FTRAIN_STATUS_UNSUPPORTED`。
@@ -75,11 +75,21 @@ C API 的参数构造出 Problem；每个实现按名字注册；选优从注册
 
 ## 9. 编译
 
-SDK 没有自己的构建系统，各 `.hip` 由接入方编译。`library/src/dsa/sparse_attn_bwd/bf16_sparse_attn_bwd.hip` 必须带 develop 的寄存器分配选项（develop `src/CMakeLists.txt` 的 `sparse_bwd_regalloc_options`），否则后端在该文件的 inline assembly 上报 `inline assembly requires more registers than available`：
+SDK 的根是 `library/CMakeLists.txt`，构建目录放在项目根：`cmake -S library -B build && cmake --build build`。它默认找 DTK 的 aicc 作 HIP 编译器、aillvm 的 `clang++` 作 C++ 编译器（`CMAKE_HIP_COMPILER`、`CMAKE_CXX_COMPILER` 可另行指定）；`FTRAIN_HCU_ARCHS`（默认 `gfx938`）是 `gfx936/`、`gfx938/` 目录之外的源码的架构，这两个目录下的内核各编自己的架构。选项：`FTRAIN_BUILD_SHARED_LIBS`（默认 ON）、`FTRAIN_INSTALL`（顶层默认 ON）、`FTRAIN_BUILD_TESTS`（默认 OFF）。
+
+顶层构建时构建目录本身就是一个 CMake 包：接入方 `find_package(flash_train CONFIG)`，以构建目录（`build/`）或 `cmake --install` 的前缀作 `CMAKE_PREFIX_PATH`，链接 `flash_train::flash_train`。对外头文件只有 `library/include/flash_train/` 下的 `.h`；`library/src/include/` 是 SDK 内部的，不安装，接入方不得引用。
+
+脱离 CMake 单独编译各 `.hip` 时，`library/src/dsa/sparse_attn_bwd/bf16_sparse_attn_bwd.hip` 必须带寄存器分配选项，否则后端在该文件的 inline assembly 上报 `inline assembly requires more registers than available`；CMakeLists.txt 已按源文件带上：
 
 - aicc：`-mllvm -enable-num-vgprs-768=true -mllvm -max-vgprs=256`；gfx938 再加 `-mllvm -lcr-max-depth=1 -mllvm -exhaustive-register-search=false`。
 - hipcc：`-mllvm -enable-num-vgprs-512=true`。
 
-GDN、GDN2 的 gfx938 设备代码（`library/src/gdn/gfx938/`、`library/src/gdn2/gfx938/`）用到 gfx938 的 mmop2 指令：aicc 默认打开；hipcc 要带 `-Xclang -target-feature -Xclang +mmop2-insts`。host 源里引用这两个目录下的内核头文件，编译时要加 `-I library/src/gdn -I library/src/gdn2`。`library/src/gdn/gfx936/` 是 gfx936 的同名实现，只做过编译检查（aicc `--offload-arch=gfx936`），没有 gfx936 机器可跑。
+GDN、GDN2 的 gfx938 设备代码（`library/src/gdn/gfx938/`、`library/src/gdn2/gfx938/`）用到 gfx938 的 mmop2 指令：aicc 默认打开；hipcc 要带 `-Xclang -target-feature -Xclang +mmop2-insts`。host 源里引用这两个目录下的内核头文件，CMakeLists.txt 已加 `-I library/src/gdn -I library/src/gdn2`，单独编译时要自己带。`library/src/gdn/gfx936/` 是 gfx936 的同名实现，只做过编译检查（aicc `--offload-arch=gfx936`），没有 gfx936 机器可跑。
 
-KDA 的 G2 设备代码 `library/src/kda/g2_kernels.hip`（含 `g2/` 下的内核）是 gfx936 与 gfx938 共用的一份源码。在 gfx938 上它需要编译器提供 gfx938 的原生 MMAC 内建函数（`__builtin_hcu_mmac_*_lit_lts`，DTK 26.10 起有）：更老的 DTK 会把 gfx938 的分支编成 trap，运行时探针 `g2_kernels_usable` 随即让 G2 在该设备上不适用，只剩 Generic。develop 编译该文件时带了 `HIP_ENABLE_WARP_SYNC_BUILTINS` 定义，DTK 26.10 的 aicc 与 hipcc 不带它也能编译。
+KDA 的 G2 设备代码 `library/src/kda/g2_kernels.hip`（含 `g2/` 下的内核）是 gfx936 与 gfx938 共用的一份源码。在 gfx938 上它需要编译器提供 gfx938 的原生 MMAC 内建函数（`__builtin_hcu_mmac_*_lit_lts`，DTK 26.10 起有）：更老的 DTK 会把 gfx938 的分支编成 trap，运行时探针 `g2_kernels_usable` 随即让 G2 在该设备上不适用，只剩 Generic。
+
+## 10. 测试与 benchmark
+
+- `library/tests/` 是各算子的精度验收测试（googletest）：`cmake -S library -B build -DFTRAIN_BUILD_TESTS=ON` 后 `ctest --test-dir build`。每个 `_test.cpp` 一个可执行文件、一个 ctest 用例，按 `dsa`、`mhc`、`gdn`、`kda` 分组，串行跑。
+- 公共支撑在 `library/tests/support/`。`checkPlan` 在 `FTRAIN_SKIP_FINDS=1` 下逐个跑 Plan 里的 Primitive：Generic（下标 0）对宿主参考，其余对 Generic 的输出；每次运行前清空输出与 workspace，运行后查 workspace 守卫。反向的用例带一个 prepare 步骤：先跑前向 Plan 里同下标的 Primitive 写出保存张量，反向再读，`h`、`state` 不透明，只有写它的实现能读。`Tolerance` 的 `normalized` 是对输出最大幅值的预算，GDN 与 KDA 的 G2 对 Generic 用它；不透明的输出（KDA 前向的 `h`、`state`）只判 Generic。
+- python 层只测接口与边界（`python/tests/pytorch`，`ctest --test-dir build-python`）。benchmark 在 `python/benchmark/pytorch`：装好包后从项目根运行 `PYTHONPATH=python python -m benchmark.pytorch list`、`PYTHONPATH=python python -m benchmark.pytorch run --op <算子名>`（在 `python/` 下运行时源码目录会遮蔽已安装的包）。构建见 `python/CMakeLists.txt` 和 `python/pyproject.toml`。

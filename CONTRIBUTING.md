@@ -14,28 +14,28 @@
 
 ### 开发环境
 
-- HCU 环境：DTK（含 HIP 工具链）与 HCU 卡
-- CMake ≥ 3.29、C++17 编译器
-- 可选：PyTorch（构建 Python 绑定）
+- HCU 环境：DTK（含 HIP 工具链与 aicc）与 HCU 卡
+- CMake ≥ 3.29、Ninja
+- Python ≥ 3.10 与 HCU 版 PyTorch（构建 PyTorch 绑定）
 
 ### 构建与测试
 
 ```bash
-# C 库与测试
-cmake -S . -B build \
-  -DFTRAIN_PLATFORM_HYGON_HIP=ON \
-  -DFTRAIN_BUILD_TESTS=ON \
-  -DFTRAIN_HYGON_HIP_ARCHS=gfx938 \
-  -Damd_comgr_DIR=/opt/dtk/dcc/comgr/lib64/cmake/amd_comgr \
-  -DCMAKE_TRY_COMPILE_PLATFORM_VARIABLES=amd_comgr_DIR
+# C SDK 与精度验收测试
+cmake -S library -B build -DFTRAIN_BUILD_TESTS=ON
 cmake --build build
 ctest --test-dir build
 
-# flash-train wheel（当前含 PyTorch 绑定；构建参数已写入 pyproject.toml）
-python3 -m pip wheel . --no-deps -w dist
+# PyTorch 绑定：从兄弟目录 build/ 找到 SDK；ctest 跑接口与边界测试
+cmake -S python -B build-python
+cmake --build build-python
+ctest --test-dir build-python
+
+# 一条命令构建 SDK 并打 wheel（--build-tests 同时编译 SDK 的测试）
+PYTHON=python3 bash build_wheel.sh --build-tests
 ```
 
-`amd_comgr_DIR` 请按本机 DTK 安装位置调整。Python 绑定的数值一致性测试位于 `tests/python/`。
+SDK 的默认 HIP 编译器是 DTK 的 aicc，`FTRAIN_HCU_ARCHS` 指定架构；其他安装位置的 SDK 用 `FTRAIN_ROOT`、`CMAKE_PREFIX_PATH` 或 `flash_train_DIR` 指给绑定层。基准工具在 `python/benchmark/pytorch`，测试与基准的约定见[开发指南](library/docs/development.md)第 10 节。
 
 ### 分支与 PR 流程
 
@@ -54,17 +54,16 @@ python3 -m pip wheel . --no-deps -w dist
   ```
 
 - 平台名统一使用 HCU；
-- 提交前对改动文件运行 clang-format（配置见仓库根 `.clang-format`）；
+- 提交前对改动文件运行 clang-format（配置见仓库根 `.clang-format`）；Python 代码用 ruff 格式化和检查（配置见仓库根 `ruff.toml`），只对 `python/` 运行；
 - 头文件包含分组：C++ 标准库块在前，项目头按依赖层次从低到高排列，文件自己的头放在项目头块最后。
 
 ### 测试要求
 
 新算子与新实现需同时提供：
 
-- **白盒测试**：依据实现设计，覆盖确定提供与确定禁止的行为；
-- **黑盒测试**：只依据接口注释（行为契约）设计用例，覆盖正常路径与异常条件（含各状态码的触发条件）；
-- **数值一致性**：提供 PyTorch 参考实现并接入数值一致性测试，容差与已知差异文档化。
+- **SDK 的精度验收测试**（`library/tests/`）：Generic 实现对宿主参考，其余实现对 Generic 的输出，形状与精度标准与同目录的测试一致；
+- **python 层的接口与边界测试**（`python/tests/pytorch`）：参数检查、设备与布局要求、autograd 的返回与梯度。
 
 ### 新算子接入指引
 
-添加新算子家族、向现有算子添加实现的完整步骤见 [docs/development.md](docs/development.md)。
+算子的组成、Problem 与 Primitive 的契约见[开发指南](library/docs/development.md)。

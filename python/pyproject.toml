@@ -1,3 +1,12 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# The torch binding layer's package. It builds against the C SDK (found by CMakeLists.txt, by default the
+# build tree of ../library) and against the Torch and pybind11 of the Python building it, so the wheel is
+# built without isolation from the project's root:
+#
+#     python -m pip wheel python/ --no-deps --no-build-isolation
+
 [build-system]
 requires = ["scikit-build-core>=1.0"]
 build-backend = "scikit_build_core.build"
@@ -10,16 +19,18 @@ license = "Apache-2.0"
 requires-python = ">=3.10"
 
 [tool.scikit-build]
-build-dir = "build-wheel"
+# The build directory at the project's root, the SDK's (../build) beside it. The license reaches the
+# wheel through CMakeLists.txt: it sits outside python/.
+build-dir = "../build-python"
 wheel.packages = ["flash_train"]
-wheel.license-files = ["../LICENSE.txt"]
 
+# A wheel carries no tests.
 [tool.scikit-build.cmake.define]
+FTRAIN_PYTHON_BUILD_TESTS = "OFF"
 
-
+# The version is the project's.
 [[tool.dynamic-metadata]]
 provider = "scikit_build_core.metadata.regex"
 field = "version"
 input = "../VERSION.txt"
 regex = "^(?P<value>\\S+)"
-

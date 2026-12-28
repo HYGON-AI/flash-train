@@ -16,8 +16,6 @@
 #include <flash_train/common.h>
 #include <flash_train/plan/gdn.h>
 
-#include "flash_train/device.hpp"
-
 #include "flash_train_torch/flash_train_torch.hpp"
 
 using namespace ftrain_torch;
@@ -43,7 +41,7 @@ FTrainTensor asFTrainTensor(const at::Tensor& tensor) {
                          FTRAIN_TENSOR_MAX_DIMS,
                          tensor.sizes());
     FTrainTensor result{};
-    result.memory    = tensor.data_ptr();
+    result.memory    = tensor.data_ptr() != nullptr ? tensor.data_ptr() : emptyTensorStandIn();
     result.num_dims  = static_cast<uint8_t>(tensor.dim());
     result.data_type = asFTrainDataType(tensor.scalar_type());
     for (int64_t index = 0; index < tensor.dim(); ++index) {
@@ -139,9 +137,10 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> gdnForward(const at::Tensor& q
     return {out, output_final_state ? std::optional<at::Tensor>(ht) : std::nullopt};
 }
 
-std::vector<at::Tensor> gdnBackward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& g,
-                                    const at::Tensor& beta, const at::Tensor& do_, std::optional<double> scale,
-                                    std::optional<at::Tensor> h0, std::optional<at::Tensor> dht, bool need_dh0) {
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, std::optional<at::Tensor>> gdnBackward(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& g, const at::Tensor& beta,
+    const at::Tensor& do_, std::optional<double> scale, std::optional<at::Tensor> h0, std::optional<at::Tensor> dht,
+    bool need_dh0) {
     checkOperands("gdn_backward", q, {&q, &k, &v, &g, &beta, &do_, h0 ? &*h0 : nullptr, dht ? &*dht : nullptr});
     const at::Device device  = q.device();
     const c10::Stream stream = c10::cuda::getCurrentCUDAStream(device.index()).unwrap();
@@ -152,7 +151,7 @@ std::vector<at::Tensor> gdnBackward(const at::Tensor& q, const at::Tensor& k, co
     at::Tensor dv    = emptyOnCurrentDevice(v.sizes(), v.scalar_type());
     at::Tensor dg    = emptyOnCurrentDevice(g.sizes(), g.scalar_type());
     at::Tensor dbeta = emptyOnCurrentDevice(beta.sizes(), beta.scalar_type());
-    at::Tensor dh0;
+    std::optional<at::Tensor> dh0;
     if (need_dh0) { dh0 = emptyOnCurrentDevice({q.size(0), v.size(2), q.size(3), v.size(3)}, at::kFloat); }
 
     FTrainTensor h0_tensor{}, dht_tensor{}, dh0_tensor{};
@@ -188,9 +187,7 @@ std::vector<at::Tensor> gdnBackward(const at::Tensor& q, const at::Tensor& k, co
                            ws_bytes != 0 ? workspace.data_ptr() : nullptr,
                            ws_bytes,
                            reinterpret_cast<hipStream_t>(c10::cuda::CUDAStream(stream).stream()));
-    std::vector<at::Tensor> results{dq, dk, dv, dg, dbeta};
-    if (need_dh0) { results.push_back(dh0); }
-    return results;
+    return {dq, dk, dv, dg, dbeta, dh0};
 }
 
 at::Tensor gdn2Forward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& g,
@@ -296,7 +293,7 @@ void bindGDN(py::module_& module) {
             py::arg("output_final_state") = false);
     gdn.def("gdn_backward",
             &gdnBackward,
-            "GDN backward: dq, dk, dv, dg, dbeta, and dh0 when asked for",
+            "GDN backward: dq, dk, dv, dg, dbeta, and dh0 with need_dh0, else None",
             py::arg("q"),
             py::arg("k"),
             py::arg("v"),

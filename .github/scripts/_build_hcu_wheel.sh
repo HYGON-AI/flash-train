@@ -6,25 +6,64 @@
 set -eo pipefail
 usage() {
   cat <<'HELP'
-Usage: bash .github/scripts/_build_hcu_wheel.sh [--out-dir DIR] [--build-tests] [--check-only] [--help]
-Builds library/ (the C SDK) into build/ and the wheel of python/ (the torch binding) into DIR.
-With --build-tests the SDK's tests are built too, into build/bin/flash_train_test_*.
-Requires Python >=3.10, importable HCU Torch, DTK and an executable aicc.
-Environment: PYTHON (default python), DTK_ROOT (default /opt/dtk), MAX_JOBS (build parallelism),
-             FTRAIN_AICC (optional aicc executable path), FTRAIN_HCU_ARCHS (optional ';'-separated HCU
-             architectures of the SDK's sources, gfx938 by default), FTRAIN_HIP_COMPILER (optional HIP
-             compiler for the wheel's configure).
-The environment must already be installed. This script does not install DTK/Torch/AICC.
+Usage: bash build_wheel.sh [options]
+       (.github/scripts/_build_hcu_wheel.sh takes the same options; CI runs it.)
+
+Builds the C SDK (library/) into build/, then the wheel of the torch binding (python/) into the
+output directory as flash_train-<version>.whl, both steps from the repository root. build/ and
+build-python/ are cleared first, so Torch versions, architectures and test options never mix.
+
+Options:
+  --out-dir DIR        The wheel's directory (default: dist). A relative path is taken from the
+                       repository root.
+  --arch LIST          The HCU architectures the SDK builds for, ';'- or ','-separated, for example
+                       gfx936,gfx938: overrides FTRAIN_HCU_ARCHS.
+  --build-tests        Also build the SDK's tests, build/bin/flash_train_test_*; run them on a
+                       machine with an HCU: ctest --test-dir build. googletest comes from the
+                       environment's GTest package, else is fetched from GitHub.
+  --check-only         Check the environment and exit without building.
+  --help, -h           Print this help.
+
+Environment:
+  PYTHON               The Python the wheel is built for (default: python): version 3.10 or later
+                       with its development headers, an importable HCU (HIP) build of Torch, and
+                       pip, scikit-build-core, cmake, ninja and pybind11 installed in it. It
+                       selects the wheel's Torch version.
+  DTK_ROOT             The DTK installation (default: /opt/dtk): its env.sh is sourced, and its
+                       aicc is the compiler unless FTRAIN_AICC or PATH names one.
+  MAX_JOBS             The parallelism of the SDK's build (default: nproc).
+  FTRAIN_AICC          The aicc executable. Default: aicc on PATH, else $DTK_ROOT/bin/aicc.
+  FTRAIN_HCU_ARCHS     The HCU architectures of the SDK's sources, ';'-separated (default:
+                       gfx936;gfx938;gfx946) unless --arch says otherwise. gfx946 needs a DTK with
+                       its device library, which 26.10 is not: there, name gfx936;gfx938. Kernels
+                       in a gfx936/ or gfx938/ directory build for their own architecture.
+  FTRAIN_HIP_COMPILER  The HIP compiler of the wheel's configure (optional). Default: a wrapper
+                       of aicc: Torch's CMake re-enables HIP with $HIP_CLANG_PATH/dcc and
+                       discards a configure whose compiler differs from it, so one given here
+                       has to be that dcc.
+  FTRAIN_ROOT          Read by the wheel's configure, not by this script (optional). When set,
+                       the wheel binds to the SDK at that installed prefix or build tree
+                       instead of build/.
+
+The SDK builds Release as a shared library; the wheel's build type is scikit-build-core's
+cmake.build-type setting (Release). Exit status 2 is a wrong invocation, 1 a missing
+prerequisite. The environment must already be installed: nothing here installs or replaces
+DTK, Torch or AICC.
 HELP
 }
 out_dir=dist
 check_only=0
 build_tests=OFF
+# The architectures: --arch's list, else FTRAIN_HCU_ARCHS, else the SDK's default.
+archs="${FTRAIN_HCU_ARCHS:-}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --out-dir)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then echo "ERROR: --out-dir requires a directory" >&2; exit 2; fi
       out_dir="$2"; shift 2 ;;
+    --arch)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then echo "ERROR: --arch requires a list of architectures" >&2; exit 2; fi
+      archs="$2"; shift 2 ;;
     --build-tests) build_tests=ON; shift ;;
     --check-only) check_only=1; shift ;;
     --help|-h) usage; exit 0 ;;
@@ -108,12 +147,13 @@ mkdir -p "$out_dir"
 staging_dir=$(mktemp -d)
 trap 'rm -rf -- "$staging_dir"' EXIT
 aicc_exe="${FTRAIN_AICC:-$(command -v aicc || echo "$DTK_ROOT/bin/aicc")}"
+archs="${archs//,/;}"
 arch_args=()
-if [[ -n "${FTRAIN_HCU_ARCHS:-}" ]]; then
-  arch_args+=("-DFTRAIN_HCU_ARCHS=$FTRAIN_HCU_ARCHS")
+if [[ -n "$archs" ]]; then
+  arch_args+=("-DFTRAIN_HCU_ARCHS=$archs")
 fi
 # The SDK: aicc compiles its HIP sources as CMake's HIP compiler, with no Torch in the configure.
-printf 'SDK architectures: %s\n' "${FTRAIN_HCU_ARCHS:-gfx938}"
+printf 'SDK architectures: %s\n' "${archs:-gfx936;gfx938;gfx946}"
 cmake -S library -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_COMPILER="$aicc_exe" -DFTRAIN_BUILD_TESTS="$build_tests" "${arch_args[@]}"
 cmake --build build --parallel "${MAX_JOBS:-$(nproc)}"

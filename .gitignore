@@ -8,7 +8,7 @@ build-local
 __pycache__/
 *.pyc
 dist/
-docs/benchmarks/*.png
+results/
 build-*/
 build-wheel/
 output/

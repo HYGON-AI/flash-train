@@ -5,16 +5,16 @@
 // device-side helpers the host runner needs so that no step synchronizes with the host:
 // the varlen chunk tables built from cu_seqlens, and the chunk-end gate gather (Gn).
 #include "g2/g2_common.h"
-#include "g2/g2_head.cuh"
-#include "g2/g2_fwd_intra.cuh"
-#include "g2/g2_fwd_intra2.cuh"
-#include "g2/g2_fwd_prep.cuh"
-#include "g2/g2_fwd_v8.cuh"
-#include "g2/g2_engine.cuh"
-#include "g2/g2_wu.cuh"
-#include "g2/g2_dav.cuh"
-#include "g2/g2_wy.cuh"
-#include "g2/g2_bwd_tail.cuh"
+#include "g2/g2_head.hpp"
+#include "g2/g2_fwd_intra.hpp"
+#include "g2/g2_fwd_intra2.hpp"
+#include "g2/g2_fwd_prep.hpp"
+#include "g2/g2_fwd_v8.hpp"
+#include "g2/g2_engine.hpp"
+#include "g2/g2_wu.hpp"
+#include "g2/g2_dav.hpp"
+#include "g2/g2_wy.hpp"
+#include "g2/g2_bwd_tail.hpp"
 
 namespace g2 {
 namespace {

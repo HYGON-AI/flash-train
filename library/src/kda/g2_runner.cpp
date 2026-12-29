@@ -98,10 +98,17 @@ namespace {
 constexpr double kRcpLn2       = 1.4426950216;
 constexpr std::uint64_t kAlign = 256;
 
-// Bump allocator over the caller's workspace; with a null base it only measures.
+// Bump allocator over the caller's workspace; aligns any base pointer up to kAlign so callers need
+// not provide aligned workspace memory. With a null base it only measures.
 class Arena {
   public:
-    explicit Arena(void* base) noexcept : base_(static_cast<char*>(base)) {}
+    explicit Arena(void* base) noexcept {
+        if (base != nullptr) {
+            const auto addr    = reinterpret_cast<std::uintptr_t>(base);
+            const auto aligned = (addr + kAlign - 1) & ~(static_cast<std::uintptr_t>(kAlign) - 1);
+            base_              = reinterpret_cast<char*>(aligned);
+        }
+    }
 
     void* take(std::uint64_t bytes) noexcept {
         offset_  = (offset_ + kAlign - 1) / kAlign * kAlign;
@@ -109,10 +116,12 @@ class Arena {
         offset_ += bytes;
         return p;
     }
-    std::uint64_t used() const noexcept { return (offset_ + kAlign - 1) / kAlign * kAlign; }
+    std::uint64_t used() const noexcept {
+        return offset_ == 0 ? 0 : ((offset_ + kAlign - 1) / kAlign * kAlign) + (kAlign - 1);
+    }
 
   private:
-    char* base_;
+    char* base_           = nullptr;
     std::uint64_t offset_ = 0;
 };
 

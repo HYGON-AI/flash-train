@@ -36,12 +36,6 @@ DECAY_LOWER_BOUND = -5.0
 SAVE_H_MAX_HEADS = 64
 
 
-def _align16(x):
-    if x is not None and x.numel() > 0 and (x.data_ptr() & 15):
-        return x.clone(memory_format=torch.contiguous_format)
-    return x
-
-
 def _thd(x, name):
     if x.dim() == 4:
         if x.shape[0] != 1:
@@ -123,9 +117,6 @@ class _KdaFunction(torch.autograd.Function):
         # its backward recomputes the recurrence.
         square128 = q.shape[-1] == 128 and v.shape[-1] == 128
         save_h, keep = save_h and square128, keep and square128
-        q, k, v, g = _align16(q), _align16(k), _align16(v), _align16(g)
-        beta, a_log, dt_bias = _align16(beta), _align16(a_log), _align16(dt_bias)
-        cu_seqlens, initial_state = _align16(cu_seqlens), _align16(initial_state)
         o, q_rstd, k_rstd, aqk, akk, qn, kn, h, state, final_state, _ws = _kda_forward(
             q,
             k,
@@ -177,8 +168,8 @@ class _KdaFunction(torch.autograd.Function):
         want_dh0 = ctx.needs_input_grad[13]
         if d_o is None:
             d_o = torch.zeros_like(v)
-        d_o = _align16(d_o.contiguous())
-        dht = _align16(d_ht.float().contiguous()) if d_ht is not None else None
+        d_o = d_o.contiguous()
+        dht = d_ht.float().contiguous() if d_ht is not None else None
         dq, dk, dv, dg, dbeta, da_log, ddt_bias, dh0, *_cp = _kda_backward(
             d_o,
             q,
@@ -478,9 +469,6 @@ class _KdaCpFunction(torch.autograd.Function):
         # its backward recomputes the recurrence.
         square128 = K == 128 and V == 128
         save_h, keep = save_h and square128, keep and square128
-        q, k, v, g = _align16(q), _align16(k), _align16(v), _align16(g)
-        beta, a_log, dt_bias = _align16(beta), _align16(a_log), _align16(dt_bias)
-        cu_seqlens = _align16(cu_seqlens)
         args = (q, k, v, g, beta, a_log, dt_bias, cu_seqlens)
         base = dict(scale=scale, lower_bound=lower_bound, gate_in_kernel=gate, l2norm_qk=l2norm)
         # Phase 1: the preprocessing (which phases 2 and 3 reuse) plus a state-only recurrence --
@@ -584,7 +572,7 @@ class _KdaCpFunction(torch.autograd.Function):
         ) = ctx.saved_tensors
         if d_o is None:
             d_o = torch.zeros_like(v)
-        d_o = _align16(d_o.contiguous())
+        d_o = d_o.contiguous()
         args = (
             d_o,
             q,

@@ -16,7 +16,7 @@
 //   Wn  [BH][NT][r4][kt8][lane][4]   A(m=t,d=k)     Kn [BH][NT][kt8][rt4][lane][4]  B(d=t,n=k)
 //   Un  [BH][NT][r4][VT8][lane][4]   C(m=t,n=v)     Gn [BH][NT][kt8][q4][e4] fp32  (k=16kt+q+4e)
 //   Hn  [BH][NT][VT8][KT8][lane][4]  C(m=v,n=k)     Vn like Un
-// Block order is (B, H, NT): head-major, chunk-minor.  P3 in g2_wy.cuh uses (NT, H).
+// Block order is (B, H, NT): head-major, chunk-minor.  P3 in g2_wy.hpp uses (NT, H).
 #include "g2_common.h"
 
 #include <type_traits>

@@ -3,7 +3,7 @@
 //
 // Vendored from the hip_kda G2 kernels (csrc/g2); kept byte-aligned with upstream.
 // clang-format off
-// p3_wy_s4 kernel body, included twice by g2_wy.cuh (production step G2_P4_STEP and the
+// p3_wy_s4 kernel body, included twice by g2_wy.hpp (production step G2_P4_STEP and the
 // step-0 reference).  It must stay textually inside the __global__ function: moving the
 // same body into an inlined __device__ function template cost the step-0/1 builds 7/32
 // VGPR spills (P4', measured) -- hence the include instead of a function template.

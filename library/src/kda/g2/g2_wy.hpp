@@ -320,7 +320,7 @@ extern "C" int g2_wy(const void* q_kgb, const void* k, const void* v_vb, const v
 //   * the p3 epilogue (A^T(-dw)) and the intra terms share ONE kt loop that reads
 //     dq_P3/dk_K/dg_K back (same lane wrote them) and writes the final dq/dk/dg once;
 //     db is written once (P3 part + intra part).
-#include "g2_intra_pi.cuh"
+#include "g2_intra_pi.hpp"
 
 namespace g2 {
 
@@ -364,7 +364,7 @@ __device__ __forceinline__ void s4_tail(const WyS4Params& p, S4Smem& sm, const v
     float *dq_ = p.dq + cb, *dk_ = p.dk + cb, *dg_ = p.dg + cb;
     const float* aq_ = p.dAqk + cbA;
 
-    // A fragments (see g2_intra_pi.cuh): dAkk own row = the dA-stage registers (already
+    // A fragments (see g2_intra_pi.hpp): dAkk own row = the dA-stage registers (already
     // zero for j >= i), transposed rows from the LDS copy; dAqk from global, FLA masks
     f4 aqA[A + 1], aqB[4 - A], akB[4 - A];
     #pragma unroll

@@ -4,11 +4,7 @@
 // The KDA forward's Primitives against the reference: the whole call and the single-call
 // context-parallel phases 1, 4 and 6, every judged output of every case.
 
-#include <algorithm>
-#include <cstddef>
 #include <cstdint>
-#include <string>
-#include <tuple>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -270,213 +266,93 @@ TEST_P(KdaForwardTest, MatchesReference) {
 INSTANTIATE_TEST_SUITE_P(Cases, KdaForwardTest, testing::ValuesIn(kCases),
                          [](const testing::TestParamInfo<KdaForwardTest::ParamType>& info) { return info.param.name; });
 
-// A device tensor whose base pointer is shifted by offset_bytes (e.g. 4 or 8 bytes) to exercise
-// non-16B-aligned contiguous slices such as Megatron headwise CP2 A_log[2:4].
-class ShiftedTensor final {
-  public:
-    ShiftedTensor(std::vector<std::uint32_t> dims, FTrainDataType type, std::size_t offset_bytes)
-        : dims_(std::move(dims)), type_(type), offset_(offset_bytes), payload_(count(dims_) * elementSize(type_)),
-          buffer_(offset_ + payload_) {}
-
-    FTrainTensor view() const {
-        FTrainTensor tensor{};
-        tensor.memory = static_cast<char*>(buffer_.get()) + offset_;
-        std::copy(dims_.begin(), dims_.end(), tensor.dims);
-        tensor.data_type = type_;
-        tensor.num_dims  = static_cast<std::uint8_t>(dims_.size());
-        return tensor;
-    }
-    FTrainDataType type() const { return type_; }
-
-    void setHost(Bytes bytes) {
-        EXPECT_EQ(bytes.size(), payload_);
-        host_ = std::move(bytes);
-    }
-    void setHost(const std::vector<float>& values) { setHost(encode(values, type_)); }
-    void upload() const {
-        ASSERT_EQ(host_.size(), payload_);
-        ASSERT_EQ(hipMemcpy(static_cast<char*>(buffer_.get()) + offset_, host_.data(), payload_, hipMemcpyHostToDevice),
-                  hipSuccess);
-    }
-    void blank() const {
-        const Bytes s = sentinelBytes(count(dims_), type_);
-        ASSERT_EQ(hipMemcpy(static_cast<char*>(buffer_.get()) + offset_, s.data(), payload_, hipMemcpyHostToDevice),
-                  hipSuccess);
-    }
-    Bytes download() const {
-        Bytes out(payload_);
-        EXPECT_EQ(hipMemcpy(out.data(), static_cast<char*>(buffer_.get()) + offset_, payload_, hipMemcpyDeviceToHost),
-                  hipSuccess);
-        return out;
-    }
-
-  private:
-    static std::size_t count(const std::vector<std::uint32_t>& dims) {
-        std::size_t n = 1;
-        for (const std::uint32_t d : dims) { n *= d; }
-        return n;
-    }
-
-    std::vector<std::uint32_t> dims_;
-    FTrainDataType type_;
-    std::size_t offset_;
-    std::size_t payload_;
-    DeviceBuffer buffer_;
-    Bytes host_;
-};
-
 TEST(KdaForwardUnalignedTest, ScalarPortsAndWorkspaceMatchReference) {
     const kda::Shape s{
         128, 2, 128, 128, {0, 64, 128}
     };
     const kda::Options o{true, true, false, true};
-    const int n                     = kda::seqs(s);
-    const Tolerance against_generic = kda::againstGeneric();
-
     const kda::Inputs in   = kda::draw(s, FTRAIN_DATA_TYPE_BF16, o, false, 101);
     const kda::Forward ref = kda::forward(s, in, o);
 
-    DeviceTensor q_device({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16);
-    DeviceTensor k_device({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16);
-    DeviceTensor v_device({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16);
-    DeviceTensor g_device({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16);
-    DeviceTensor dt_bias_device({s.h, s.k}, FTRAIN_DATA_TYPE_FP32);
-    DeviceTensor o_device({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16);
-    DeviceTensor aqk_device({s.t, s.h, 64}, FTRAIN_DATA_TYPE_BF16);
-    DeviceTensor akk_device({s.t, s.h, 64}, FTRAIN_DATA_TYPE_BF16);
-    DeviceTensor final_device({static_cast<std::uint32_t>(n), s.h, s.k, s.v}, FTRAIN_DATA_TYPE_FP32);
-    q_device.setHost(in.q);
-    k_device.setHost(in.k);
-    v_device.setHost(in.v);
-    g_device.setHost(in.g);
-    dt_bias_device.setHost(in.dt_bias);
+    DeviceTensor q({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16), k({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16),
+        v({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16), g({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16),
+        dt_bias({s.h, s.k}, FTRAIN_DATA_TYPE_FP32), out({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16),
+        aqk({s.t, s.h, 64}, FTRAIN_DATA_TYPE_BF16), akk({s.t, s.h, 64}, FTRAIN_DATA_TYPE_BF16),
+        fin({static_cast<std::uint32_t>(kda::seqs(s)), s.h, s.k, s.v}, FTRAIN_DATA_TYPE_FP32);
+    q.setHost(in.q);
+    k.setHost(in.k);
+    v.setHost(in.v);
+    g.setHost(in.g);
+    dt_bias.setHost(in.dt_bias);
 
-    ShiftedTensor beta_device({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 8);
-    ShiftedTensor a_log_device({s.h}, FTRAIN_DATA_TYPE_FP32, 8);
-    ShiftedTensor cu_device({static_cast<std::uint32_t>(s.cu.size())}, FTRAIN_DATA_TYPE_INT32, 4);
-    ShiftedTensor qrst_device({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 4);
-    ShiftedTensor krst_device({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 12);
-    beta_device.setHost(in.beta);
-    a_log_device.setHost(in.a_log);
-    cu_device.setHost(toBytes(s.cu));
+    kda::ShiftedTensor beta({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 8), a_log({s.h}, FTRAIN_DATA_TYPE_FP32, 8),
+        cu({static_cast<std::uint32_t>(s.cu.size())}, FTRAIN_DATA_TYPE_INT32, 4),
+        qrst({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 4), krst({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 12);
+    beta.setHost(in.beta);
+    a_log.setHost(in.a_log);
+    cu.setHost(toBytes(s.cu));
 
-    const FTrainTensor a_log_view   = a_log_device.view();
-    const FTrainTensor dt_bias_view = dt_bias_device.view();
-    const FTrainTensor cu_view      = cu_device.view();
-    const FTrainTensor qrst_view    = qrst_device.view();
-    const FTrainTensor krst_view    = krst_device.view();
-    const FTrainTensor final_view   = final_device.view();
-    ASSERT_NE(reinterpret_cast<std::uintptr_t>(a_log_view.memory) % 16, 0u);
-    ASSERT_NE(reinterpret_cast<std::uintptr_t>(beta_device.view().memory) % 16, 0u);
-    ASSERT_NE(reinterpret_cast<std::uintptr_t>(cu_view.memory) % 16, 0u);
+    const FTrainTensor a_log_v = a_log.view(), dt_bias_v = dt_bias.view(), cu_v = cu.view(), qrst_v = qrst.view(),
+                       krst_v = krst.view(), fin_v = fin.view();
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(a_log_v.memory) % 16, 0u);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(beta.view().memory) % 16, 0u);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(cu_v.memory) % 16, 0u);
 
     PlanApi::Args args{};
-    args.q           = q_device.view();
-    args.k           = k_device.view();
-    args.v           = v_device.view();
-    args.g           = g_device.view();
-    args.beta        = beta_device.view();
-    args.a_log       = &a_log_view;
-    args.dt_bias     = &dt_bias_view;
-    args.cu_seqlens  = &cu_view;
-    args.o           = o_device.view();
-    args.q_rstd      = &qrst_view;
-    args.k_rstd      = &krst_view;
-    args.aqk         = aqk_device.view();
-    args.akk         = akk_device.view();
-    args.final_state = &final_view;
+    args.q           = q.view();
+    args.k           = k.view();
+    args.v           = v.view();
+    args.g           = g.view();
+    args.beta        = beta.view();
+    args.a_log       = &a_log_v;
+    args.dt_bias     = &dt_bias_v;
+    args.cu_seqlens  = &cu_v;
+    args.o           = out.view();
+    args.q_rstd      = &qrst_v;
+    args.k_rstd      = &krst_v;
+    args.aqk         = aqk.view();
+    args.akk         = akk.view();
+    args.final_state = &fin_v;
     args.attributes  = FTrainKDAAttributes{0.125F, -1.0F, 1, 1, 0};
 
-    PlanApi::Plan plan = nullptr;
-    ASSERT_EQ(PlanApi::create(&plan, &args), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
-    std::uint32_t count = 0;
-    ASSERT_EQ(PlanApi::count(plan, &count), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
-    ASSERT_GT(count, 0u);
-
-    std::vector<const char*> names(count, nullptr);
-    std::vector<std::uint64_t> bytes(count, 0);
-    std::string listing;
-    for (std::uint32_t index = 0; index < count; ++index) {
-        ASSERT_EQ(PlanApi::name(plan, index, &names[index]), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
-        ASSERT_EQ(PlanApi::workspace(plan, index, &bytes[index]), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
-        listing += std::string(index ? " " : "") + names[index];
-    }
-    testing::Test::RecordProperty("primitives", listing);
-
-    constexpr std::size_t kWsOffset = 4;
-    constexpr std::size_t kWsGuard  = 4096;
-    const std::uint64_t max_ws      = *std::max_element(bytes.begin(), bytes.end());
-    DeviceBuffer ws_buf(max_ws ? kWsOffset + max_ws + kWsGuard : 0);
-
-    const Bytes ref_o    = kda::encodeReference(ref.out, FTRAIN_DATA_TYPE_BF16);
-    const Bytes ref_fin  = kda::encodeReference(ref.final, FTRAIN_DATA_TYPE_FP32);
-    const Bytes ref_qrst = kda::encodeReference(ref.qrst, FTRAIN_DATA_TYPE_FP32);
-    const Bytes ref_krst = kda::encodeReference(ref.krst, FTRAIN_DATA_TYPE_FP32);
-    const Bytes ref_aqk  = kda::encodeReference(ref.aqk, FTRAIN_DATA_TYPE_BF16);
-    const Bytes ref_akk  = kda::encodeReference(ref.akk, FTRAIN_DATA_TYPE_BF16);
-    std::vector<Bytes> generic;
-
-    for (std::uint32_t index = 0; index < count; ++index) {
-        SCOPED_TRACE(names[index]);
-        o_device.blank();
-        aqk_device.blank();
-        akk_device.blank();
-        final_device.blank();
-        qrst_device.blank();
-        krst_device.blank();
-        q_device.upload();
-        k_device.upload();
-        v_device.upload();
-        g_device.upload();
-        dt_bias_device.upload();
-        beta_device.upload();
-        a_log_device.upload();
-        cu_device.upload();
-
-        void* ws_ptr = nullptr;
-        if (bytes[index] > 0) {
-            ws_ptr = static_cast<char*>(ws_buf.get()) + kWsOffset;
-            ASSERT_NE(reinterpret_cast<std::uintptr_t>(ws_ptr) % 16, 0u);
-            ASSERT_EQ(hipMemset(ws_ptr, 0xA5, bytes[index]), hipSuccess);
-            ASSERT_EQ(hipMemset(static_cast<char*>(ws_ptr) + bytes[index], 0x5A, kWsGuard), hipSuccess);
-        }
-        ASSERT_EQ(PlanApi::execute(plan, index, ws_ptr, bytes[index], nullptr), FTRAIN_STATUS_SUCCESS)
-            << ftrainGetLastMessage();
-        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-        if (bytes[index] > 0) {
-            const Bytes all = ws_buf.download();
-            for (std::size_t i = 0; i < kWsGuard; ++i) {
-                ASSERT_EQ(all[kWsOffset + bytes[index] + i], 0x5A)
-                    << names[index] << " wrote past its unaligned workspace at +" << i;
-            }
-        }
-
-        const std::vector<Bytes> actual = {o_device.download(),
-                                           final_device.download(),
-                                           qrst_device.download(),
-                                           krst_device.download(),
-                                           aqk_device.download(),
-                                           akk_device.download()};
-        if (index == 0) { generic = actual; }
-        const std::vector<std::tuple<const char*, FTrainDataType, const Bytes*>> checks = {
-            {"o",      FTRAIN_DATA_TYPE_BF16, &ref_o   },
-            {"final",  FTRAIN_DATA_TYPE_FP32, &ref_fin },
-            {"q_rstd", FTRAIN_DATA_TYPE_FP32, &ref_qrst},
-            {"k_rstd", FTRAIN_DATA_TYPE_FP32, &ref_krst},
-            {"aqk",    FTRAIN_DATA_TYPE_BF16, &ref_aqk },
-            {"akk",    FTRAIN_DATA_TYPE_BF16, &ref_akk },
-        };
-        for (std::size_t i = 0; i < checks.size(); ++i) {
-            const auto& [label, dtype, ref_bytes] = checks[i];
-            const std::string what                = std::string(names[index]) + ": " + label;
-            if (index == 0) {
-                compareBytes(actual[i], *ref_bytes, dtype, kda::referenceBudget(dtype), what);
-            } else {
-                compareBytes(actual[i], generic[i], dtype, against_generic, what);
-            }
-        }
-    }
-    EXPECT_EQ(PlanApi::destroy(plan), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+    kda::checkUnalignedPlan<PlanApi>(args,
+                                     {
+    },
+                                     [&] {
+                                         for (DeviceTensor* d : {&out, &aqk, &akk, &fin}) { d->blank(); }
+                                         qrst.blank();
+                                         krst.blank();
+                                         for (DeviceTensor* d : {&q, &k, &v, &g, &dt_bias}) { d->upload(); }
+                                         beta.upload();
+                                         a_log.upload();
+                                         cu.upload();
+                                     },
+                                     {
+                                         {"o",
+                                          FTRAIN_DATA_TYPE_BF16,
+                                          kda::encodeReference(ref.out, FTRAIN_DATA_TYPE_BF16),
+                                          [&] { return out.download(); }},
+                                         {"final",
+                                          FTRAIN_DATA_TYPE_FP32,
+                                          kda::encodeReference(ref.final, FTRAIN_DATA_TYPE_FP32),
+                                          [&] { return fin.download(); }},
+                                         {"q_rstd",
+                                          FTRAIN_DATA_TYPE_FP32,
+                                          kda::encodeReference(ref.qrst, FTRAIN_DATA_TYPE_FP32),
+                                          [&] { return qrst.download(); }},
+                                         {"k_rstd",
+                                          FTRAIN_DATA_TYPE_FP32,
+                                          kda::encodeReference(ref.krst, FTRAIN_DATA_TYPE_FP32),
+                                          [&] { return krst.download(); }},
+                                         {"aqk",
+                                          FTRAIN_DATA_TYPE_BF16,
+                                          kda::encodeReference(ref.aqk, FTRAIN_DATA_TYPE_BF16),
+                                          [&] { return aqk.download(); }},
+                                         {"akk",
+                                          FTRAIN_DATA_TYPE_BF16,
+                                          kda::encodeReference(ref.akk, FTRAIN_DATA_TYPE_BF16),
+                                          [&] { return akk.download(); }},
+                                     });
 }
 
 }  // namespace

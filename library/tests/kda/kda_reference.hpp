@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <vector>
 
 #include "device.hpp"
@@ -647,6 +649,124 @@ struct JudgedGradient final {
 // The reference gradient of a judged one, in its dtype.
 inline Bytes referenceOf(const Gradients& gradients, const JudgedGradient& judged) {
     return encodeReference(gradients.*(judged.member), judged.type);
+}
+
+// A device tensor shifted by offset_bytes to exercise non-16B-aligned contiguous slices (e.g. A_log[2:4]).
+class ShiftedTensor final {
+  public:
+    ShiftedTensor(std::vector<std::uint32_t> dims, FTrainDataType type, std::size_t offset_bytes)
+        : dims_(std::move(dims)), type_(type), offset_(offset_bytes), payload_(count(dims_) * elementSize(type_)),
+          buffer_(offset_ + payload_) {}
+
+    FTrainTensor view() const {
+        FTrainTensor tensor{};
+        tensor.memory = static_cast<char*>(buffer_.get()) + offset_;
+        std::copy(dims_.begin(), dims_.end(), tensor.dims);
+        tensor.data_type = type_;
+        tensor.num_dims  = static_cast<std::uint8_t>(dims_.size());
+        return tensor;
+    }
+    void setHost(Bytes bytes) {
+        EXPECT_EQ(bytes.size(), payload_);
+        host_ = std::move(bytes);
+    }
+    void setHost(const std::vector<float>& values) { setHost(encode(values, type_)); }
+    void upload() const {
+        ASSERT_EQ(host_.size(), payload_);
+        ASSERT_EQ(hipMemcpy(static_cast<char*>(buffer_.get()) + offset_, host_.data(), payload_, hipMemcpyHostToDevice),
+                  hipSuccess);
+    }
+    void blank() const {
+        const Bytes s = sentinelBytes(count(dims_), type_);
+        ASSERT_EQ(hipMemcpy(static_cast<char*>(buffer_.get()) + offset_, s.data(), payload_, hipMemcpyHostToDevice),
+                  hipSuccess);
+    }
+    Bytes download() const {
+        Bytes out(payload_);
+        EXPECT_EQ(hipMemcpy(out.data(), static_cast<char*>(buffer_.get()) + offset_, payload_, hipMemcpyDeviceToHost),
+                  hipSuccess);
+        return out;
+    }
+
+  private:
+    static std::size_t count(const std::vector<std::uint32_t>& dims) {
+        std::size_t n = 1;
+        for (const std::uint32_t d : dims) { n *= d; }
+        return n;
+    }
+
+    std::vector<std::uint32_t> dims_;
+    FTrainDataType type_;
+    std::size_t offset_;
+    std::size_t payload_;
+    DeviceBuffer buffer_;
+    Bytes host_;
+};
+
+struct UnalignedExpected final {
+    const char* what;
+    FTrainDataType type;
+    Bytes reference;
+    std::function<Bytes()> download;
+};
+
+// Runs every Primitive in a Plan with a +4B unaligned workspace pointer and trailing guard check.
+template<typename Api>
+void checkUnalignedPlan(const typename Api::Args& args, const std::function<void(std::uint32_t)>& prepare,
+                        const std::function<void()>& reset_io, const std::vector<UnalignedExpected>& expected) {
+    typename Api::Plan plan = nullptr;
+    ASSERT_EQ(Api::create(&plan, &args), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+    std::uint32_t count = 0;
+    ASSERT_EQ(Api::count(plan, &count), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+    ASSERT_GT(count, 0u);
+    std::vector<const char*> names(count, nullptr);
+    std::vector<std::uint64_t> bytes(count, 0);
+    std::string listing;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        ASSERT_EQ(Api::name(plan, i, &names[i]), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+        ASSERT_EQ(Api::workspace(plan, i, &bytes[i]), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+        listing += std::string(i ? " " : "") + names[i];
+    }
+    testing::Test::RecordProperty("primitives", listing);
+
+    constexpr std::size_t kWsOffset = 4, kWsGuard = 4096;
+    const std::uint64_t max_ws = *std::max_element(bytes.begin(), bytes.end());
+    DeviceBuffer ws_buf(max_ws ? kWsOffset + max_ws + kWsGuard : 0);
+    std::vector<Bytes> generic;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        SCOPED_TRACE(names[i]);
+        if (prepare) { prepare(i); }
+        reset_io();
+        void* ws_ptr = nullptr;
+        if (bytes[i] > 0) {
+            ws_ptr = static_cast<char*>(ws_buf.get()) + kWsOffset;
+            ASSERT_NE(reinterpret_cast<std::uintptr_t>(ws_ptr) % 16, 0u);
+            ASSERT_EQ(hipMemset(ws_ptr, 0xA5, bytes[i]), hipSuccess);
+            ASSERT_EQ(hipMemset(static_cast<char*>(ws_ptr) + bytes[i], 0x5A, kWsGuard), hipSuccess);
+        }
+        ASSERT_EQ(Api::execute(plan, i, ws_ptr, bytes[i], nullptr), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+        ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+        if (bytes[i] > 0) {
+            const Bytes all = ws_buf.download();
+            for (std::size_t g = 0; g < kWsGuard; ++g) {
+                ASSERT_EQ(all[kWsOffset + bytes[i] + g], 0x5A) << names[i] << " wrote past unaligned workspace +" << g;
+            }
+        }
+        std::vector<Bytes> actual;
+        actual.reserve(expected.size());
+        for (const auto& e : expected) { actual.push_back(e.download()); }
+        if (i == 0) { generic = actual; }
+        for (std::size_t k = 0; k < expected.size(); ++k) {
+            const std::string what = std::string(names[i]) + ": " + expected[k].what;
+            if (i == 0) {
+                compareBytes(
+                    actual[k], expected[k].reference, expected[k].type, referenceBudget(expected[k].type), what);
+            } else {
+                compareBytes(actual[k], generic[k], expected[k].type, againstGeneric(), what);
+            }
+        }
+    }
+    EXPECT_EQ(Api::destroy(plan), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
 }
 
 }  // namespace kda

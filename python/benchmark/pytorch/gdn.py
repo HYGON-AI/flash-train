@@ -84,7 +84,7 @@ register(
 
 def _gdn_backward_args(shape, dtype):
     q, k, v, g, beta = _gdn_args(shape, dtype)
-    do = _rand((1, shape[0], shape[2], shape[3]), torch.float32, _generator())
+    do = _rand((1, shape[0], shape[2], shape[3]), dtype, _generator())
     return (q, k, v, g, beta, do)
 
 
@@ -142,7 +142,7 @@ register(
 
 def _gdn2_backward_args(shape, dtype):
     q, k, v, g, b, w = _gdn2_args(shape, dtype)
-    do = _rand((1, shape[0], shape[2], shape[3]), torch.float32, _generator())
+    do = _rand((1, shape[0], shape[2], shape[3]), dtype, _generator())
     return (q, k, v, g, b, w, do)
 
 

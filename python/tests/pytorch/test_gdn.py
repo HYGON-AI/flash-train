@@ -102,8 +102,10 @@ def test_gdn2_forward_backward_outputs(dtype):
     assert out.shape == v.shape and out.dtype == q.dtype
     do = _rand(v.shape, dtype, 103)
     dq, dk, dv, dg, db, dw = gdn2_backward(q=q, k=k, v=v, g=g, b=b_, w=w_, do=do, scale=0.125)
-    for grad, source in zip((dq, dk, dv, dg, db, dw), (q, k, v, g, b_, w_)):
-        assert grad.shape == source.shape and grad.dtype == source.dtype
+    for grad, source, expected_dtype in zip(
+        (dq, dk, dv, dg, db, dw), (q, k, v, g, b_, w_), (q.dtype, k.dtype, v.dtype, g.dtype, q.dtype, q.dtype)
+    ):
+        assert grad.shape == source.shape and grad.dtype == expected_dtype
 
 
 def test_gdn2_forward_default_scale():

@@ -749,8 +749,6 @@ __global__ __launch_bounds__(kThreads) void gdn2_chunk_o_kernel(
     }
 }
 
-constexpr int kMinS = 512;  // shape gate shared with the backward entry (flash_train_gdn2_chunk_shape_supported)
-
 std::size_t align256(std::size_t x) { return (x + 255) / 256 * 256; }
 
 // Forward route: any S >= 1, K <= 128, V <= 256.  Tokens / channels are zero-padded up to S%64 == 0, Kp in {64,128},
@@ -812,8 +810,6 @@ Ws layout(int B, int S, int H, int HV, int K, int V) {
     return l;
 }
 
-// Dims the backward entry may use (it reuses the intra / state_h kernels for these only).
-bool kv_ok(int K, int V) { return (K == 64 || K == 128) && (V == 64 || V == 128); }
 // The forward kernels are also instantiated for V = 256.
 bool kv_ok_fwd(int K, int V) { return (K == 64 || K == 128) && (V == 64 || V == 128 || V == 256); }
 
@@ -867,20 +863,8 @@ __global__ __launch_bounds__(256) void gdn2_crop_kernel(const uint16_t* __restri
 
 }  // namespace
 
-extern "C" int flash_train_gdn2_chunk_shape_supported(int S, int H, int HV, int K, int V) {
-    return S >= kMinS && S % kC == 0 && H > 0 && HV > 0 && HV % H == 0 && kv_ok(K, V) ? 1 : 0;
-}
-
 extern "C" int flash_train_gdn2_chunk_fwd_shape_supported(int S, int H, int HV, int K, int V) {
     return fwd_dims_ok(1, S, H, HV, K, V) ? 1 : 0;
-}
-
-extern "C" int flash_train_gdn2_chunk_fwd_needs_pad(int S, int K, int V) { return make_plan(S, K, V).pad ? 1 : 0; }
-
-extern "C" size_t flash_train_gdn2_chunk_workspace_bytes(int B, int S, int HV, int K, int V) {
-    // Callers that only know HV: assume H == HV, which bounds the padded q/k copies from above.
-    if (!fwd_dims_ok(B, S, HV, HV, K, V)) return 0;
-    return layout(B, S, HV, HV, K, V).total;
 }
 
 extern "C" size_t flash_train_gdn2_chunk_fwd_workspace_bytes(int B, int S, int H, int HV, int K, int V) {
@@ -892,7 +876,7 @@ extern "C" int flash_train_gdn2_intra_bf16(const FlashTrainGDN2IntraArgs* a, voi
     if (!a || !a->q || !a->k || !a->v || !a->g || !a->b || !a->wg || !a->w || !a->u || !a->kg || !a->qg || !a->aqk ||
         !a->gclast)
         return 1;
-    if (a->B <= 0 || a->S % kC || a->S <= 0 || a->HV % a->H || !kv_ok_fwd(a->K, a->V)) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->H <= 0 || a->HV <= 0 || a->S % kC || a->HV % a->H || !kv_ok_fwd(a->K, a->V)) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((a->S / kC) * a->B * a->HV));
 #define L(KK, VV)                                                  \
@@ -959,7 +943,7 @@ extern "C" int flash_train_gdn2_intra_bf16(const FlashTrainGDN2IntraArgs* a, voi
 
 extern "C" int flash_train_gdn2_state_h_bf16(const FlashTrainGDN2StateHArgs* a, void* stream) {
     if (!a || !a->kg || !a->w || !a->u || !a->gclast || !a->h || !a->v_new) return 1;
-    if (a->B <= 0 || a->S <= 0 || a->S % kC || a->V % 64 || !kv_ok_fwd(a->K, a->V)) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->HV <= 0 || a->S % kC || a->V % 64 || !kv_ok_fwd(a->K, a->V)) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const dim3 grid(a->V / 64, a->B * a->HV);
 #define L(KK)                                                \
@@ -988,7 +972,7 @@ extern "C" int flash_train_gdn2_state_h_bf16(const FlashTrainGDN2StateHArgs* a, 
 
 extern "C" int flash_train_gdn2_chunk_o_bf16(const FlashTrainGDN2ChunkOArgs* a, void* stream) {
     if (!a || !a->qg || !a->aqk || !a->v_new || !a->h || !a->o) return 1;
-    if (a->B <= 0 || a->S <= 0 || a->S % kC || a->V % (kCoVB * 2) || !kv_ok_fwd(a->K, a->V)) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->HV <= 0 || a->S % kC || a->V % (kCoVB * 2) || !kv_ok_fwd(a->K, a->V)) return 2;
     hipStream_t st  = static_cast<hipStream_t>(stream);
     const bool wide = a->V % (kCoVB * kCoNP) == 0;
     const int bv    = wide ? kCoVB * kCoNP : kCoVB * 2;

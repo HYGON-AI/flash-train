@@ -369,7 +369,7 @@ extern "C" int flash_train_gdn2_bwd_dhu_bf16(const FlashTrainGDN2BwdDhuArgs* a, 
     if (a == nullptr || a->qg == nullptr || a->kg == nullptr || a->w == nullptr || a->do_ == nullptr ||
         a->dv_local == nullptr || a->gclast == nullptr || a->dh == nullptr || a->dv2 == nullptr)
         return 1;
-    if (a->B <= 0 || a->S <= 0 || a->HV <= 0 || a->S % kC != 0 || a->V % kBV != 0) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->HV <= 0 || a->V <= 0 || a->S % kC != 0 || a->V % kBV != 0) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     if (a->K == 128) return a->dh_vk ? launch<128, true>(*a, st) : launch<128, false>(*a, st);
     if (a->K == 64) return a->dh_vk ? launch<64, true>(*a, st) : launch<64, false>(*a, st);

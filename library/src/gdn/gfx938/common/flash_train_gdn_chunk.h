@@ -39,15 +39,6 @@ enum FlashTrainGDNChunkForwardRoute {
     FLASH_TRAIN_GDN_CHUNK_ROUTE_FOUR_KERNEL = 3,
 };
 
-typedef struct FlashTrainGDNChunkForwardConfig {
-    int route;
-    int chunk_size;
-    int key_tile;
-    int value_tile;
-    int threads;
-    int grid_blocks;
-} FlashTrainGDNChunkForwardConfig;
-
 // Returns 1 when the chunked engine covers this shape, 0 otherwise.  Shapes it
 // declines (K > 128, V > 256 off the native grid, HV % H != 0, ...) stay on the
 // recurrent kernels, which already beat FLA there.
@@ -64,23 +55,6 @@ typedef struct FlashTrainGDNChunkForwardConfig {
 // flash_train_gdn_chunk_states_bytes() is 0 for it.
 int flash_train_gdn_chunk_supported(FlashTrainGDNChunkShape shape);
 
-// Returns the exact launch configuration used by the forward dispatcher.
-// The query and the launcher share one implementation, so diagnostics cannot
-// report a different VT/KT/thread route from the kernel that actually runs.
-// For a shape that runs through the padding path (see above) the configuration is that of the
-// PADDED launch: route / key_tile / value_tile / threads / grid_blocks / chunk_size are those the
-// native route reports for (B, Sp, H, HV, Kp, Vp); the pad and crop copies are extra launches.
-int flash_train_gdn_chunk_forward_config(FlashTrainGDNChunkShape shape, FlashTrainGDNChunkForwardConfig* config);
-const char* flash_train_gdn_chunk_forward_route_string(int route);
-
-// Compatibility helper for callers that only need the V tile.
-int flash_train_gdn_chunk_value_tile(FlashTrainGDNChunkShape shape);
-
-// Bytes of per-chunk state the forward must retain for the backward pass.
-// Pass a null chunk_states pointer to the launcher to skip the writes.  Returns 0 for shapes that
-// run through the padding path (they cannot export chunk states).
-size_t flash_train_gdn_chunk_states_bytes(FlashTrainGDNChunkShape shape);
-
 // Bytes of workspace the forward launch of this shape takes: 0 for the fused kernel, the
 // four-kernel route's intermediates for it (taken for bf16 without state I/O on large shapes),
 // the padded copies of the padding path (see above) with element_size the bytes of q, k, v and
@@ -88,11 +62,6 @@ size_t flash_train_gdn_chunk_states_bytes(FlashTrainGDNChunkShape shape);
 // the forward declines.
 size_t flash_train_gdn_chunk_forward_workspace_bytes(FlashTrainGDNChunkShape shape, int element_size,
                                                      int has_initial_state, int has_final_state);
-
-// Diagnostic only.  Restricts the forward kernel to a subset of its phases so
-// their cost can be attributed individually; -1 (the default) runs all of them.
-// Results are meaningless for any mask other than -1.
-void flash_train_gdn_chunk_set_phase_mask(int mask);
 
 // workspace holds at least flash_train_gdn_chunk_forward_workspace_bytes() bytes for the call: a
 // short or missing one returns FLASH_TRAIN_GDN_CHUNK_INSUFFICIENT_WORKSPACE or

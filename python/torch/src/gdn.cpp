@@ -239,8 +239,10 @@ std::vector<at::Tensor> gdn2Backward(const at::Tensor& q, const at::Tensor& k, c
     at::Tensor dk = emptyOnCurrentDevice(k.sizes(), k.scalar_type());
     at::Tensor dv = emptyOnCurrentDevice(v.sizes(), v.scalar_type());
     at::Tensor dg = emptyOnCurrentDevice(g.sizes(), g.scalar_type());
-    at::Tensor db = emptyOnCurrentDevice(b.sizes(), b.scalar_type());
-    at::Tensor dw = emptyOnCurrentDevice(w.sizes(), w.scalar_type());
+    // Both Gdn2ChunkBackwardBf16 and Gdn2ChunkBackwardBf16Gfx938 write db/dw in q's dtype (BF16 for BF16);
+    // the Python chunk_gdn2 autograd layer casts back to b/w's original dtypes.
+    at::Tensor db = emptyOnCurrentDevice(b.sizes(), q.scalar_type());
+    at::Tensor dw = emptyOnCurrentDevice(w.sizes(), q.scalar_type());
 
     const FTrainGDNGdn2BackwardArgs args{asFTrainTensor(q),
                                          asFTrainTensor(k),

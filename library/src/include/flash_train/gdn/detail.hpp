@@ -33,12 +33,13 @@ inline constexpr std::size_t naturalAlignment(FTrainDataType type) noexcept {
     return type == FTRAIN_DATA_TYPE_FP32 ? alignof(float) : alignof(std::uint16_t);
 }
 
-// The shape's dimensions each fit a signed 32-bit integer.
+// The shape's dimensions are positive and each fit a signed 32-bit integer.
 template<Kind K>
 bool int32Shape(const GdnProblem<K>& problem) noexcept {
     constexpr std::uint64_t limit = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
-    return problem.getB() <= limit && problem.getS() <= limit && problem.getH() <= limit && problem.getHV() <= limit &&
-           problem.getK() <= limit && problem.getV() <= limit;
+    return problem.getB() > 0 && problem.getB() <= limit && problem.getS() > 0 && problem.getS() <= limit &&
+           problem.getH() > 0 && problem.getH() <= limit && problem.getHV() > 0 && problem.getHV() <= limit &&
+           problem.getK() > 0 && problem.getK() <= limit && problem.getV() > 0 && problem.getV() <= limit;
 }
 
 }  // namespace detail

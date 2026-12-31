@@ -60,16 +60,10 @@ int flash_train_gdn2_intra_bf16(const FlashTrainGDN2IntraArgs* args, void* strea
 int flash_train_gdn2_state_h_bf16(const FlashTrainGDN2StateHArgs* args, void* stream);
 int flash_train_gdn2_chunk_o_bf16(const FlashTrainGDN2ChunkOArgs* args, void* stream);
 
-// Shape gate of the backward-compatible dims: S >= 512, S % 64 == 0, K,V in {64,128} (the backward entry uses this).
-int flash_train_gdn2_chunk_shape_supported(int S, int H, int HV, int K, int V);
 // Shape gate of the forward route: any S >= 1, K <= 128, V <= 256, HV % H == 0.  Shapes that are not
 // (S % 64 == 0, K in {64,128}, V in {64,128,256}) are zero-padded and cropped inside the route.
 int flash_train_gdn2_chunk_fwd_shape_supported(int S, int H, int HV, int K, int V);
-// 1 if the forward route has to pad/crop this shape.
-int flash_train_gdn2_chunk_fwd_needs_pad(int S, int K, int V);
-// Bytes of workspace the full forward route needs (0 if the shape is unsupported).  The first form assumes H == HV
-// (upper bound for the padded q/k copies); the second is exact.
-size_t flash_train_gdn2_chunk_workspace_bytes(int B, int S, int HV, int K, int V);
+// Bytes of workspace the full forward route needs (0 if the shape is unsupported).
 size_t flash_train_gdn2_chunk_fwd_workspace_bytes(int B, int S, int H, int HV, int K, int V);
 
 // Whole route.  q,k,v bf16; g,b,wg fp32.

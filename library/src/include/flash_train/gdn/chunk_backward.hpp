@@ -14,10 +14,9 @@ namespace ftrain {
 namespace gdn {
 
 // The GDN backward of the gfx936 archive entry: chunk 64, bf16, FP32 gates, q, k, v, d_o and the gradients
-// 16-byte aligned. The entry's stage buffers come out of the workspace the caller passes, then two
-// 256-byte aligned buffers for the gradients of the final and the initial state, which the caller gives and
-// takes in the K-first layout and the entry reads and writes V-first. The workspace is aligned to 16 inside
-// execute.
+// 16-byte aligned. The entry's stage buffers come out of the workspace the caller passes, then up to three
+// 256-byte aligned buffers for h0, dht and dh0, which the caller gives and takes in the K-first layout and
+// the entry reads and writes V-first. The workspace is aligned to 16 inside execute.
 class GdnChunkBackwardBf16 final : public Primitive {
   public:
     static const char* name() noexcept { return "GdnChunkBackwardBf16"; }
@@ -54,6 +53,7 @@ class GdnChunkBackwardBf16 final : public Primitive {
     float scale_ = 0.0F;
     // The entry's stage buffers, then the state transposes at their offsets; 16 more for the alignment.
     uint64_t core_bytes_      = 0;
+    uint64_t h0_offset_       = 0;
     uint64_t dht_offset_      = 0;
     uint64_t dh0_offset_      = 0;
     uint64_t workspace_bytes_ = 0;

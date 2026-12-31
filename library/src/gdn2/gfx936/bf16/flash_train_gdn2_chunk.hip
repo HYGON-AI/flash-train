@@ -792,7 +792,7 @@ extern "C" int flash_train_gdn2_intra_bf16(const FlashTrainGDN2IntraArgs* a, voi
     if (!a || !a->q || !a->k || !a->v || !a->g || !a->b || !a->wg || !a->w || !a->u || !a->kg || !a->qg || !a->aqk ||
         !a->gclast)
         return 1;
-    if (a->B <= 0 || a->S % kC || a->S <= 0 || a->HV % a->H || !kv_ok(a->K, a->V)) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->H <= 0 || a->HV <= 0 || a->S % kC || a->HV % a->H || !kv_ok(a->K, a->V)) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((a->S / kC) * a->B * a->HV));
 #define L(KK, VV)                                                  \
@@ -857,7 +857,7 @@ extern "C" int flash_train_gdn2_intra_bf16(const FlashTrainGDN2IntraArgs* a, voi
 
 extern "C" int flash_train_gdn2_state_h_bf16(const FlashTrainGDN2StateHArgs* a, void* stream) {
     if (!a || !a->kg || !a->w || !a->u || !a->gclast || !a->h || !a->v_new) return 1;
-    if (a->B <= 0 || a->S <= 0 || a->S % kC || a->V % 64 || !kv_ok(a->K, a->V)) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->HV <= 0 || a->S % kC || a->V % 64 || !kv_ok(a->K, a->V)) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const dim3 grid(a->V / 64, a->B * a->HV);
 #define L(KK)                                                \
@@ -886,7 +886,7 @@ extern "C" int flash_train_gdn2_state_h_bf16(const FlashTrainGDN2StateHArgs* a, 
 
 extern "C" int flash_train_gdn2_chunk_o_bf16(const FlashTrainGDN2ChunkOArgs* a, void* stream) {
     if (!a || !a->qg || !a->aqk || !a->v_new || !a->h || !a->o) return 1;
-    if (a->B <= 0 || a->S <= 0 || a->S % kC || a->V % (kCoVB * 2) || !kv_ok(a->K, a->V)) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->HV <= 0 || a->S % kC || a->V % (kCoVB * 2) || !kv_ok(a->K, a->V)) return 2;
     hipStream_t st  = static_cast<hipStream_t>(stream);
     const bool wide = a->V % (kCoVB * kCoNP) == 0;
     const int bv    = wide ? kCoVB * kCoNP : kCoVB * 2;

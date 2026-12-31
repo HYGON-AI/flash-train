@@ -68,7 +68,6 @@ enum {
     PH_OUT    = 64,   // tril(P) U accumulate + output store
     PH_STATE  = 128,  // St' = decay St + U^T k
 };
-int g_phase_mask = -1;
 
 __device__ __forceinline__ float bf2f(unsigned short b) {
     const unsigned int u = static_cast<unsigned int>(b) << 16;
@@ -934,7 +933,7 @@ int launch_one(const T* q, const T* k, const T* v, const float* g, const float* 
                        s.K,
                        s.V,
                        scale,
-                       g_phase_mask);
+                       -1);
     return hipGetLastError() == hipSuccess ? FLASH_TRAIN_GDN_CHUNK_SUCCESS : FLASH_TRAIN_GDN_CHUNK_HIP_ERROR;
 }
 
@@ -1188,48 +1187,6 @@ std::size_t forward_workspace_bytes(FlashTrainGDNChunkShape shape, bool has_init
 }  // namespace
 
 extern "C" int flash_train_gdn_chunk_supported(FlashTrainGDNChunkShape shape) { return shape_ok(shape) ? 1 : 0; }
-
-extern "C" int flash_train_gdn_chunk_forward_config(FlashTrainGDNChunkShape shape,
-                                                    FlashTrainGDNChunkForwardConfig* config) {
-    if (config == nullptr) return FLASH_TRAIN_GDN_CHUNK_INVALID_POINTER;
-    ForwardPlan plan{};
-    if (!forward_plan(shape, &plan)) {
-        *config = FlashTrainGDNChunkForwardConfig{FLASH_TRAIN_GDN_CHUNK_ROUTE_NONE, 0, 0, 0, 0, 0};
-        return FLASH_TRAIN_GDN_CHUNK_UNSUPPORTED_CONTRACT;
-    }
-    const ForwardConfig& selected = plan.config;  // of the padded launch when plan.padded
-    *config                       = FlashTrainGDNChunkForwardConfig{selected.route,
-                                              selected.chunk_size,
-                                              selected.key_tile,
-                                              selected.value_tile,
-                                              selected.threads,
-                                              selected.grid_blocks};
-    return FLASH_TRAIN_GDN_CHUNK_SUCCESS;
-}
-
-extern "C" const char* flash_train_gdn_chunk_forward_route_string(int route) {
-    switch (route) {
-        case FLASH_TRAIN_GDN_CHUNK_ROUTE_FUSED: return "fused_chunk";
-        case FLASH_TRAIN_GDN_CHUNK_ROUTE_FOUR_KERNEL: return "four_kernel";
-        default: return "unsupported";
-    }
-}
-
-extern "C" int flash_train_gdn_chunk_value_tile(FlashTrainGDNChunkShape shape) {
-    FlashTrainGDNChunkForwardConfig config{};
-    return flash_train_gdn_chunk_forward_config(shape, &config) == FLASH_TRAIN_GDN_CHUNK_SUCCESS ? config.value_tile
-                                                                                                 : 0;
-}
-
-// Diagnostic only: restrict the kernel to a subset of its phases so the cost of
-// each can be attributed.  -1 (the default) runs everything.
-extern "C" void flash_train_gdn_chunk_set_phase_mask(int mask) { g_phase_mask = mask; }
-
-extern "C" size_t flash_train_gdn_chunk_states_bytes(FlashTrainGDNChunkShape shape) {
-    ForwardPlan plan{};
-    if (!forward_plan(shape, &plan) || plan.padded) return 0;  // the padding path exports no chunk states
-    return static_cast<size_t>(shape.B) * shape.HV * (shape.S / kChunk) * shape.V * key_tile(shape.K) * sizeof(float);
-}
 
 extern "C" size_t flash_train_gdn_chunk_forward_workspace_bytes(FlashTrainGDNChunkShape shape, int element_size,
                                                                 int has_initial_state, int has_final_state) {

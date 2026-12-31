@@ -330,7 +330,6 @@ extern "C" int flash_train_gdn2_chunk_backward_shape_supported(int S, int H, int
     return dims_ok(1, S, H, HV, K, V) ? 1 : 0;
 }
 
-extern "C" int flash_train_gdn2_chunk_backward_needs_pad(int S, int K, int V) { return make_plan(S, K, V).pad ? 1 : 0; }
 
 extern "C" size_t flash_train_gdn2_chunk_backward_workspace_bytes(int B, int S, int H, int HV, int K, int V) {
     if (!dims_ok(B, S, H, HV, K, V)) return 0;

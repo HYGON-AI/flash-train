@@ -162,8 +162,6 @@ int flash_train_gdn2_bwd_intra_bf16(const FlashTrainGDN2BwdIntraArgs* args, void
 // 2 unsupported, 4 workspace too small, 5 HIP error.  Workspace is caller-provided like
 // flash_train_gdn2_chunk_forward_bf16.
 int flash_train_gdn2_chunk_backward_shape_supported(int S, int H, int HV, int K, int V);
-// 1 if the backward entry has to pad/crop this shape.
-int flash_train_gdn2_chunk_backward_needs_pad(int S, int K, int V);
 // Bytes of workspace (0 if unsupported).  Includes the forward route's buffers (recomputed) plus the stage buffers.
 size_t flash_train_gdn2_chunk_backward_workspace_bytes(int B, int S, int H, int HV, int K, int V);
 // q,k [B,S,H,K] bf16; v,do [B,S,HV,V] bf16; g,b [B,S,HV,K] fp32 (g natural-log gate, b holds bf16 values); wg [B,S,HV,V]

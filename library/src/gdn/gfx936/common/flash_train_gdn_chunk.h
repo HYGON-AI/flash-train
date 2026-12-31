@@ -36,35 +36,8 @@ enum FlashTrainGDNChunkForwardRoute {
     FLASH_TRAIN_GDN_CHUNK_ROUTE_FUSED = 1,
 };
 
-typedef struct FlashTrainGDNChunkForwardConfig {
-    int route;
-    int chunk_size;
-    int key_tile;
-    int value_tile;
-    int threads;
-    int grid_blocks;
-} FlashTrainGDNChunkForwardConfig;
-
 // Returns 1 when the fused engine covers this shape, 0 otherwise.
 int flash_train_gdn_chunk_supported(FlashTrainGDNChunkShape shape);
-
-// Returns the exact launch configuration used by the forward dispatcher.
-// The query and the launcher share one implementation, so diagnostics cannot
-// report a different VT/KT/thread route from the kernel that actually runs.
-int flash_train_gdn_chunk_forward_config(FlashTrainGDNChunkShape shape, FlashTrainGDNChunkForwardConfig* config);
-const char* flash_train_gdn_chunk_forward_route_string(int route);
-
-// Compatibility helper for callers that only need the V tile.
-int flash_train_gdn_chunk_value_tile(FlashTrainGDNChunkShape shape);
-
-// Bytes of per-chunk state the forward must retain for the backward pass.
-// Pass a null chunk_states pointer to the launcher to skip the writes.
-size_t flash_train_gdn_chunk_states_bytes(FlashTrainGDNChunkShape shape);
-
-// Diagnostic only.  Restricts the forward kernel to a subset of its phases so
-// their cost can be attributed individually; -1 (the default) runs all of them.
-// Results are meaningless for any mask other than -1.
-void flash_train_gdn_chunk_set_phase_mask(int mask);
 
 int flash_train_gdn_chunk_fp32_forward_launch(const float* q, const float* k, const float* v, const float* g,
                                               const float* beta, const float* initial_state, float* output,

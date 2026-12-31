@@ -8,7 +8,7 @@ Flash Train（`flash-train`）是 HCU 上的训练算子库：`library/` 是 C S
 
 | 算子 | 来源 | 状态 | vs PyTorch 组合实现 | 验证/调优卡型 |
 |---|---|---|---|---|
-| KDA（Kimi Delta Attention，BF16，K=V=128，前向+反向，变长） | Kimi K3 | 可用 | ×216–327（前向+反向，T=4K–32K） | gfx936 |
+| KDA（Kimi Delta Attention，BF16，K=V=128，前向+反向，变长） | Kimi K3 | 可用 | ×216–327（前向+反向，T=4K–32K） | gfx936, gfx938 |
 | DSA（稀疏注意力、索引器、Top-K、CSA 与 THD 布局） | DeepSeek V4-Flash | 可用 | ×91.53（CSA + DSA 训练组合，BF16，4096 token，64 头，Top-512 + 窗口 128） | gfx936 |
 | mHC（Sinkhorn、流聚合、残差更新与投影归一化，前向+反向） | DeepSeek V4-Flash | 可用 | ×8.96（mHC 训练组合，BF16 激活 / FP32 权重，4096 token × 4 路 × 4096 隐藏维） | gfx936 |
 | GDN / GDN2（门控 delta 规则，前向+反向） | — | 可用 | — | gfx938 |

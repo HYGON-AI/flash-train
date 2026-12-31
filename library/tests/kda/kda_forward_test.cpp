@@ -266,4 +266,93 @@ TEST_P(KdaForwardTest, MatchesReference) {
 INSTANTIATE_TEST_SUITE_P(Cases, KdaForwardTest, testing::ValuesIn(kCases),
                          [](const testing::TestParamInfo<KdaForwardTest::ParamType>& info) { return info.param.name; });
 
+TEST(KdaForwardUnalignedTest, ScalarPortsAndWorkspaceMatchReference) {
+    const kda::Shape s{
+        128, 2, 128, 128, {0, 64, 128}
+    };
+    const kda::Options o{true, true, false, true};
+    const kda::Inputs in   = kda::draw(s, FTRAIN_DATA_TYPE_BF16, o, false, 101);
+    const kda::Forward ref = kda::forward(s, in, o);
+
+    DeviceTensor q({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16), k({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16),
+        v({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16), g({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16),
+        dt_bias({s.h, s.k}, FTRAIN_DATA_TYPE_FP32), out({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16),
+        aqk({s.t, s.h, 64}, FTRAIN_DATA_TYPE_BF16), akk({s.t, s.h, 64}, FTRAIN_DATA_TYPE_BF16),
+        fin({static_cast<std::uint32_t>(kda::seqs(s)), s.h, s.k, s.v}, FTRAIN_DATA_TYPE_FP32);
+    q.setHost(in.q);
+    k.setHost(in.k);
+    v.setHost(in.v);
+    g.setHost(in.g);
+    dt_bias.setHost(in.dt_bias);
+
+    kda::ShiftedTensor beta({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 8), a_log({s.h}, FTRAIN_DATA_TYPE_FP32, 8),
+        cu({static_cast<std::uint32_t>(s.cu.size())}, FTRAIN_DATA_TYPE_INT32, 4),
+        qrst({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 4), krst({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 12);
+    beta.setHost(in.beta);
+    a_log.setHost(in.a_log);
+    cu.setHost(toBytes(s.cu));
+
+    const FTrainTensor a_log_v = a_log.view(), dt_bias_v = dt_bias.view(), cu_v = cu.view(), qrst_v = qrst.view(),
+                       krst_v = krst.view(), fin_v = fin.view();
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(a_log_v.memory) % 16, 0u);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(beta.view().memory) % 16, 0u);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(cu_v.memory) % 16, 0u);
+
+    PlanApi::Args args{};
+    args.q           = q.view();
+    args.k           = k.view();
+    args.v           = v.view();
+    args.g           = g.view();
+    args.beta        = beta.view();
+    args.a_log       = &a_log_v;
+    args.dt_bias     = &dt_bias_v;
+    args.cu_seqlens  = &cu_v;
+    args.o           = out.view();
+    args.q_rstd      = &qrst_v;
+    args.k_rstd      = &krst_v;
+    args.aqk         = aqk.view();
+    args.akk         = akk.view();
+    args.final_state = &fin_v;
+    args.attributes  = FTrainKDAAttributes{0.125F, -1.0F, 1, 1, 0};
+
+    kda::checkUnalignedPlan<PlanApi>(args,
+                                     {
+    },
+                                     [&] {
+                                         for (DeviceTensor* d : {&out, &aqk, &akk, &fin}) { d->blank(); }
+                                         qrst.blank();
+                                         krst.blank();
+                                         for (DeviceTensor* d : {&q, &k, &v, &g, &dt_bias}) { d->upload(); }
+                                         beta.upload();
+                                         a_log.upload();
+                                         cu.upload();
+                                     },
+                                     {
+                                         {"o",
+                                          FTRAIN_DATA_TYPE_BF16,
+                                          kda::encodeReference(ref.out, FTRAIN_DATA_TYPE_BF16),
+                                          [&] { return out.download(); }},
+                                         {"final",
+                                          FTRAIN_DATA_TYPE_FP32,
+                                          kda::encodeReference(ref.final, FTRAIN_DATA_TYPE_FP32),
+                                          [&] { return fin.download(); }},
+                                         {"q_rstd",
+                                          FTRAIN_DATA_TYPE_FP32,
+                                          kda::encodeReference(ref.qrst, FTRAIN_DATA_TYPE_FP32),
+                                          [&] { return qrst.download(); }},
+                                         {"k_rstd",
+                                          FTRAIN_DATA_TYPE_FP32,
+                                          kda::encodeReference(ref.krst, FTRAIN_DATA_TYPE_FP32),
+                                          [&] { return krst.download(); }},
+                                         {"aqk",
+                                          FTRAIN_DATA_TYPE_BF16,
+                                          kda::encodeReference(ref.aqk, FTRAIN_DATA_TYPE_BF16),
+                                          [&] { return aqk.download(); }},
+                                         {"akk",
+                                          FTRAIN_DATA_TYPE_BF16,
+                                          kda::encodeReference(ref.akk, FTRAIN_DATA_TYPE_BF16),
+                                          [&] { return akk.download(); }},
+                                     });
+}
+
 }  // namespace

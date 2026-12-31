@@ -23,7 +23,8 @@ namespace kda {
 //     (the chunk algorithm's safe-gate range; caller precondition, not checked);
 //   - int32 cu_seqlens (any lengths, zero-length sequences allowed); fp32 q_rstd/k_rstd,
 //     bf16 aqk/akk;
-//   - 16-byte aligned ports; T * H * 128 < 2^31.
+//   - port alignment matching each port's widest G2 access (4 B for scalar ports, 8 B for
+//     v4bh / float2 ports, 16 B for h / state / dg); T * H * 128 < 2^31.
 // Deterministic: fixed-order reductions only, no atomics.
 class G2KdaForward final : public Primitive {
   public:

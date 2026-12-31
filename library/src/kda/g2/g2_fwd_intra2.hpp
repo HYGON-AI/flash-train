@@ -3,7 +3,7 @@
 //
 // Vendored from the hip_kda G2 kernels (csrc/g2); kept byte-aligned with upstream.
 // clang-format off
-// S3-16 (Claude): HIP fwd_intra v2 -- same math/outputs as g2_fwd_intra.cuh (v1),
+// S3-16 (Claude): HIP fwd_intra v2 -- same math/outputs as g2_fwd_intra.hpp (v1),
 // restructured for throughput.  v1 measured 9.45 ms @8K/48 (FLA chain 3.74): every
 // MMAC step re-read g from global (6 scalar loads + 4 exp2 per k-tile), the four
 // waves were unbalanced (wave3 8 pair blocks, wave0 2), LDS 54 KB => 1 CTA/CU,

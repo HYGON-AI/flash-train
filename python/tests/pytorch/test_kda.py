@@ -826,3 +826,127 @@ def test_chunk_kda_cp_context_arguments():
     )()
     o, ht = kda_layer.chunk_kda(*args, cp_context=context, use_qk_l2norm_in_kernel=False)
     assert o.shape == (1, 64, 2, 128) and ht is None
+
+
+# --------------------------------------------------------------------------- regressions
+def test_kda_unaligned_slice_inputs_regression():
+    """Regression: contiguous slices with 4B/8B-aligned pointers (e.g. Megatron headwise CP2
+    A_log[2:4], beta[1:], cu_seqlens[1:]) match aligned inputs in forward and backward."""
+    t, h = 128, 2
+    q, k, v, g, beta, a_log, dt_bias = _kda_inputs(t, h, gate=True, seed=63)
+    cu_aligned = torch.tensor([0, 64, 128], dtype=torch.int32, device=DEVICE)
+    d_o = _rand(v.shape, BF16, 64)
+
+    a_log_unaligned = torch.cat([torch.zeros(2, device=DEVICE, dtype=F32), a_log])[2:4]
+    beta_unaligned = torch.cat([torch.zeros((1, h), device=DEVICE, dtype=F32), beta], dim=0)[1:]
+    cu_unaligned = torch.cat([torch.tensor([99], dtype=torch.int32, device=DEVICE), cu_aligned])[1:]
+    assert a_log_unaligned.is_contiguous() and (a_log_unaligned.data_ptr() & 15) == 8
+    assert beta_unaligned.is_contiguous() and (beta_unaligned.data_ptr() & 15) == 8
+    assert cu_unaligned.is_contiguous() and (cu_unaligned.data_ptr() & 15) == 4
+
+    leaves_a = tuple(x.detach().requires_grad_(True) for x in (q, k, v, g, beta, a_log, dt_bias))
+    o_a = kda_layer.kimi_delta_attention(
+        *leaves_a[:5], A_log=leaves_a[5], dt_bias=leaves_a[6], cu_seqlens=cu_aligned, lower_bound=-5.0
+    )
+    o_a.backward(d_o)
+
+    leaves_u = (
+        q.detach().requires_grad_(True),
+        k.detach().requires_grad_(True),
+        v.detach().requires_grad_(True),
+        g.detach().requires_grad_(True),
+        beta_unaligned.detach().requires_grad_(True),
+        a_log_unaligned.detach().requires_grad_(True),
+        dt_bias.detach().requires_grad_(True),
+    )
+    o_u = kda_layer.kimi_delta_attention(
+        *leaves_u[:5], A_log=leaves_u[5], dt_bias=leaves_u[6], cu_seqlens=cu_unaligned, lower_bound=-5.0
+    )
+    o_u.backward(d_o)
+
+    assert torch.equal(o_a, o_u)
+    for la, lu in zip(leaves_a, leaves_u):
+        assert torch.equal(la.grad, lu.grad)
+
+
+@pytest.mark.parametrize(("k_dim", "v_dim"), [(32, 32), (64, 64), (32, 64)], ids=["32x32", "64x64", "32x64"])
+def test_chunk_kda_small_head_dims_regression(k_dim, v_dim):
+    """Regression: Megatron-LM small head_dim (< 128) calls through chunk_kda with gate_in_kernel,
+    packed empty sequences, and state_v_first run forward and backward cleanly."""
+    t, h = 96, 2
+    q, k, v, g, beta, a_log, dt_bias = _kda_inputs(t, h, k=k_dim, v=v_dim, gate=True, seed=65 + k_dim + v_dim)
+    cu = torch.tensor([0, 0, 32, 32, 96], dtype=torch.int32, device=DEVICE)
+    h0 = _rand((4, h, k_dim, v_dim), F32, 70) * 0.1
+
+    leaves = tuple(x.detach().requires_grad_(True) for x in (q, k, v, g, beta, a_log, dt_bias, h0))
+    o, ht = kda_layer.chunk_kda(
+        leaves[0].unsqueeze(0),
+        leaves[1].unsqueeze(0),
+        leaves[2].unsqueeze(0),
+        leaves[3].unsqueeze(0),
+        leaves[4].unsqueeze(0),
+        initial_state=leaves[7].transpose(-1, -2),
+        output_final_state=True,
+        state_v_first=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+        cu_seqlens=cu,
+        A_log=leaves[5],
+        dt_bias=leaves[6].reshape(-1),
+    )
+    assert o.shape == (1, t, h, v_dim) and o.dtype == BF16 and torch.isfinite(o).all()
+    assert ht.shape == (4, h, v_dim, k_dim) and ht.dtype == F32 and torch.isfinite(ht).all()
+    torch.autograd.backward((o, ht), (_rand(o.shape, BF16, 71), _rand(ht.shape, F32, 72) * 0.1))
+    assert all(
+        leaf.grad is not None and leaf.grad.shape == leaf.shape and torch.isfinite(leaf.grad).all() for leaf in leaves
+    )
+
+
+@pytest.mark.parametrize("policy", [None, True], ids=["auto", "disable_recompute=True"])
+def test_chunk_kda_cp_small_head_dim_regression(monkeypatch, policy):
+    """Regression: chunk_kda with cp_context and K, V != 128 must skip save_h / keep_state instead
+    of failing C++ Problem validation."""
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", lambda out, inp, group=None: out.copy_(inp.unsqueeze(0)))
+
+    q, k, v, g, beta, a_log, dt_bias = _kda_inputs(64, 2, k=32, v=32, gate=True, seed=75)
+    leaves = tuple(x.detach().requires_grad_(True) for x in (q, k, v, g, beta, a_log, dt_bias))
+    cp = type(
+        "Cp",
+        (),
+        {
+            "group": object(),
+            "cu_seqlens": torch.tensor([0, 64], dtype=torch.int32, device=DEVICE),
+            "cu_seqlens_cpu": None,
+            "layout": "contiguous",
+            "is_first_rank": True,
+            "is_last_rank": True,
+            "pre_num_ranks": 0,
+            "post_num_ranks": 0,
+        },
+    )()
+    o, ht = kda_layer.chunk_kda(
+        leaves[0].unsqueeze(0),
+        leaves[1].unsqueeze(0),
+        leaves[2].unsqueeze(0),
+        leaves[3].unsqueeze(0),
+        leaves[4].unsqueeze(0),
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+        disable_recompute=policy,
+        cp_context=cp,
+        A_log=leaves[5],
+        dt_bias=leaves[6].reshape(-1),
+    )
+    assert o.shape == (1, 64, 2, 32) and o.dtype == BF16 and ht is None
+    o.float().sum().backward()
+    assert all(
+        leaf.grad is not None and leaf.grad.shape == leaf.shape and torch.isfinite(leaf.grad).all() for leaf in leaves
+    )

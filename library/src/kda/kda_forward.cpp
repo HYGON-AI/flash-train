@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -8,7 +11,6 @@
 #include "flash_train/device.hpp"
 #include "flash_train/error.hpp"
 #include "flash_train/restrict.hpp"
-#include "flash_train/kda/finder.hpp"
 #include "flash_train/kda/kda_forward.hpp"
 #include "flash_train/kda/kda_forward/generic_kda_forward.hpp"
 #include "flash_train/kda/g2_kda.hpp"
@@ -56,9 +58,10 @@ std::map<std::string, KdaForwardPrimMeta> registerAllPrims() {
 // starts; the generic one is not registered.
 const std::map<std::string, KdaForwardPrimMeta> all_prims = registerAllPrims();
 
+std::vector<std::string> findCandidates(const KdaForwardProblem&) { return {G2KdaForward::name()}; }
+
 void findHandSelectedPrims(std::vector<const char*>& names, const KdaForwardProblem& problem) {
-    // Each applicable candidate, in the finder's order.
-    for (const std::string& candidate : KdaRegistrationOrderFinder::findCandidates(problem)) {
+    for (const std::string& candidate : findCandidates(problem)) {
         const auto found = all_prims.find(candidate);
         if (found != all_prims.end() && found->second.isApplicable(problem)) { names.push_back(found->first.c_str()); }
     }

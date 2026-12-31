@@ -33,7 +33,7 @@
 
 namespace g2 {
 
-#ifndef G2_F32_MMAC32_DEFINED       // shared with g2_bwd_intra.cuh (same TU)
+#ifndef G2_F32_MMAC32_DEFINED       // shared with g2_bwd_intra.hpp (same TU)
 #define G2_F32_MMAC32_DEFINED
 typedef float f2 __attribute__((ext_vector_type(2)));
 

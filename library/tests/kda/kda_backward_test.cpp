@@ -347,4 +347,156 @@ INSTANTIATE_TEST_SUITE_P(Cases, KdaBackwardTest, testing::ValuesIn(kCases),
                              return info.param.name;
                          });
 
+TEST(KdaBackwardUnalignedTest, ScalarPortsAndWorkspaceMatchReference) {
+    const kda::Shape s{
+        128, 2, 128, 128, {0, 64, 128}
+    };
+    const kda::Options o{true, true, false, false};
+    const kda::Inputs in     = kda::draw(s, FTRAIN_DATA_TYPE_BF16, o, false, 102);
+    const kda::Gradients ref = kda::backward(s, in, o, false, true);
+
+    DeviceTensor q({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16), k({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16),
+        v({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16), g({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16),
+        dt_bias({s.h, s.k}, FTRAIN_DATA_TYPE_FP32), dout({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16),
+        out({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16), aqk({s.t, s.h, 64}, FTRAIN_DATA_TYPE_BF16),
+        akk({s.t, s.h, 64}, FTRAIN_DATA_TYPE_BF16), dq({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16),
+        dk({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16), dv({s.t, s.h, s.v}, FTRAIN_DATA_TYPE_BF16),
+        dg({s.t, s.h, s.k}, FTRAIN_DATA_TYPE_BF16), ddt_bias({s.h, s.k}, FTRAIN_DATA_TYPE_FP32),
+        dh0({static_cast<std::uint32_t>(kda::seqs(s)), s.h, s.k, s.v}, FTRAIN_DATA_TYPE_FP32);
+    q.setHost(in.q);
+    k.setHost(in.k);
+    v.setHost(in.v);
+    g.setHost(in.g);
+    dt_bias.setHost(in.dt_bias);
+    dout.setHost(in.dout);
+
+    kda::ShiftedTensor beta({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 8), a_log({s.h}, FTRAIN_DATA_TYPE_FP32, 8),
+        cu({static_cast<std::uint32_t>(s.cu.size())}, FTRAIN_DATA_TYPE_INT32, 4),
+        qrst({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 4), krst({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 12),
+        dbeta({s.t, s.h}, FTRAIN_DATA_TYPE_FP32, 8), da_log({s.h}, FTRAIN_DATA_TYPE_FP32, 8);
+    beta.setHost(in.beta);
+    a_log.setHost(in.a_log);
+    cu.setHost(toBytes(s.cu));
+
+    const FTrainTensor q_v = q.view(), k_v = k.view(), a_log_v = a_log.view(), dt_bias_v = dt_bias.view(),
+                       cu_v = cu.view(), qrst_v = qrst.view(), krst_v = krst.view(), da_log_v = da_log.view(),
+                       ddt_bias_v = ddt_bias.view(), dh0_v = dh0.view();
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(a_log_v.memory) % 16, 0u);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(da_log_v.memory) % 16, 0u);
+    ASSERT_NE(reinterpret_cast<std::uintptr_t>(dbeta.view().memory) % 16, 0u);
+
+    forward_api::PlanApi::Args fwd_args{};
+    fwd_args.q          = q_v;
+    fwd_args.k          = k_v;
+    fwd_args.v          = v.view();
+    fwd_args.g          = g.view();
+    fwd_args.beta       = beta.view();
+    fwd_args.a_log      = &a_log_v;
+    fwd_args.dt_bias    = &dt_bias_v;
+    fwd_args.cu_seqlens = &cu_v;
+    fwd_args.o          = out.view();
+    fwd_args.q_rstd     = &qrst_v;
+    fwd_args.k_rstd     = &krst_v;
+    fwd_args.aqk        = aqk.view();
+    fwd_args.akk        = akk.view();
+    fwd_args.attributes = FTrainKDAAttributes{0.125F, -1.0F, 1, 1, 0};
+
+    forward_api::PlanApi::Plan fwd_plan = nullptr;
+    ASSERT_EQ(forward_api::PlanApi::create(&fwd_plan, &fwd_args), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+    std::uint32_t fwd_count = 0;
+    ASSERT_EQ(forward_api::PlanApi::count(fwd_plan, &fwd_count), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+    std::uint64_t fwd_ws_bytes = 0;
+    for (std::uint32_t i = 0; i < fwd_count; ++i) {
+        std::uint64_t b = 0;
+        ASSERT_EQ(forward_api::PlanApi::workspace(fwd_plan, i, &b), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+        fwd_ws_bytes = std::max(fwd_ws_bytes, b);
+    }
+    const Workspace fwd_ws(fwd_ws_bytes);
+
+    PlanApi::Args bwd_args{};
+    bwd_args.grad_output = dout.view();
+    bwd_args.q           = &q_v;
+    bwd_args.k           = &k_v;
+    bwd_args.v           = v.view();
+    bwd_args.g           = g.view();
+    bwd_args.beta        = beta.view();
+    bwd_args.a_log       = &a_log_v;
+    bwd_args.dt_bias     = &dt_bias_v;
+    bwd_args.cu_seqlens  = &cu_v;
+    bwd_args.q_rstd      = &qrst_v;
+    bwd_args.k_rstd      = &krst_v;
+    bwd_args.aqk         = aqk.view();
+    bwd_args.akk         = akk.view();
+    bwd_args.dq          = dq.view();
+    bwd_args.dk          = dk.view();
+    bwd_args.dv          = dv.view();
+    bwd_args.dg          = dg.view();
+    bwd_args.dbeta       = dbeta.view();
+    bwd_args.da_log      = &da_log_v;
+    bwd_args.ddt_bias    = &ddt_bias_v;
+    bwd_args.dh0         = &dh0_v;
+    bwd_args.attributes  = FTrainKDAAttributes{0.125F, -1.0F, 1, 1, 0};
+
+    kda::checkUnalignedPlan<PlanApi>(
+        bwd_args,
+        [&](std::uint32_t index) {
+            for (DeviceTensor* d : {&out, &aqk, &akk}
+                ) { d->blank(); }
+            qrst.blank();
+            krst.blank();
+            for (DeviceTensor* d : {&q, &k, &v, &g, &dt_bias}
+                ) { d->upload(); }
+            beta.upload();
+            a_log.upload();
+            cu.upload();
+            fwd_ws.blank();
+            ASSERT_EQ(forward_api::PlanApi::execute(
+                          fwd_plan, index < fwd_count ? index : 0, fwd_ws.get(), fwd_ws.bytes(), nullptr),
+                      FTRAIN_STATUS_SUCCESS)
+                << ftrainGetLastMessage();
+            ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    },
+        [&] {
+            for (DeviceTensor* d : {&dq, &dk, &dv, &dg, &ddt_bias, &dh0}) { d->blank(); }
+            dbeta.blank();
+            da_log.blank();
+            dout.upload();
+        },
+        {
+            {"dq",
+             FTRAIN_DATA_TYPE_BF16,
+             kda::encodeReference(ref.dq, FTRAIN_DATA_TYPE_BF16),
+             [&] { return dq.download(); }},
+            {"dk",
+             FTRAIN_DATA_TYPE_BF16,
+             kda::encodeReference(ref.dk, FTRAIN_DATA_TYPE_BF16),
+             [&] { return dk.download(); }},
+            {"dv",
+             FTRAIN_DATA_TYPE_BF16,
+             kda::encodeReference(ref.dv, FTRAIN_DATA_TYPE_BF16),
+             [&] { return dv.download(); }},
+            {"dg",
+             FTRAIN_DATA_TYPE_BF16,
+             kda::encodeReference(ref.dg, FTRAIN_DATA_TYPE_BF16),
+             [&] { return dg.download(); }},
+            {"dbeta",
+             FTRAIN_DATA_TYPE_FP32,
+             kda::encodeReference(ref.dbeta, FTRAIN_DATA_TYPE_FP32),
+             [&] { return dbeta.download(); }},
+            {"da_log",
+             FTRAIN_DATA_TYPE_FP32,
+             kda::encodeReference(ref.da_log, FTRAIN_DATA_TYPE_FP32),
+             [&] { return da_log.download(); }},
+            {"ddt_bias",
+             FTRAIN_DATA_TYPE_FP32,
+             kda::encodeReference(ref.ddt_bias, FTRAIN_DATA_TYPE_FP32),
+             [&] { return ddt_bias.download(); }},
+            {"dh0",
+             FTRAIN_DATA_TYPE_FP32,
+             kda::encodeReference(ref.dh0, FTRAIN_DATA_TYPE_FP32),
+             [&] { return dh0.download(); }},
+        });
+    EXPECT_EQ(forward_api::PlanApi::destroy(fwd_plan), FTRAIN_STATUS_SUCCESS) << ftrainGetLastMessage();
+}
+
 }  // namespace

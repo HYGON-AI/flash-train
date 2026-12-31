@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <type_traits>
-#include <utility>
 
 #include "flash_train/kda/g2_kda.hpp"
 
@@ -15,10 +14,16 @@ namespace {
 constexpr std::int64_t kHeadDim  = 128;
 constexpr std::int64_t kMaxElems = (std::int64_t{1} << 31) - 1;
 
-// The shared value checklist: architecture, head dims, size limits, alignment and the numeric types every
-// call has. (port, want) names a port and the data type it carries when it has memory.
+struct PortRequirement final {
+    std::size_t port;
+    FTrainDataType type;
+    std::size_t align;
+};
+
+// The shared value checklist: architecture, head dims, size limits, dtypes and per-port alignment matching
+// the widest memory access the G2 kernels issue on each port.
 template<typename Problem>
-bool checkCommon(const Problem& problem, std::initializer_list<std::pair<std::size_t, FTrainDataType>> types) {
+bool checkCommon(const Problem& problem, std::initializer_list<PortRequirement> ports) {
     const Device& device = problem.getDevice();
     if (device.arch != "gfx936" && !(device.arch == "gfx938" && kda_g2::gfx938KernelsUsable(device.id))) {
         return false;
@@ -30,11 +35,10 @@ bool checkCommon(const Problem& problem, std::initializer_list<std::pair<std::si
     if (attributes.isGateInKernel() && !(attributes.getLowerBound() >= -5.0F && attributes.getLowerBound() < 0.0F)) {
         return false;
     }
-    for (std::size_t i = 0; i < problem.size(); ++i) {
-        if (problem.hasMemory(i) && reinterpret_cast<std::uintptr_t>(problem.getMemory(i)) % 16 != 0) { return false; }
-    }
-    for (const auto& [port, want] : types) {
-        if (problem.hasMemory(port) && problem.getDataType(port) != want) { return false; }
+    for (const auto& [port, want, align] : ports) {
+        if (!problem.hasMemory(port)) { continue; }
+        if (problem.getDataType(port) != want) { return false; }
+        if (reinterpret_cast<std::uintptr_t>(problem.getMemory(port)) % align != 0) { return false; }
     }
     return true;
 }
@@ -74,27 +78,29 @@ kda_g2::Shape makeShape(const KdaShape& shape, const KdaAttributes& attributes, 
 bool G2KdaForward::isApplicable(const KdaForwardProblem& problem) {
     using P                   = KdaForwardProblem;
     const FTrainDataType bf16 = FTRAIN_DATA_TYPE_BF16, fp32 = FTRAIN_DATA_TYPE_FP32;
+    const auto& attrs         = problem.getAttributes();
+    const std::size_t g_align = attrs.isGateInKernel() ? 4 : 8;
     return checkCommon(problem,
                        {
-                           {P::kQ,            bf16                             },
-                           {P::kK,            bf16                             },
-                           {P::kV,            bf16                             },
-                           {P::kG,            gateType(problem.getAttributes())},
-                           {P::kBeta,         fp32                             },
-                           {P::kALog,         fp32                             },
-                           {P::kDtBias,       fp32                             },
-                           {P::kCuSeqlens,    FTRAIN_DATA_TYPE_INT32           },
-                           {P::kO,            bf16                             },
-                           {P::kQRstd,        fp32                             },
-                           {P::kKRstd,        fp32                             },
-                           {P::kAqk,          bf16                             },
-                           {P::kAkk,          bf16                             },
-                           {P::kQn,           bf16                             },
-                           {P::kKn,           bf16                             },
-                           {P::kH,            bf16                             },
-                           {P::kState,        bf16                             },
-                           {P::kInitialState, fp32                             },
-                           {P::kFinalState,   fp32                             }
+                           {P::kQ,            bf16,                   8      },
+                           {P::kK,            bf16,                   8      },
+                           {P::kV,            bf16,                   8      },
+                           {P::kG,            gateType(attrs),        g_align},
+                           {P::kBeta,         fp32,                   4      },
+                           {P::kALog,         fp32,                   4      },
+                           {P::kDtBias,       fp32,                   8      },
+                           {P::kCuSeqlens,    FTRAIN_DATA_TYPE_INT32, 4      },
+                           {P::kO,            bf16,                   8      },
+                           {P::kQRstd,        fp32,                   4      },
+                           {P::kKRstd,        fp32,                   4      },
+                           {P::kAqk,          bf16,                   8      },
+                           {P::kAkk,          bf16,                   8      },
+                           {P::kQn,           bf16,                   8      },
+                           {P::kKn,           bf16,                   8      },
+                           {P::kH,            bf16,                   16     },
+                           {P::kState,        bf16,                   16     },
+                           {P::kInitialState, fp32,                   4      },
+                           {P::kFinalState,   fp32,                   4      }
     });
 }
 
@@ -130,36 +136,38 @@ G2KdaForward::G2KdaForward(const KdaForwardProblem& problem) {
 bool G2KdaBackward::isApplicable(const KdaBackwardProblem& problem) {
     using P                   = KdaBackwardProblem;
     const FTrainDataType bf16 = FTRAIN_DATA_TYPE_BF16, fp32 = FTRAIN_DATA_TYPE_FP32;
-    const FTrainDataType gt = gateType(problem.getAttributes());
+    const auto& attrs         = problem.getAttributes();
+    const FTrainDataType gt   = gateType(attrs);
+    const std::size_t g_align = attrs.isGateInKernel() ? 4 : 8;
     return checkCommon(problem,
                        {
-                           {P::kDO,           bf16                  },
-                           {P::kQ,            bf16                  },
-                           {P::kK,            bf16                  },
-                           {P::kV,            bf16                  },
-                           {P::kG,            gt                    },
-                           {P::kBeta,         fp32                  },
-                           {P::kALog,         fp32                  },
-                           {P::kDtBias,       fp32                  },
-                           {P::kCuSeqlens,    FTRAIN_DATA_TYPE_INT32},
-                           {P::kQRstd,        fp32                  },
-                           {P::kKRstd,        fp32                  },
-                           {P::kAqk,          bf16                  },
-                           {P::kAkk,          bf16                  },
-                           {P::kQn,           bf16                  },
-                           {P::kKn,           bf16                  },
-                           {P::kDq,           bf16                  },
-                           {P::kDk,           bf16                  },
-                           {P::kDv,           bf16                  },
-                           {P::kDg,           gt                    },
-                           {P::kDBeta,        fp32                  },
-                           {P::kDALog,        fp32                  },
-                           {P::kDDtBias,      fp32                  },
-                           {P::kH,            bf16                  },
-                           {P::kState,        bf16                  },
-                           {P::kInitialState, fp32                  },
-                           {P::kDht,          fp32                  },
-                           {P::kDh0,          fp32                  }
+                           {P::kDO,           bf16,                   8      },
+                           {P::kQ,            bf16,                   8      },
+                           {P::kK,            bf16,                   8      },
+                           {P::kV,            bf16,                   8      },
+                           {P::kG,            gt,                     g_align},
+                           {P::kBeta,         fp32,                   4      },
+                           {P::kALog,         fp32,                   4      },
+                           {P::kDtBias,       fp32,                   8      },
+                           {P::kCuSeqlens,    FTRAIN_DATA_TYPE_INT32, 4      },
+                           {P::kQRstd,        fp32,                   4      },
+                           {P::kKRstd,        fp32,                   4      },
+                           {P::kAqk,          bf16,                   8      },
+                           {P::kAkk,          bf16,                   8      },
+                           {P::kQn,           bf16,                   8      },
+                           {P::kKn,           bf16,                   8      },
+                           {P::kDq,           bf16,                   8      },
+                           {P::kDk,           bf16,                   8      },
+                           {P::kDv,           bf16,                   8      },
+                           {P::kDg,           gt,                     16     },
+                           {P::kDBeta,        fp32,                   4      },
+                           {P::kDALog,        fp32,                   4      },
+                           {P::kDDtBias,      fp32,                   4      },
+                           {P::kH,            bf16,                   16     },
+                           {P::kState,        bf16,                   16     },
+                           {P::kInitialState, fp32,                   4      },
+                           {P::kDht,          fp32,                   4      },
+                           {P::kDh0,          fp32,                   4      }
     });
 }
 
@@ -169,9 +177,11 @@ G2KdaBackward::G2KdaBackward(const KdaBackwardProblem& problem) {
     shape_                          = makeShape(problem.getShape(), attributes, problem.hasMemory(P::kCuSeqlens));
     shape_.has_state                = problem.hasMemory(P::kState);
     shape_.has_saved_h              = problem.hasMemory(P::kH);
-    // dq | dk as one buffer (dk right after dq) host the gate scratch when qn / kn need no staging.
+    // dq | dk as one buffer (dk right after dq, 16-byte aligned for fp32 vector loads) host the gate scratch
+    // when qn / kn need no staging.
     const auto row_bytes = static_cast<std::uintptr_t>(problem.getShape().tokens * problem.getShape().heads * 128 * 2);
     shape_.g_in_dqdk     = problem.hasMemory(P::kQn) && problem.hasMemory(P::kDq) && problem.hasMemory(P::kDk) &&
+                       reinterpret_cast<std::uintptr_t>(problem.getMemory(P::kDq)) % 16 == 0 &&
                        reinterpret_cast<std::uintptr_t>(problem.getMemory(P::kDk)) ==
                            reinterpret_cast<std::uintptr_t>(problem.getMemory(P::kDq)) + row_bytes;
     args_.d_o        = problem.getMemory(P::kDO);

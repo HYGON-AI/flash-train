@@ -63,6 +63,10 @@ GdnChunkBackwardBf16::GdnChunkBackwardBf16(const GdnBackwardProblem& problem) {
     const auto state_bytes   = static_cast<std::uint64_t>(b_) * hv_ * kdim_ * vdim_ * sizeof(float);
     const auto aligned_state = (state_bytes + 255) & ~std::uint64_t(255);
     workspace_bytes_         = core_bytes_;
+    if (h0_) {
+        h0_offset_        = workspace_bytes_;
+        workspace_bytes_ += aligned_state;
+    }
     if (dht_) {
         dht_offset_       = workspace_bytes_;
         workspace_bytes_ += aligned_state;
@@ -75,8 +79,12 @@ GdnChunkBackwardBf16::GdnChunkBackwardBf16(const GdnBackwardProblem& problem) {
 
 void GdnChunkBackwardBf16::execute(void* workspace, uint64_t, hipStream_t stream) const {
     auto* base        = static_cast<char*>(detail::alignTo16(workspace));
+    auto* h0_v_first  = h0_ ? reinterpret_cast<float*>(base + h0_offset_) : nullptr;
     auto* dht_v_first = dht_ ? reinterpret_cast<float*>(base + dht_offset_) : nullptr;
     auto* dh0_v_first = dh0_ ? reinterpret_cast<float*>(base + dh0_offset_) : nullptr;
+    if (h0_ && transposeGdnState(h0_, h0_v_first, b_, hv_, kdim_, vdim_, true, stream) != 0) {
+        FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR, "GDN h0 transpose launch failed");
+    }
     if (dht_ && transposeGdnState(dht_, dht_v_first, b_, hv_, kdim_, vdim_, true, stream) != 0) {
         FTRAIN_THROW(FTRAIN_STATUS_INTERNAL_ERROR, "GDN dht transpose launch failed");
     }
@@ -87,7 +95,7 @@ void GdnChunkBackwardBf16::execute(void* workspace, uint64_t, hipStream_t stream
         g_,
         beta_,
         do_,
-        h0_,
+        h0_v_first,
         dht_v_first,
         dq_,
         dk_,

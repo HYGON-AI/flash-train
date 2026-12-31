@@ -46,9 +46,14 @@ void runBackward(const char* title, std::uint32_t tokens, std::uint32_t v_heads,
         value[i]    = (static_cast<int>(i % 17) - 8) * 0.01F;
         grad_out[i] = (static_cast<int>(i % 19) - 9) * 0.01F;
     }
+    // Use asymmetric [K, V] patterns so K-first / V-first layout mismatches cannot cancel out
+    // (64 % 7 == 1 and 64 % 9 == 1 previously produced symmetric matrices with i % 7 and i % 9).
     for (std::size_t i = 0; i < h0.size(); ++i) {
-        h0[i]  = (static_cast<int>(i % 7) - 3) * 0.001F;
-        dht[i] = (static_cast<int>(i % 9) - 4) * 0.001F;
+        const std::size_t local = i % kv;
+        const int row           = static_cast<int>(local / vdim);
+        const int col           = static_cast<int>(local % vdim);
+        h0[i]                   = (static_cast<int>((row * 3 + col) % 7) - 3) * 0.01F;
+        dht[i]                  = (static_cast<int>((row * 5 + col) % 9) - 4) * 0.01F;
     }
     roundToStorage(q, FTRAIN_DATA_TYPE_BF16);
     roundToStorage(key, FTRAIN_DATA_TYPE_BF16);

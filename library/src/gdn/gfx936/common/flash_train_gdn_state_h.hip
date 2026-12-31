@@ -340,7 +340,7 @@ extern "C" int flash_train_gdn_state_h_bf16(const FlashTrainGDNStateHArgs* a, vo
     if (a == nullptr || a->k == nullptr || a->w == nullptr || a->u == nullptr || a->g == nullptr || a->h == nullptr ||
         a->v_new == nullptr)
         return 1;
-    if (a->B <= 0 || a->S <= 0 || a->H <= 0 || a->HV % a->H != 0) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->H <= 0 || a->HV <= 0 || a->V <= 0 || a->HV % a->H != 0) return 2;
     hipStream_t st = static_cast<hipStream_t>(stream);
     const int bv   = a->bv != 0 ? a->bv : 64;
     if (a->K == 128 && bv == 64) return launch<128, 64, 4>(*a, st);

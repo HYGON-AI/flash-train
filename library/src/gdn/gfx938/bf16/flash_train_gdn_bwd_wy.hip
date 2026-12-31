@@ -470,7 +470,7 @@ extern "C" int flash_train_gdn_bwd_wy_bf16(const FlashTrainGDNBwdWyArgs* a, void
 
 extern "C" int flash_train_gdn_bwd_groupsum_bf16(const FlashTrainGDNBwdGroupSumArgs* a, void* stream) {
     if (a == nullptr || a->dq_in == nullptr || a->dk_in == nullptr || a->dq == nullptr || a->dk == nullptr) return 1;
-    if (a->B <= 0 || a->S <= 0 || a->H <= 0 || a->HV % a->H != 0 || a->K % 8 != 0) return 2;
+    if (a->B <= 0 || a->S <= 0 || a->H <= 0 || a->HV <= 0 || a->K <= 0 || a->HV % a->H != 0 || a->K % 8 != 0) return 2;
     const size_t nchunks = static_cast<size_t>(a->B) * a->S * a->H * (a->K / 8);
     const unsigned grid  = static_cast<unsigned>((nchunks + 255) / 256);
     hipLaunchKernelGGL(gdn_bwd_groupsum_kernel,

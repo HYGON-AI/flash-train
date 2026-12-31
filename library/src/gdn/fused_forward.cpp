@@ -15,8 +15,8 @@ template<class Implementation>
 bool GdnFusedForwardBase<Implementation>::isApplicable(const GdnForwardProblem& problem) {
     if (problem.getDevice().arch != "gfx936") { return false; }
     constexpr std::uint64_t limit = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
-    if (problem.getS() % 32 != 0 || problem.getK() > 128 || problem.getV() % 16 != 0 || !detail::int32Shape(problem) ||
-        problem.getB() > limit / problem.getHV() ||
+    if (!detail::int32Shape(problem) || problem.getHV() == 0 || problem.getV() < 16 || problem.getS() % 32 != 0 ||
+        problem.getK() > 128 || problem.getV() % 16 != 0 || problem.getB() > limit / problem.getHV() ||
         static_cast<std::uint64_t>(problem.getB()) * problem.getHV() > limit / (problem.getV() / 16)) {
         return false;
     }
